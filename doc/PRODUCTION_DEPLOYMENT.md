@@ -2,17 +2,16 @@
 
 **适用版本**：`v1.2.0` 及以上  
 **核心入口**：[`mediadb.sh`](../mediadb.sh)  
-**编排文件**：[`Dockerfile`](../Dockerfile)、[`docker-compose.yml`](../docker-compose.yml)、[`docker-compose.prod.yml`](../docker-compose.prod.yml)、[`nginx/nginx.conf`](../nginx/nginx.conf)
+**编排文件**：[`Dockerfile`](../Dockerfile)、[`docker-compose.yml`](../docker-compose.yml)、[`docker-compose.prod.yml`](../docker-compose.prod.yml)
 
 ---
 
 ## 一、架构与角色拆分
 
-为满足多实例扩展及 ≤ 2 秒蓝绿平滑切换，MediaDB 生产栈按职责拆分为四个运行角色（由 `MEDIADB_APP_ROLE` 控制）：
+MediaDB 直接对外提供 HTTP 服务，主应用、内部预热实例和两个后台角色分别运行（由 `MEDIADB_APP_ROLE` 控制）：
 
 | 容器 / 角色 | `MEDIADB_APP_ROLE` | 职责 |
 | --- | --- | --- |
-| `nginx` | 网关 | 统一入口、蓝绿热切换（`active_upstream.conf`）、`/posters/` 零拷贝 `sendfile` |
 | `app-blue` / `app-green` | `api` / `candidate` | 无状态 HTTP API 与 Vue 控制台；候选实例以 `candidate` 预热（禁用自动迁移、消费与调度） |
 | `worker` | `worker` | 持久化任务消费（`IngestJobItem` 租约领取、SIGTERM 优雅排空在途任务） |
 | `scheduler` | `scheduler` | 单例巡检与播映刷新（PostgreSQL Advisory Lock / Redis NX 分布式防双跑） |
@@ -32,14 +31,18 @@ bash mediadb.sh --install
 
 快捷安装使用 SQLite WAL。脚本保留在上传目录，源码克隆至 `app/`，服务器配置为 `app/.env`，数据及备份分别放在 `data/` 和 `backups/`。安装位置记录在 `/etc/mediadb/install.conf`。再次使用 `--install` 会识别已完成的安装或续装，不覆盖已有配置。需要其他数据库或自定义目录时，首次执行 `bash mediadb.sh` 后选择菜单 1。
 
-默认监听宿主机 `0.0.0.0:5217`，映射到网关 80，内部 API 仍使用 8000。安装完成后检查 `curl -fsS http://127.0.0.1:5217/readyz` 并在菜单 9 查看后台角色。脚本不会修改服务器防火墙。管理台地址为 `http://服务器IP:5217`，管理员账号为 `admin`，随机密码见服务器配置中的 `MEDIADB_ADMIN_PASSWORD`。请勿上传该文件。
+默认监听宿主机 `0.0.0.0:5217`，直接映射到 app-blue 的 8000 端口，由 FastAPI 提供管理台、API 与海报。安装完成后检查 `curl -fsS http://127.0.0.1:5217/readyz` 并在菜单 9 查看后台角色。脚本不会修改服务器防火墙。管理台地址为 `http://服务器IP:5217`，管理员账号为 `admin`，随机密码见服务器配置中的 `MEDIADB_ADMIN_PASSWORD`。请勿上传该文件。
 
 如果服务器存在多个 IP 或使用反向代理，可在首次执行前指定对外地址，例如 `MEDIADB_PUBLIC_BASE_URL=https://media.example.org bash mediadb.sh --install`。已安装时通过菜单 3 修改并核对海报链接。日常运维运行 `bash /root/docker/MediaDB/mediadb.sh`。
+
+### 已完成数据库初始化的中断安装
+
+确认在原项目源码目录执行 `git pull --ff-only origin main`，用新版脚本替换部署目录中的旧入口。执行 `bash mediadb.sh --install` 可重新构建并沿用已有配置。若只需恢复启动且原镜像、数据库和缓存均已就绪，可用 `bash mediadb.sh --resume`，仅启动 API、worker 和 scheduler，不拉取镜像。直连切换需要重新绑定端口，会短暂中断。
 
 ### 10 项菜单概览
 
 1. **首次安装 / 一键部署**：预检系统/架构/磁盘/端口/Git/Docker/Compose，引导配置模式、端口、对外地址与高熵随机密钥，构建镜像并验证 `/readyz`。
-2. **一键安全升级**：独立构建候选镜像 → 强制先备库校验 → 预热另一蓝绿槽位（`candidate`）→ 后台持续 HTTP 探测 + 原子切换 Nginx upstream 并实测切换窗口（目标 ≤ 2 秒）→ 优雅交接 `worker` / `scheduler` → 观察期异常自动回切旧槽位且保留新写入。
+2. **一键安全升级**：独立构建候选镜像 → 强制先备库校验 → 预热内部绿色槽位（`candidate`）→ 重建主应用并检查访问地址（短暂中断）→ 优雅交接 `worker` / `scheduler` → 入口异常尝试恢复旧镜像且保留新写入。
 3. **修改配置参数**：分类展示当前值/来源/默认值，隐藏敏感输入，保留 `.env` 注释与未知项，变更前自动快照，应用后自动检测数据库持久化覆盖（如 `public_base_url`）并从运行实例回读核验，失败自动恢复旧配置。
 4. **重启服务**：支持仅重启应用 / 后台任务 / 整套服务；服务已停止时直接启动；重启前检查在途任务。
 5. **停止服务**：展示服务范围与在途队列，按依赖顺序优雅停机，保留全部数据卷、海报、配置与备份。

@@ -991,19 +991,21 @@ async def test_p1_api_key_masking_import_preview_drift_and_split_consistency(rev
 
 def test_r5_r6_infra_and_mediadb_sh_review_fixes():
     compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    nginx_conf = (PROJECT_ROOT / "nginx" / "nginx.conf").read_text(encoding="utf-8")
     sh_text = (PROJECT_ROOT / "mediadb.sh").read_text(encoding="utf-8")
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
     # R4: pyproject 声明 build-system 与 packages.find
     assert "[build-system]" in pyproject and 'where = ["backend"]' in pyproject
-    # R5: 目录级 upstream 挂载 + 独立槽位标签 + Nginx 落盘脱敏
-    assert "./nginx/upstreams:/etc/nginx/upstreams:ro" in compose
+    # 直连部署只有主应用发布端口，候选仅在容器内预热。
+    prod = (PROJECT_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "nginx" not in (compose + prod).lower()
+    assert "nginx" not in "\n".join(line for line in sh_text.splitlines() if "compose_cmd" in line)
+    assert "${MEDIADB_PORT:-5217}:8000" in compose.split("  app-blue:", 1)[1].split("  app-green:", 1)[0]
+    assert "ports:" not in compose.split("  app-green:", 1)[1]
+    assert "--no-proxy-headers" in compose and "--no-access-log" in compose
     assert "MEDIADB_BLUE_RELEASE_TAG" in compose and "MEDIADB_GREEN_RELEASE_TAG" in compose
     assert "MEDIADB_BACKUP_DIR:-./data/backups}:/app/backups" in compose
-    assert "include /etc/nginx/upstreams/active_upstream.conf;" in nginx_conf
-    assert "$redacted_request_uri" in nginx_conf and "api_key=" in nginx_conf
     # R6 & 菜单修复：移除 your-org 伪默认、消除 /app/data/backups 硬编码、接入 verify-backup / diff-backup / cluster-health
     assert "https://github.com/your-org/mediadb.git" not in sh_text
     assert "/app/data/backups" not in sh_text

@@ -276,8 +276,6 @@ def test_p2_h_docker_suite_and_mediadb_sh_integrity():
         ".dockerignore",
         "docker-compose.yml",
         "docker-compose.prod.yml",
-        "nginx/nginx.conf",
-        "nginx/active_upstream.conf",
         ".env.production.example",
         "mediadb.sh",
         "doc/PRODUCTION_DEPLOYMENT.md",
@@ -292,7 +290,7 @@ def test_p2_h_docker_suite_and_mediadb_sh_integrity():
     assert "md_dev_mediaflow_key_2026" not in env_prod
     assert "mediadb-admin" not in env_prod
 
-    # mediadb.sh 必须为纯 LF 换行且包含完整 10 项菜单、flock、蓝绿热切换、脱敏日志、双模式回滚与游标提醒
+    # mediadb.sh 必须为纯 LF 换行且包含完整 10 项菜单、flock、直连切换、脱敏日志、双模式回滚与游标提醒
     sh_bytes = (PROJECT_ROOT / "mediadb.sh").read_bytes()
     assert b"\r\n" not in sh_bytes, "mediadb.sh 必须使用 LF 换行符以适配 Ubuntu"
     sh_text = sh_bytes.decode("utf-8")
@@ -309,7 +307,9 @@ def test_p2_h_docker_suite_and_mediadb_sh_integrity():
         "9. 🔍 查看详细状态与访问地址",
         "0. 🚪 退出",
         "flock -n",
-        "nginx -s reload",
+        "direct_replace_api",
+        "--resume) resume_direct",
+        "--no-build --pull never --no-deps app-blue worker scheduler",
         "/readyz",
         "***REDACTED***",
         "仅回滚应用版本",

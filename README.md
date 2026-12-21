@@ -64,6 +64,6 @@ cd /root/docker/MediaDB
 bash mediadb.sh --install
 ```
 
-脚本从公开仓库 `hailanbb/MediaDB` 的 `main` 分支拉取源码，默认使用 SQLite，入口为 `http://服务器IP:5217`。安装时生成独立的管理员密码，保存在服务器 `/root/docker/MediaDB/app/.env` 的 `MEDIADB_ADMIN_PASSWORD` 中。首次登录后在后台配置 TMDB 等数据源。请限制管理端访问范围，公网访问建议配置 HTTPS。
+脚本从公开仓库 `hailanbb/MediaDB` 的 `main` 分支拉取源码，默认使用 SQLite，直接由应用提供管理台、API 和海报，无需安装 Nginx。升级期间重建应用会短暂中断访问。入口为 `http://服务器IP:5217`。安装时生成独立的管理员密码，保存在服务器 `/root/docker/MediaDB/app/.env` 的 `MEDIADB_ADMIN_PASSWORD` 中。首次登录后在后台配置 TMDB 等数据源。请限制管理端访问范围，公网访问建议配置 HTTPS。
 
 日常运行 `bash mediadb.sh` 打开运维菜单。需要 PostgreSQL 和 Redis 时，请在首次部署前通过菜单 1 选择生产模式。详见[部署与恢复手册](doc/PRODUCTION_DEPLOYMENT.md)。

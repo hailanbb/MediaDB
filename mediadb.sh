@@ -4,7 +4,7 @@
 # 适用系统：Ubuntu 22.04 / 24.04 LTS (Bash 5 + Docker Compose v2)
 # 特性：
 #   - 可单文件下载直接安装，安装后从任意工作目录运行均定位同一套服务与数据
-#   - 10 项中文运维菜单：安装、≤2s 蓝绿安全升级、交互改配置与回读回滚、
+#   - 10 项中文运维菜单：安装、候选预热后直连升级、交互改配置与回读回滚、
 #     优雅重启/停止、脱敏实时日志(Ctrl+C 返回菜单)、一致性在线备份、双模式回滚、状态面板
 #   - 写操作 flock 互斥锁 + 中断恢复识别；只读状态/日志可多终端并行查看
 # ==============================================================================
@@ -451,36 +451,49 @@ wait_container_readyz() {
   return 1
 }
 
-write_nginx_upstream() {
-  local slot="$1"
-  local up_dir="${INSTALL_DIR}/nginx/upstreams"
-  mkdir -p "$up_dir"
-  local target_file="${up_dir}/active_upstream.conf"
-  local tmp_file="${up_dir}/.active_upstream.conf.tmp.$$"
-  cat > "$tmp_file" <<EOF
-upstream mediadb_backend {
-    server app-${slot}:8000 max_fails=2 fail_timeout=5s;
-    keepalive 32;
-}
-EOF
-  mv -f "$tmp_file" "$target_file"
-}
-
-reload_nginx_upstream() {
-  local expected_slot="${1:-}"
-  if [[ -n "$expected_slot" ]]; then
-    local seen_cfg=""
-    seen_cfg=$(compose_cmd exec -T nginx cat /etc/nginx/upstreams/active_upstream.conf 2>/dev/null || true)
-    if ! printf "%s" "$seen_cfg" | grep -q "server app-${expected_slot}:8000"; then
-      err "Nginx 容器内未读取到预期 upstream (app-${expected_slot}:8000)，实际内容：${seen_cfg}"
-      return 1
-    fi
-  fi
-  compose_cmd exec -T nginx nginx -t >/dev/null 2>&1 || return 1
-  compose_cmd exec -T nginx nginx -s reload >/dev/null 2>&1 || return 1
+# 只恢复已经完成数据库初始化的安装，使用本机镜像和原配置。
+resume_direct() {
+  load_install_context
+  [[ -f "$ENV_FILE" && -f "$INSTALL_STATE_FILE" ]] || { err "找不到已初始化的安装目录，请使用菜单 1。"; return 1; }
+  [[ "$(active_slot_name)" == blue ]] || { err "当前部署不是蓝槽，需先核对原部署。"; return 1; }
+  local port tag commit op_status=failed
+  port=$(env_get MEDIADB_PORT "$DEFAULT_HOST_PORT")
+  tag=$(env_get MEDIADB_BLUE_RELEASE_TAG)
+  commit=$(env_get MEDIADB_BLUE_BUILD_COMMIT)
+  acquire_op_lock resume_direct || return 1
+  trap 'trap - RETURN; release_op_lock "$op_status" ""' RETURN
+  local services
+  services=$(compose_cmd config --services) || return 1
+  [[ "$services" == *app-blue* && "$services" != *nginx* ]] || { err "请先更新为直连编排。"; return 1; }
+  compose_cmd up -d --no-build --pull never --no-deps app-blue worker scheduler || return 1
+  wait_http_ready "http://127.0.0.1:${port}/readyz" 90 &&
+    verify_http_entry_identity host "http://127.0.0.1:${port}" "$tag" "$commit" blue || {
+      err "入口核验未通过，请检查 app-blue、worker 和 scheduler 日志。"; return 1;
+    }
+  set_install_state ready
+  op_status=done
+  ok "直连服务已就绪，端口 $port。已保留原数据库、备份及配置。"
 }
 
-# 精确校验指定入口（容器内或宿主机网关）的 /health、/readyz JSON 身份与静态首页资源
+# 绿色候选仅在容器内预热，蓝色服务独占宿主机端口。
+direct_replace_api() {
+  local image="$1" tag="$2" commit="$3" port="$4"
+  MEDIADB_BLUE_IMAGE="$image" MEDIADB_BLUE_ROLE=api MEDIADB_BLUE_RELEASE_TAG="$tag" MEDIADB_BLUE_BUILD_COMMIT="$commit"     compose_cmd up -d --no-deps --no-build --pull never --force-recreate app-blue &&
+    wait_http_ready "http://127.0.0.1:${port}/readyz" 60 &&
+    verify_http_entry_identity host "http://127.0.0.1:${port}" "$tag" "$commit" blue
+}
+
+restore_direct_api() {
+  local port="$1"
+  compose_cmd up -d --no-deps --no-build --pull never --force-recreate app-blue &&
+    wait_http_ready "http://127.0.0.1:${port}/readyz" 60 &&
+    verify_http_entry_identity host "http://127.0.0.1:${port}" "$(env_get MEDIADB_BLUE_RELEASE_TAG)" "$(env_get MEDIADB_BLUE_BUILD_COMMIT)" blue || {
+      err "原版本恢复未通过核验，请检查 app-blue 日志。"; return 1;
+    }
+  ok "原应用已恢复，数据库未回退。"
+}
+
+# 精确校验指定入口（容器内或宿主机端口）的 /health、/readyz JSON 身份与静态首页资源
 verify_http_entry_identity() {
   local mode="$1"        # host | container
   local target="$2"      # http://127.0.0.1:8000 | app-green
@@ -863,7 +876,7 @@ action_install() {
     }
     local -a prof_args=()
     [[ "$(active_slot_name)" == "green" ]] && prof_args+=(--profile green)
-    compose_cmd "${prof_args[@]}" up -d "$(active_app_service)" nginx worker scheduler || return 1
+    compose_cmd "${prof_args[@]}" up -d "$(active_app_service)" worker scheduler || return 1
     if wait_http_ready "http://127.0.0.1:${port}/readyz" 60; then
       ok "现有安装已就绪！管理台：http://127.0.0.1:${port}"
       op_st="done"
@@ -1097,7 +1110,6 @@ action_install() {
   fi
 
   mkdir -p "$(data_root_dir)/posters" "$(backup_root_dir)"
-  write_nginx_upstream "blue"
 
   # 4. 构建镜像（写入只读 build-manifest.json）
   info "步骤 4/5：构建生产镜像（多阶段 Vue3 + Python 3.11）..."
@@ -1143,7 +1155,7 @@ action_install() {
     return 1
   fi
 
-  compose_cmd up -d app-blue nginx worker scheduler || {
+  compose_cmd up -d app-blue worker scheduler || {
     set_install_state "partial"
     err "服务栈启动失败。"
     return 1
@@ -1166,12 +1178,12 @@ action_install() {
   fi
 }
 
-# ==================== 选项 2：一键安全升级（R5 精确身份/目录原子切换/≤ 2 秒实测/后台交接核验） ====================
+# 选项 2：候选预热与直连升级
 
 action_upgrade() {
   local total_t0
   total_t0=$(now_ms)
-  printf "\n%s=== 2. 一键安全升级（预构建 + 自动备库 + 2 秒平滑切换） ===%s\n" "$C_BOLD" "$C_RESET"
+  printf "\n%s=== 2. 一键安全升级（预构建 + 自动备库 + 预热后直连重启） ===%s\n" "$C_BOLD" "$C_RESET"
 
   acquire_op_lock "upgrade" || return 1
   local op_status="failed"
@@ -1180,6 +1192,7 @@ action_upgrade() {
 
   local old_slot new_slot old_svc new_svc port old_ver
   old_slot="$(active_slot_name)"
+  [[ "$old_slot" == blue ]] || { err "直连模式需要蓝色主服务，请核对安装状态。"; return 1; }
   new_slot="$(inactive_slot_name)"
   old_svc="app-${old_slot}"
   new_svc="app-${new_slot}"
@@ -1240,26 +1253,25 @@ action_upgrade() {
   local new_tag="v${SCRIPT_VERSION}-${target_commit_short}-$(date +%H%M%S)"
   local new_image="mediadb-app:${new_tag}"
   printf "  目标提交 : %s\n" "$target_commit_full"
-  printf "  升级路径 : %s  -->  %s (目标槽位: %s)\n" "$old_ver" "$new_tag" "$new_slot"
-  printf "  切换机制 : 独立构建 → 强制备库 → 迁移预检 → 候选预热(只读+静态资源) → Nginx 目录热切(≤2s) → 后台心跳交接\n"
+  printf "  升级路径 : %s  -->  %s (内部预热槽位: %s)\n" "$old_ver" "$new_tag" "$new_slot"
+  printf "  切换机制 : 独立构建 → 强制备库 → 迁移预检 → 候选预热(只读+静态资源) → 重建直连 API（短暂中断） → 后台心跳交接\n"
   confirm_yn "确认执行安全升级" "Y" || { op_status="cancelled"; rm -rf "$staging_src"; return 0; }
 
-  # 若新提交更新了编排/网关配置，先备份再受控同步，使脚本、编排与镜像一起版本化
+  # 若新提交更新了编排配置，先备份再受控同步，使脚本、编排与镜像一起版本化
   local cfg_bak_dir=""
   if [[ -n "$staging_src" ]]; then
     local cfg_changed=0
-    for f_rel in docker-compose.yml docker-compose.prod.yml nginx/nginx.conf; do
+    for f_rel in docker-compose.yml docker-compose.prod.yml; do
       if [[ -f "${staging_src}/${f_rel}" ]] && ! cmp -s "${staging_src}/${f_rel}" "${INSTALL_DIR}/${f_rel}" 2>/dev/null; then
         cfg_changed=1
       fi
     done
     if (( cfg_changed == 1 )); then
       cfg_bak_dir="${STATE_DIR}/compose_bak_$(date +%Y%m%d_%H%M%S)"
-      mkdir -p "${cfg_bak_dir}/nginx"
+      mkdir -p "${cfg_bak_dir}"
       cp -f "${INSTALL_DIR}/docker-compose.yml" "${cfg_bak_dir}/docker-compose.yml" 2>/dev/null || true
       cp -f "${INSTALL_DIR}/docker-compose.prod.yml" "${cfg_bak_dir}/docker-compose.prod.yml" 2>/dev/null || true
-      cp -f "${INSTALL_DIR}/nginx/nginx.conf" "${cfg_bak_dir}/nginx/nginx.conf" 2>/dev/null || true
-      info "检测到目标版本更新了编排/网关文件，将在构建通过后同步（原配置已备份至 ${cfg_bak_dir}）。"
+      info "检测到目标版本更新了编排文件，将在构建通过后同步（原配置已备份至 ${cfg_bak_dir}）。"
     fi
   fi
 
@@ -1280,7 +1292,7 @@ action_upgrade() {
   local image_digest
   image_digest=$(docker image inspect --format='{{.Id}}' "$new_image" 2>/dev/null || echo "unknown")
   if [[ -n "$cfg_bak_dir" && -n "$staging_src" ]]; then
-    for f_rel in docker-compose.yml docker-compose.prod.yml nginx/nginx.conf; do
+    for f_rel in docker-compose.yml docker-compose.prod.yml; do
       [[ -f "${staging_src}/${f_rel}" ]] && cp -f "${staging_src}/${f_rel}" "${INSTALL_DIR}/${f_rel}"
     done
   fi
@@ -1391,8 +1403,7 @@ PYEOF
   fi
   ok "候选实例 ${new_svc} 通过 /readyz、精确版本身份与前端静态资源预热检查。"
 
-  # Step 4: 启动持续入口 HTTP 探针 + Nginx 目录原子热切换 + 精确完成时刻测量与原始日志归档
-  info "[4/5] 启动入口持续探针并执行 Nginx 目录原子热切换..."
+  info "[4/5] 切换直连 API，期间可能短暂中断..."
   mkdir -p "${STATE_DIR}/probes"
   local probe_archive="${STATE_DIR}/probes/upgrade_${new_tag}.log"
   local probe_stop="${probe_archive}.stop"
@@ -1423,16 +1434,14 @@ PYEOF
   sleep 0.25
   local cutover_start_ms
   cutover_start_ms=$(now_ms)
-  write_nginx_upstream "$new_slot"
-  if ! reload_nginx_upstream "$new_slot"; then
+  if ! direct_replace_api "$new_image" "$new_tag" "$target_commit_full" "$port"; then
     touch "$probe_stop"
     wait "$probe_pid" 2>/dev/null || true
     rm -f "$probe_stop"
-    write_nginx_upstream "$old_slot"
-    reload_nginx_upstream "$old_slot" || true
     compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
-    op_detail="nginx_reload_failed"
-    err "Nginx 目录路由核验或重载失败！已立即回切旧槽位 ${old_svc}。"
+    op_detail="api_replace_failed"
+    err "新应用启动失败，尝试恢复原版本。"
+    restore_direct_api "$port"
     return 1
   fi
 
@@ -1443,7 +1452,7 @@ PYEOF
   rm -f "$probe_stop"
 
   local probe_summary
-  probe_summary=$(python3 - "$probe_archive" "$cutover_start_ms" "$new_tag" "$new_slot" <<'PYEOF'
+  probe_summary=$(python3 - "$probe_archive" "$cutover_start_ms" "$new_tag" blue <<'PYEOF'
 import pathlib, sys
 lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 start_ms = int(sys.argv[2])
@@ -1490,31 +1499,20 @@ PYEOF
   IFS='|' read -r cutover_ms failed_reqs max_down_ms total_probes new_hits <<< "$probe_summary"
 
   # 从用户入口核验新实例身份、/readyz 与静态资源；异常自动回切旧应用（严禁还原旧库）
-  if (( cutover_ms < 0 )) || (( failed_reqs > 0 )) \
-     || ! verify_http_entry_identity host "http://127.0.0.1:${port}" "$new_tag" "$target_commit_full" "$new_slot"; then
+  if (( cutover_ms < 0 )) || ! verify_http_entry_identity host "http://127.0.0.1:${port}" "$new_tag" "$target_commit_full" blue; then
     warn "切换后用户入口校验异常（cutover_ms=${cutover_ms}, failed=${failed_reqs}, new_hits=${new_hits}），正在自动回切旧槽位 ${old_svc}（保留数据库最新写入，绝不还原旧库）..."
-    write_nginx_upstream "$old_slot"
-    reload_nginx_upstream "$old_slot" || true
     compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
     op_detail="post_cutover_auto_reverted"
-    err "升级未通过入口核验（原始探针已保存：${probe_archive}），已自动回切至旧版 ${old_svc} (${old_ver})。"
+    restore_direct_api "$port"
     return 1
   fi
 
-  # Step 5: 持久化新槽位配置、切换新版后台 worker/scheduler、核验集群共享心跳后再停旧槽
-  info "[5/5] 正在持久化新槽位状态并平滑交接 worker / scheduler（核验心跳通过后再停旧槽）..."
-  env_set_in_file "$ENV_FILE" "MEDIADB_ACTIVE_SLOT" "$new_slot"
-  if [[ "$new_slot" == "green" ]]; then
-    env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_IMAGE" "$new_image"
-    env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_ROLE" "api"
-    env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_RELEASE_TAG" "$new_tag"
-    env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_BUILD_COMMIT" "$target_commit_full"
-  else
-    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_IMAGE" "$new_image"
-    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_ROLE" "api"
-    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_RELEASE_TAG" "$new_tag"
-    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_BUILD_COMMIT" "$target_commit_full"
-  fi
+  info "[5/5] 直连入口已核验，交接后台服务..."
+  compose_cmd --profile green stop app-green || warn "请检查候选容器状态"
+  env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_IMAGE" "$new_image"
+  env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_ROLE" "api"
+  env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_RELEASE_TAG" "$new_tag"
+  env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_BUILD_COMMIT" "$target_commit_full"
   env_set_in_file "$ENV_FILE" "MEDIADB_WORKER_IMAGE" "$new_image"
   env_set_in_file "$ENV_FILE" "MEDIADB_SCHEDULER_IMAGE" "$new_image"
   env_set_in_file "$ENV_FILE" "MEDIADB_BUILD_COMMIT" "$target_commit_full"
@@ -1559,28 +1557,21 @@ PYEOF
 
   if (( bg_ok == 0 )); then
     op_detail="background_heartbeat_unverified"
-    warn "新版 worker / scheduler 在 30 秒内未全部回报匹配提交的新心跳，暂保留旧槽 ${old_svc} 以便排查，请立即查看菜单 9 与菜单 6！"
+    warn "新版 worker / scheduler 在 30 秒内未全部回报匹配提交的新心跳，请立即查看菜单 9 与菜单 6！"
     return 1
   fi
 
-  # 入口、静态资源、业务读与后台心跳全部通过后，停用旧应用槽位
-  compose_cmd --profile green stop -t 20 "$old_svc" || warn "旧槽位 ${old_svc} 停止返回非零，请通过菜单 9 确认。"
-
   local total_s=$(( ($(now_ms) - total_t0) / 1000 ))
-  local sla_label="达标 (≤ 2000ms 且 0 失败探针)"
-  if (( cutover_ms > 2000 || failed_reqs > 0 )); then
-    sla_label="未达标 (> 2000ms 或存在失败探针；已保留新版与新数据，未还原数据库)"
-    warn "本次切换窗口 ${cutover_ms} ms / 失败探针 ${failed_reqs}，未满足放行指标，请核查 ${probe_archive}。"
-  fi
+  local sla_label="直连重建实测"
 
   printf "%s | %s -> %s | commit=%s | digest=%s | slot=%s | backup=%s | cutover=%sms | failed=%s/%s | max_down=%sms | total=%ss\n" \
-    "$(now_iso)" "$old_ver" "$new_tag" "$target_commit_short" "${image_digest:0:19}" "$new_slot" "$bkp_id" "$cutover_ms" "$failed_reqs" "$total_probes" "$max_down_ms" "$total_s" \
+    "$(now_iso)" "$old_ver" "$new_tag" "$target_commit_short" "${image_digest:0:19}" blue "$bkp_id" "$cutover_ms" "$failed_reqs" "$total_probes" "$max_down_ms" "$total_s" \
     >> "$UPGRADE_LOG_FILE"
 
   op_status="done"
   op_detail="upgraded_to_${new_tag}"
   ok "安全升级完成！"
-  printf "  版本变更   : %s -> %s (槽位 %s -> %s)\n" "$old_ver" "$new_tag" "$old_slot" "$new_slot"
+  printf "  版本变更   : %s -> %s (直连)\n" "$old_ver" "$new_tag"
   printf "  完整提交   : %s | 镜像摘要: %s\n" "$target_commit_full" "$image_digest"
   printf "  备份编号   : %s\n" "$bkp_id"
   printf "  切换窗口   : %s ms [%s] | 失败探针: %s/%s | 新版命中: %s | 最长中断: %s ms\n" \
@@ -1659,7 +1650,6 @@ action_configure() {
   local -a diff_lines=()
   local -a changed_keys=()
   local changed=0
-  local need_nginx_recreate=0
   local public_url_changed=""
 
   info "操作说明：直接回车保留当前值；输入 __CLEAR__ 可显式清空（需二次确认）。"
@@ -1730,7 +1720,6 @@ action_configure() {
     env_set_in_file "$tmp_env" "$key" "$input_val"
     changed=1
     changed_keys+=("$key")
-    [[ "$key" == "MEDIADB_PORT" || "$key" == "MEDIADB_BIND_HOST" ]] && need_nginx_recreate=1
     [[ "$key" == "MEDIADB_PUBLIC_BASE_URL" ]] && public_url_changed="$input_val"
     if [[ "$is_sec" == "1" ]]; then
       diff_lines+=("  ${key}: $(mask_val "$cur_val") -> $(mask_val "$input_val")")
@@ -1769,7 +1758,6 @@ action_configure() {
   [[ "$(active_slot_name)" == "green" ]] && prof_args+=(--profile green)
 
   local -a targets=("$active_svc" worker scheduler)
-  (( need_nginx_recreate == 1 )) && targets+=(nginx)
 
   rollback_config_change() {
     local old_db_url="${1:-}"
@@ -1894,12 +1882,12 @@ except Exception:
     pass
 PYEOF
   else
-    info "检测到服务当前未运行，默认选项将拉起完整核心服务（API + Nginx + worker + scheduler）。"
+    info "检测到服务当前未运行，默认选项将拉起完整核心服务（API + worker + scheduler）。"
   fi
 
   printf "选择重启范围：\n"
-  printf "  1) 启动/重启整套核心服务 (%s + nginx + worker + scheduler，默认)\n" "$active_svc"
-  printf "  2) 仅重启应用 API (%s + nginx)\n" "$active_svc"
+  printf "  1) 启动/重启整套核心服务 (%s + worker + scheduler，默认)\n" "$active_svc"
+  printf "  2) 仅重启应用 API (%s)\n" "$active_svc"
   printf "  3) 仅重启后台任务 (worker + scheduler)\n"
   printf "  4) 重启全栈（含数据库/缓存基础设施）\n"
   printf "  0) 取消\n"
@@ -1918,11 +1906,10 @@ PYEOF
       fi
       compose_cmd stop -t 20 scheduler || true
       compose_cmd stop -t 35 worker || true
-      compose_cmd "${extra_args[@]}" up -d --force-recreate "$active_svc" nginx worker scheduler || return 1
+      compose_cmd "${extra_args[@]}" up -d --force-recreate "$active_svc" worker scheduler || return 1
       ;;
     2)
       compose_cmd "${extra_args[@]}" up -d --force-recreate "$active_svc" || return 1
-      compose_cmd up -d nginx || return 1
       ;;
     3)
       compose_cmd stop -t 20 scheduler || true
@@ -1935,7 +1922,7 @@ PYEOF
       fi
       compose_cmd stop -t 20 scheduler || true
       compose_cmd stop -t 35 worker || true
-      compose_cmd "${extra_args[@]}" up -d --force-recreate "$active_svc" nginx worker scheduler || return 1
+      compose_cmd "${extra_args[@]}" up -d --force-recreate "$active_svc" worker scheduler || return 1
       ;;
     *)
       warn "无效选项。"
@@ -1986,7 +1973,7 @@ action_stop() {
   mode="$(env_get MEDIADB_DEPLOY_MODE sqlite)"
   active_svc="$(active_app_service)"
 
-  info "将按安全依赖顺序优雅停止：scheduler → worker（排空在途任务）→ ${active_svc} → nginx${mode:+, 数据库(${mode})}"
+  info "将按安全依赖顺序优雅停止：scheduler → worker（排空在途任务）→ ${active_svc}${mode:+, 数据库(${mode})}"
   info "保障：保留所有数据卷、本地海报、.env 配置与历史备份，绝不终止其他无关进程。"
   confirm_yn "确认停止 MediaDB 服务" "N" || { op_status="cancelled"; return 0; }
 
@@ -1994,8 +1981,8 @@ action_stop() {
   info "正在暂停调度与后台任务并等待写入完成..."
   compose_cmd stop -t 20 scheduler || failed_stops+=("scheduler")
   compose_cmd stop -t 35 worker || failed_stops+=("worker")
-  info "正在停止应用网关与 Web 实例..."
-  compose_cmd --profile green stop -t 20 app-blue app-green nginx || failed_stops+=("web/nginx")
+  info "正在停止Web 实例..."
+  compose_cmd --profile green stop -t 20 app-blue app-green || failed_stops+=("web")
 
   local stop_infra=0
   if [[ "$mode" == "postgres" ]]; then
@@ -2045,12 +2032,12 @@ action_logs() {
   active_svc="$(active_app_service)"
   mode="$(env_get MEDIADB_DEPLOY_MODE sqlite)"
 
-  printf "选择日志范围：\n  1) 全部服务\n  2) 应用 API (%s)\n  3) 后台任务 (worker + scheduler)\n  4) 网关 (nginx)\n" "$active_svc"
-  [[ "$mode" == "postgres" ]] && printf "  5) 数据库与缓存 (postgres + redis)\n"
+  printf "选择日志范围：\n  1) 全部服务\n  2) 应用 API (%s)\n  3) 后台任务 (worker + scheduler)\n" "$active_svc"
+  [[ "$mode" == "postgres" ]] && printf "  4) 数据库与缓存 (postgres + redis)\n"
   printf "  0) 返回主菜单\n"
 
   local lc=""
-  read -rp "请选择 [0-5，默认 1]: " lc
+  read -rp "请选择 [0-4，默认 1]: " lc
   lc="${lc:-1}"
   [[ "$lc" == "0" ]] && return 0
 
@@ -2059,8 +2046,7 @@ action_logs() {
     1) svcs=() ;;
     2) svcs=("$active_svc") ;;
     3) svcs=(worker scheduler) ;;
-    4) svcs=(nginx) ;;
-    5) [[ "$mode" == "postgres" ]] && svcs=(postgres redis) || { warn "当前为 SQLite 模式。"; return 0; } ;;
+    4) [[ "$mode" == "postgres" ]] && svcs=(postgres redis) || { warn "当前为 SQLite 模式。"; return 0; } ;;
     *) warn "无效选项。"; return 0 ;;
   esac
 
@@ -2189,6 +2175,7 @@ PYEOF
 
   local old_slot new_slot old_svc new_svc port cur_mode
   old_slot="$(active_slot_name)"
+  [[ "$old_slot" == blue ]] || { err "直连模式需要蓝色主服务，请核对安装状态。"; return 1; }
   new_slot="$(inactive_slot_name)"
   old_svc="app-${old_slot}"
   new_svc="app-${new_slot}"
@@ -2213,34 +2200,16 @@ PYEOF
       err "目标镜像未通过 /readyz 或版本身份校验，已保留当前可用实例不变。"
       return 1
     fi
-    write_nginx_upstream "$new_slot"
-    if ! reload_nginx_upstream "$new_slot"; then
-      write_nginx_upstream "$old_slot"
-      reload_nginx_upstream "$old_slot" || true
-      compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
-      err "Nginx 目录切换失败，已回切原槽位。"
+    if ! direct_replace_api "$bkp_image" "$bkp_tag" "$bkp_commit" "$port"; then
+      compose_cmd --profile green stop app-green || true
+      restore_direct_api "$port"
       return 1
     fi
-    # 必须从用户入口验证目标版本与首页资源通过后，才允许停止旧槽
-    if ! verify_http_entry_identity host "http://127.0.0.1:${port}" "$bkp_tag" "" "$new_slot"; then
-      write_nginx_upstream "$old_slot"
-      reload_nginx_upstream "$old_slot" || true
-      compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
-      err "用户入口未确认目标版本 ${bkp_tag}，已自动回切旧槽位 ${old_svc}。"
-      return 1
-    fi
-    env_set_in_file "$ENV_FILE" "MEDIADB_ACTIVE_SLOT" "$new_slot"
-    if [[ "$new_slot" == "green" ]]; then
-      env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_IMAGE" "$bkp_image"
-      env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_ROLE" "api"
-      env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_RELEASE_TAG" "$bkp_tag"
-      env_set_in_file "$ENV_FILE" "MEDIADB_GREEN_BUILD_COMMIT" "$bkp_commit"
-    else
-      env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_IMAGE" "$bkp_image"
-      env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_ROLE" "api"
-      env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_RELEASE_TAG" "$bkp_tag"
-      env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_BUILD_COMMIT" "$bkp_commit"
-    fi
+    compose_cmd --profile green stop app-green || warn "候选容器尚未停止"
+    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_IMAGE" "$bkp_image"
+    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_ROLE" "api"
+    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_RELEASE_TAG" "$bkp_tag"
+    env_set_in_file "$ENV_FILE" "MEDIADB_BLUE_BUILD_COMMIT" "$bkp_commit"
     env_set_in_file "$ENV_FILE" "MEDIADB_WORKER_IMAGE" "$bkp_image"
     env_set_in_file "$ENV_FILE" "MEDIADB_SCHEDULER_IMAGE" "$bkp_image"
     env_set_in_file "$ENV_FILE" "MEDIADB_RELEASE_TAG" "$bkp_tag"
@@ -2248,7 +2217,6 @@ PYEOF
     compose_cmd stop -t 20 scheduler || true
     compose_cmd stop -t 35 worker || true
     compose_cmd up -d --force-recreate worker scheduler || return 1
-    compose_cmd --profile green stop -t 20 "$old_svc" || true
     ok "已完成【仅回滚应用版本】至 ${bkp_tag}（用户入口已核验），当前数据库与海报完整保留！"
     op_status="done"
     op_detail="rollback_app_only_${bkp_tag}"
@@ -2336,19 +2304,19 @@ PYEOF
   local -a prof_args=()
   [[ "$old_slot" == "green" ]] && prof_args+=(--profile green)
 
-  info "[1/4] 完整停写（切断网关入口 + 排空后台 + 停 Web 实例）并制作当前态安全备份..."
-  if ! compose_cmd stop -t 15 nginx \
+  info "[1/4] 完整停写（切断应用入口 + 排空后台 + 停 Web 实例）并制作当前态安全备份..."
+  if ! compose_cmd stop -t 20 "$old_svc" \
      || ! compose_cmd stop -t 20 scheduler \
      || ! compose_cmd stop -t 35 worker \
      || ! compose_cmd --profile green stop -t 20 app-blue app-green; then
     err "停写阶段有组件未能优雅停止！正在恢复原服务并中止回滚，原库未被改动。"
-    compose_cmd "${prof_args[@]}" up -d "$old_svc" nginx worker scheduler >/dev/null 2>&1 || true
+    compose_cmd "${prof_args[@]}" up -d "$old_svc" worker scheduler >/dev/null 2>&1 || true
     return 1
   fi
 
   if ! perform_backup_core "pre-rollback-safety-before-${bkp_id}" "no"; then
     err "停写后当前态安全备份失败！正在恢复原服务并中止回滚，原库未被改动。"
-    compose_cmd "${prof_args[@]}" up -d "$old_svc" nginx worker scheduler >/dev/null 2>&1 || true
+    compose_cmd "${prof_args[@]}" up -d "$old_svc" worker scheduler >/dev/null 2>&1 || true
     return 1
   fi
 
@@ -2361,7 +2329,7 @@ PYEOF
 
   restore_original_db_and_services() {
     err "回滚切换或就绪校验失败！正在自动恢复原库、原配置与原服务..."
-    compose_cmd stop -t 15 nginx scheduler worker >/dev/null 2>&1 || true
+    compose_cmd stop -t 15 scheduler worker >/dev/null 2>&1 || true
     compose_cmd --profile green stop -t 20 app-blue app-green >/dev/null 2>&1 || true
     cp "$pre_rb_env" "$ENV_FILE"
     chmod 600 "$ENV_FILE"
@@ -2381,9 +2349,7 @@ PYEOF
         -c "ALTER DATABASE \"${pgd}\" RENAME TO \"${pgd}_failed_${rb_ts}\";" \
         -c "ALTER DATABASE \"${pg_old_bak}\" RENAME TO \"${pgd}\";" >/dev/null 2>&1 || true
     fi
-    write_nginx_upstream "$old_slot"
-    compose_cmd "${prof_args[@]}" up -d --force-recreate "$old_svc" nginx worker scheduler >/dev/null 2>&1 || true
-    reload_nginx_upstream "$old_slot" >/dev/null 2>&1 || true
+    compose_cmd "${prof_args[@]}" up -d --force-recreate "$old_svc" worker scheduler >/dev/null 2>&1 || true
     if wait_http_ready "http://127.0.0.1:${port}/readyz" 45; then
       warn "已成功恢复原库与原服务，原业务数据保持可访问！"
     else
@@ -2465,8 +2431,7 @@ PYEOF
     env_set_in_file "$ENV_FILE" "MEDIADB_RELEASE_TAG" "$bkp_tag"
     env_set_in_file "$ENV_FILE" "MEDIADB_BUILD_COMMIT" "$bkp_commit"
   fi
-  write_nginx_upstream "$old_slot"
-  if ! compose_cmd "${prof_args[@]}" up -d --force-recreate "$old_svc" nginx worker scheduler \
+  if ! compose_cmd "${prof_args[@]}" up -d --force-recreate "$old_svc" worker scheduler \
      || ! wait_http_ready "http://127.0.0.1:${port}/readyz" 60 \
      || ! verify_http_entry_identity host "http://127.0.0.1:${port}" "$bkp_tag" "" "$old_slot"; then
     restore_original_db_and_services
@@ -2531,7 +2496,7 @@ PYEOF
   if [[ "$live_tag" != "不可达" && "$live_tag" != "$expected_tag" ]]; then
     warn "  [版本漂移警告] 入口实际服务版本 (${live_tag}) 与 .env 期望版本 (${expected_tag}) 不一致！"
   fi
-  printf "  监听映射     : %s:%s -> nginx:80\n" "$bind_host" "$port"
+  printf "  监听映射     : %s:%s -> app-blue:8000\n" "$bind_host" "$port"
   printf "  磁盘余量     : %s\n" "$(df -h "$(data_root_dir)" 2>/dev/null | awk 'NR==2 {print $4" 可用 / "$2" 总量 (已用 "$5")"}')"
   printf "  最近备份     : %s\n" "$(get_latest_backup_time)"
   if [[ -f "$UPGRADE_LOG_FILE" ]]; then
@@ -2620,7 +2585,7 @@ print_main_menu() {
   printf "当前版本  %-16s  服务状态  %-14s  最近备份  %s\n" "$ver" "$st" "$last_bkp"
   printf "%s======================================================================%s\n\n" "$C_CYAN" "$C_RESET"
   printf "  1. 🚀 首次安装 / 一键部署（拉取代码 + 引导配置 + 启动）\n"
-  printf "  2. ⬆️  一键安全升级（预构建 + 自动备库 + 2 秒平滑切换）\n"
+  printf "  2. ⬆️  一键安全升级（预构建 + 自动备库 + 预热后直连重启）\n"
   printf "  3. ⚙️  修改配置参数（交互式修改 .env 并自动生效）\n"
   printf "  4. 🔄 重启服务\n"
   printf "  5. ⏹️  停止服务\n"
@@ -2668,6 +2633,7 @@ main_loop() {
 
 # 支持非交互健康检查参数（用于 CI / 自动化校验），默认进入交互菜单
 case "${1:-}" in
+  --resume) resume_direct ;;
   --install)
     QUICK_INSTALL=1
     load_install_context
