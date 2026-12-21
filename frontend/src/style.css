@@ -1603,3 +1603,64 @@ tbody tr:hover {
   color: var(--danger);
   font-size: 13px;
 }
+
+/* 影视资料库底部分页栏（单页条数切换 + 页码直达 + 手动跳页） */
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.pagination-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pagination-size-label,
+.pagination-jump-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.pagination-select {
+  padding: 4px 8px;
+  font-size: 12px;
+  min-width: 78px;
+}
+.pagination-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pagination-page-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+}
+.pagination-ellipsis {
+  padding: 0 4px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.pagination-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+.pagination-jump-input {
+  width: 64px;
+  padding: 4px 8px;
+  font-size: 12px;
+  text-align: center;
+}

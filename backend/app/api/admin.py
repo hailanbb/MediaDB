@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import APP_VERSION
-from app.api.deps import get_runtime_context, require_admin
+from app.api.deps import require_admin
 from app.core.cache import cache
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
@@ -314,7 +314,6 @@ async def admin_list_works(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    public_base, _ = await get_runtime_context(session)
     rows, total = await search_works_local(
         session,
         q,
@@ -328,7 +327,8 @@ async def admin_list_works(
         page_size=page_size,
     )
     breakdown = await _compute_category_breakdown(session)
-    items = await serialize_works_batch(session, rows, public_base, include_seasons=True)
+    # 管理台与浏览器同源，海报/头像一律返回相对路径 /posters/...，避免 public_base_url 为内网 IP 或协议不一致时裂图
+    items = await serialize_works_batch(session, rows, "", include_seasons=True)
     return {
         "total": total,
         "page": page,
@@ -465,7 +465,6 @@ async def admin_get_work_detail(
     work = await session.get(Work, work_id)
     if work is None:
         raise HTTPException(status_code=404, detail="作品不存在")
-    public_base, _ = await get_runtime_context(session)
 
     load_episodes = include_episodes != "none"
     target_ep_season: int | None = None
@@ -492,7 +491,7 @@ async def admin_get_work_detail(
     data = await serialize_work_full(
         session,
         work,
-        public_base,
+        "",
         include_seasons=True,
         include_episodes=load_episodes,
         episodes_season_number=target_ep_season,
@@ -1159,12 +1158,11 @@ async def admin_upload_work_poster(
     await record_work_change(session, work, "metadata", f"上传作品主海报 ({rel_path})")
     await session.commit()
     await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
-    public_base, _ = await get_runtime_context(session)
     return {
         "ok": True,
         "local_path": rel_path,
         "dimensions": size,
-        "poster_url": build_local_poster_url(public_base, rel_path),
+        "poster_url": build_local_poster_url("", rel_path),
     }
 
 
@@ -1192,13 +1190,12 @@ async def admin_upload_person_avatar(
     person.avatar_local_path = rel_path
     await session.commit()
     await cache.clear()
-    public_base, _ = await get_runtime_context(session)
     return {
         "ok": True,
         "person_id": person.id,
         "local_path": rel_path,
         "dimensions": size,
-        "avatar_url": build_local_poster_url(public_base, rel_path),
+        "avatar_url": build_local_poster_url("", rel_path),
     }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -13,6 +14,8 @@ from PIL import Image, ImageDraw
 
 from app.core.config import get_settings
 from app.sources.base import resolve_source_proxy
+
+logger = logging.getLogger(__name__)
 
 _STATS_LOCK = threading.Lock()
 _STORAGE_STATS_CACHE: dict[str, dict[str, int]] = {}
@@ -333,10 +336,12 @@ async def download_and_persist_poster(
         async with httpx.AsyncClient(proxy=proxy, timeout=25.0, follow_redirects=True) as client:
             resp = await client.get(source_url, headers=build_remote_headers(source_url))
             if resp.status_code != 200 or not resp.content:
+                logger.warning("下载作品海报失败 (%s:%s, HTTP %s): %s", media_type, tmdb_id, resp.status_code, source_url)
                 return None
             rel, _ = save_poster_bytes(media_type, tmdb_id, resp.content)
             return rel
-    except Exception:
+    except Exception as exc:
+        logger.warning("下载作品海报异常 (%s:%s): %s (%s)", media_type, tmdb_id, exc, source_url)
         return None
 
 
@@ -354,10 +359,12 @@ async def download_and_persist_person_avatar(
         async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
             resp = await client.get(source_url, headers=build_remote_headers(source_url))
             if resp.status_code != 200 or not resp.content:
+                logger.warning("下载演职员头像失败 (person=%s, HTTP %s): %s", person_id, resp.status_code, source_url)
                 return None
             rel, _ = save_person_avatar_bytes(person_id, resp.content)
             return rel
-    except Exception:
+    except Exception as exc:
+        logger.warning("下载演职员头像异常 (person=%s): %s (%s)", person_id, exc, source_url)
         return None
 
 

@@ -735,11 +735,35 @@ async def enrich_work_full(
                 has_valid_work_poster = False
 
         new_work_poster_rel: str | None = None
-        if work.poster_source_url and not (poster_locked and has_valid_work_poster):
+        if not (poster_locked and has_valid_work_poster):
             if force_download_posters or not has_valid_work_poster:
-                rel = await download_and_persist_poster(media_type, tmdb_id, work.poster_source_url, sources_cfg)
-                if rel:
-                    new_work_poster_rel = rel
+                poster_candidates: list[str] = []
+                if work.poster_source_url:
+                    poster_candidates.append(work.poster_source_url)
+                # 若首选源海报下载失败（例如豆瓣防盗链/超时），自动按多源快照回退尝试 TMDB 等其他源海报
+                snap_rows = list(
+                    (
+                        await session.scalars(
+                            select(SourceSnapshot).where(
+                                SourceSnapshot.work_id == work.id,
+                                SourceSnapshot.season_number == -1,
+                            )
+                        )
+                    ).all()
+                )
+                snap_poster_by_src = {
+                    s.source: str((s.normalized_data or {}).get("poster_source_url") or "").strip()
+                    for s in snap_rows
+                }
+                for fallback_src in ("tmdb", "douban", "bangumi", "neodb"):
+                    cand_url = snap_poster_by_src.get(fallback_src) or ""
+                    if cand_url and cand_url not in poster_candidates:
+                        poster_candidates.append(cand_url)
+                for cand_url in poster_candidates:
+                    rel = await download_and_persist_poster(media_type, tmdb_id, cand_url, sources_cfg)
+                    if rel:
+                        new_work_poster_rel = rel
+                        break
 
         person_rows = list(
             (

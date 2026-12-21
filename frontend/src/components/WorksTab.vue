@@ -19,8 +19,22 @@ const yearBand = ref('')
 const workStatus = ref('')
 const sortBy = ref<'updated_desc' | 'air_date_desc' | 'rating_desc' | 'created_desc'>('updated_desc')
 const viewMode = ref<'table' | 'grid'>('table')
+const PAGE_SIZE_OPTIONS = [12, 24, 48, 60, 100] as const
+const PAGE_SIZE_STORAGE_KEY = 'mediadb_works_page_size'
+
+function loadInitialPageSize(): number {
+  try {
+    const raw = Number(localStorage.getItem(PAGE_SIZE_STORAGE_KEY))
+    if ((PAGE_SIZE_OPTIONS as readonly number[]).includes(raw)) return raw
+  } catch {
+    // 忽略浏览器隐私模式或禁用 storage 异常
+  }
+  return 24
+}
+
 const page = ref(1)
-const pageSize = 24
+const pageSize = ref<number>(loadInitialPageSize())
+const jumpPageInput = ref('1')
 
 const works = ref<any[]>([])
 const total = ref(0)
@@ -63,7 +77,27 @@ const activeSubList = computed(() => {
   return (CATEGORY_CONFIG[categoryGroup.value]?.subs || []).map((name) => ({ name, count: null }))
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+
+const visiblePages = computed<Array<number | 'ellipsis'>>(() => {
+  const tp = totalPages.value
+  const cur = page.value
+  if (tp <= 7) {
+    return Array.from({ length: tp }, (_, i) => i + 1)
+  }
+  const items: Array<number | 'ellipsis'> = [1]
+  const start = Math.max(2, cur - 1)
+  const end = Math.min(tp - 1, cur + 1)
+  if (start > 2) items.push('ellipsis')
+  for (let p = start; p <= end; p += 1) items.push(p)
+  if (end < tp - 1) items.push('ellipsis')
+  items.push(tp)
+  return items
+})
+
+watch(page, (val) => {
+  jumpPageInput.value = String(val)
+})
 
 let loadSeq = 0
 let activeAbortController: AbortController | null = null
@@ -79,7 +113,7 @@ async function loadWorks() {
   try {
     const params = new URLSearchParams({
       page: String(page.value),
-      page_size: String(pageSize),
+      page_size: String(pageSize.value),
       sort_by: sortBy.value,
     })
     if (query.value.trim()) params.set('q', query.value.trim())
@@ -96,6 +130,13 @@ async function loadWorks() {
     total.value = res.total || 0
     if (res.category_breakdown) {
       categoryBreakdown.value = res.category_breakdown
+    }
+    const maxPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (page.value > maxPage) {
+      page.value = maxPage
+      jumpPageInput.value = String(maxPage)
+      void loadWorks()
+      return
     }
   } catch (e: any) {
     if (e?.name === 'AbortError' || currentSeq !== loadSeq) return
@@ -146,12 +187,44 @@ function resetFilters() {
   loadWorks()
 }
 
-function changePage(delta: number) {
-  const next = page.value + delta
-  if (next >= 1 && next <= totalPages.value) {
-    page.value = next
+function goToPage(target: number) {
+  const tp = totalPages.value
+  const clamped = Math.min(tp, Math.max(1, Math.trunc(target)))
+  jumpPageInput.value = String(clamped)
+  if (clamped !== page.value) {
+    page.value = clamped
     loadWorks()
+    window.scrollTo({ top: 0, behavior: 'smooth' })
   }
+}
+
+function changePage(delta: number) {
+  goToPage(page.value + delta)
+}
+
+function onPageSizeChange() {
+  const safeSize = (PAGE_SIZE_OPTIONS as readonly number[]).includes(Number(pageSize.value))
+    ? Number(pageSize.value)
+    : 24
+  pageSize.value = safeSize
+  try {
+    localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(safeSize))
+  } catch {
+    // 忽略本地存储写入异常
+  }
+  page.value = 1
+  jumpPageInput.value = '1'
+  loadWorks()
+}
+
+function submitJumpPage() {
+  const parsed = Number.parseInt(String(jumpPageInput.value).trim(), 10)
+  if (Number.isNaN(parsed)) {
+    jumpPageInput.value = String(page.value)
+    emit('notify', `请输入 1 到 ${totalPages.value} 之间的页码`, 'error')
+    return
+  }
+  goToPage(parsed)
 }
 
 async function quickFetchWork() {
@@ -508,12 +581,59 @@ onMounted(loadWorks)
     </div>
 
     <!-- 分页栏 -->
-    <div v-if="total > 0" class="row" style="justify-content: space-between; margin-top: 16px;">
-      <span class="muted">共 {{ total }} 部作品 · 第 {{ page }} / {{ totalPages }} 页</span>
-      <div class="row">
-        <button type="button" class="btn btn-sm" :disabled="page <= 1" @click="changePage(-1)">上一页</button>
-        <button type="button" class="btn btn-sm" :disabled="page >= totalPages" @click="changePage(1)">下一页</button>
+    <nav v-if="total > 0" class="pagination-bar" aria-label="影视资料库分页">
+      <div class="pagination-summary">
+        <span class="muted">共 {{ total }} 部作品 · 第 {{ page }} / {{ totalPages }} 页</span>
+        <label class="pagination-size-label">
+          <span class="muted">每页</span>
+          <select
+            v-model.number="pageSize"
+            class="pagination-select"
+            aria-label="每页显示作品数"
+            @change="onPageSizeChange"
+          >
+            <option v-for="size in PAGE_SIZE_OPTIONS" :key="size" :value="size">{{ size }} 部</option>
+          </select>
+        </label>
       </div>
-    </div>
+
+      <div class="pagination-controls">
+        <button type="button" class="btn btn-sm" :disabled="page <= 1" @click="goToPage(1)">首页</button>
+        <button type="button" class="btn btn-sm" :disabled="page <= 1" @click="changePage(-1)">上一页</button>
+
+        <template v-for="(item, idx) in visiblePages" :key="`${item}-${idx}`">
+          <span v-if="item === 'ellipsis'" class="pagination-ellipsis" aria-hidden="true">…</span>
+          <button
+            v-else
+            type="button"
+            :class="['btn btn-sm pagination-page-btn', { 'btn-primary': item === page }]"
+            :aria-current="item === page ? 'page' : undefined"
+            @click="goToPage(item)"
+          >
+            {{ item }}
+          </button>
+        </template>
+
+        <button type="button" class="btn btn-sm" :disabled="page >= totalPages" @click="changePage(1)">下一页</button>
+        <button type="button" class="btn btn-sm" :disabled="page >= totalPages" @click="goToPage(totalPages)">末页</button>
+
+        <form class="pagination-jump" @submit.prevent="submitJumpPage">
+          <label class="pagination-jump-label">
+            <span class="muted">跳至</span>
+            <input
+              v-model="jumpPageInput"
+              type="number"
+              class="pagination-jump-input"
+              :min="1"
+              :max="totalPages"
+              inputmode="numeric"
+              aria-label="跳转到指定页码"
+            />
+            <span class="muted">页</span>
+          </label>
+          <button type="submit" class="btn btn-sm">跳转</button>
+        </form>
+      </div>
+    </nav>
   </div>
 </template>

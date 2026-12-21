@@ -1013,3 +1013,55 @@ def test_r5_r6_infra_and_mediadb_sh_review_fixes():
     assert "/cluster-health" in sh_text and "mask_proxy_val" in sh_text and "partial_stop" in sh_text
     # README 修正 500 部与生产入口
     assert "千剧批量速查" not in readme and "500" in readme and "mediadb.sh" in readme
+
+
+@pytest.mark.asyncio
+async def test_admin_poster_urls_are_same_origin_relative_while_v1_uses_public_base(review_env):
+    """回归：当 public_base_url 为内网 IP（如 192.168.x.x:5217）时，管理台返回相对 /posters/... 永不裂图，v1 保留绝对地址"""
+    from app.db.init_db import build_default_runtime_config, get_setting_value, set_setting_value
+    from app.db.models import Work
+    from app.services.poster_storage import generate_demo_card_bytes, save_poster_bytes
+
+    async with get_session_factory()() as db:
+        rt = dict(await get_setting_value(db, "runtime_config") or build_default_runtime_config())
+        rt["public_base_url"] = "http://192.168.66.184:5217"
+        await set_setting_value(db, "runtime_config", rt)
+
+        rel, _ = save_poster_bytes("tv", 9066184, generate_demo_card_bytes((15, 23, 42), (30, 64, 175)))
+        w = Work(
+            media_type="tv",
+            tmdb_id=9066184,
+            category_group="tv",
+            sub_category="国产剧",
+            title="相对路径海报回归剧",
+            poster_local_path=rel,
+            sync_status="ready",
+        )
+        db.add(w)
+        await db.commit()
+        wid = int(w.id)
+
+    client, _, _, _ = review_env
+    headers = await _login_admin(client)
+    r_list = await client.get("/api/admin/works", params={"q": "相对路径海报回归剧"}, headers=headers)
+    assert r_list.status_code == 200
+    item = next(x for x in r_list.json()["items"] if x["id"] == wid)
+    assert item["poster_url"].startswith("/posters/")
+    assert "192.168.66.184" not in item["poster_url"]
+
+    r_det = await client.get(f"/api/admin/works/{wid}", headers=headers)
+    assert r_det.status_code == 200
+    det_url = r_det.json()["poster_url"]
+    assert det_url.startswith("/posters/") and "192.168.66.184" not in det_url
+
+    # 直接按管理台返回的相对路径请求图片可正常 200
+    r_img = await client.get(det_url)
+    assert r_img.status_code == 200 and len(r_img.content) > 64
+
+    # 下游 MediaFlow v1 接口继续返回完整绝对 URL（含 public_base_url）
+    r_v1 = await client.get(
+        "/api/v1/works/tv/9066184",
+        params={"api_key": get_settings().default_api_key},
+    )
+    assert r_v1.status_code == 200
+    assert r_v1.json()["poster_url"].startswith("http://192.168.66.184:5217/posters/")

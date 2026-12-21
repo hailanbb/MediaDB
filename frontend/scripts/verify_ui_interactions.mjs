@@ -6,6 +6,7 @@ const root = path.resolve(import.meta.dirname, '..')
 const detailVue = fs.readFileSync(path.join(root, 'src/components/WorkDetailView.vue'), 'utf8')
 const importVue = fs.readFileSync(path.join(root, 'src/components/ImportDiscoveryTab.vue'), 'utf8')
 const settingsVue = fs.readFileSync(path.join(root, 'src/components/SettingsTab.vue'), 'utf8')
+const worksVue = fs.readFileSync(path.join(root, 'src/components/WorksTab.vue'), 'utf8')
 
 // 1. 验证 WorkDetailView.vue 跨季懒加载不覆盖第 1 季未保存草稿
 assert.ok(detailVue.includes('mergeLoadedEpisodeSnapshots'), 'WorkDetailView 必须使用 mergeLoadedEpisodeSnapshots 局部合并分集基线')
@@ -78,5 +79,11 @@ assert.ok(importVue.includes('canConfirmUpload'), 'ImportDiscoveryTab 必须按�
 assert.ok(settingsVue.includes('k.key_masked'), 'SettingsTab 列表必须展示掩码 key_masked')
 assert.ok(!settingsVue.includes('k.key_value'), 'SettingsTab 列表不得直接渲染明文 k.key_value')
 assert.ok(settingsVue.includes('newlyCreatedKey'), 'SettingsTab 创建新 Key 后应展示一次性明文区')
+
+// 4. 验证 WorksTab.vue 支持手动选择单页显示作品数与手动跳页
+assert.ok(worksVue.includes('PAGE_SIZE_OPTIONS'), 'WorksTab 必须提供每页显示作品数选项')
+assert.ok(worksVue.includes('onPageSizeChange'), 'WorksTab 必须支持切换每页条数')
+assert.ok(worksVue.includes('submitJumpPage'), 'WorksTab 必须支持手动输入页码跳转')
+assert.ok(worksVue.includes('visiblePages'), 'WorksTab 必须渲染可点击页码按钮')
 
 console.log('UI_INTERACTION_REGRESSIONS_OK')
