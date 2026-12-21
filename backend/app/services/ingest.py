@@ -658,14 +658,24 @@ async def enrich_work_full(
         for src_k, ext_v, snum, ext_url in pending_links:
             await upsert_external_link(session, work.id, src_k, ext_v, season_number=snum, external_url=ext_url)
 
-        if not is_anime_flag:
-            await session.execute(
-                delete(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "bangumi")
-            )
-            await session.execute(
-                delete(SourceSnapshot).where(SourceSnapshot.work_id == work.id, SourceSnapshot.source == "bangumi")
-            )
+        # 保留既有待复核状态：局部单源重抓或跳过未启用源时，不得代为销账未验证的历史待复核标记（修复 E10）
+        prior_needs_recheck = bool(work.needs_recheck)
+        prior_summary = str(work.adjudication_summary or "")
+        expected_enabled_sources: set[str] = set()
+        if is_source_enabled(sources_cfg, "tmdb") and (sources_cfg["sources"]["tmdb"].get("api_key")):
+            expected_enabled_sources.add("tmdb")
+        if is_source_enabled(sources_cfg, "neodb"):
+            expected_enabled_sources.add("neodb")
+        if is_source_enabled(sources_cfg, "douban"):
+            expected_enabled_sources.add("douban")
+        if is_anime_flag and is_source_enabled(sources_cfg, "bangumi"):
+            expected_enabled_sources.add("bangumi")
+        is_partial_scope_run = (
+            sources_filter is not None
+            and not expected_enabled_sources.issubset(allowed)
+        )
 
+        # 非动漫作品不再参与融合，但保留历史原始 SourceSnapshot 证据以防误切丢证
         fusion_res = await fuse_work_from_snapshots(
             session,
             work,
@@ -687,19 +697,30 @@ async def enrich_work_full(
             work.needs_recheck = True
             partial_notes.append(f"跨源匹配置信度不足({','.join(sorted(unmatched_candidates.keys()))})，已跳过盲绑待复查")
 
+        # 局部范围重抓或本次未真正验证过任何源时，保留先前的 needs_recheck 与去重后的未解决说明，绝不误销账也不重复叠加文本
+        if prior_needs_recheck and (is_partial_scope_run or not fetched_sources):
+            work.needs_recheck = True
+            cur_summary = str(work.adjudication_summary or "")
+            for part in (p.strip() for p in prior_summary.split("；") if p.strip()):
+                if part not in cur_summary:
+                    cur_summary = f"{cur_summary}；{part}" if cur_summary else part
+            work.adjudication_summary = cur_summary
+
         if not enrichment_complete:
             work.needs_recheck = True
             for note in partial_notes:
                 if note not in (work.adjudication_summary or ""):
                     work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
-            if work.sync_status != "ready":
-                work.sync_status = "partial"
+            work.sync_status = "partial"
         else:
             if partial_notes:
                 for note in partial_notes:
                     if note not in (work.adjudication_summary or ""):
                         work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
-            work.sync_status = "ready"
+            if work.sync_status in ("skeleton", "enriching"):
+                work.sync_status = "ready"
+            elif not work.needs_recheck:
+                work.sync_status = "ready"
 
         seasons_rows = list((await session.scalars(select(Season).where(Season.work_id == work.id))).all())
         work.last_synced_at = utcnow()

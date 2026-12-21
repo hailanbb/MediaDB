@@ -96,4 +96,18 @@ assert.ok(dashVue.includes('db_pending_unique_works') && dashVue.includes('activ
 assert.ok(dashVue.includes('adjudication_healing') && dashVue.includes('dual_consensus_seasons'), 'DashboardTab 卡片必须展示全自动裁决与周期自愈实时进度')
 assert.ok(importVue.includes('handleDeduplicateJobs') && importVue.includes('handleCancelJob'), 'ImportDiscoveryTab 必须提供重复排队清理与取消排队按钮')
 
+// 6. 验证 v1.2.4 专项升级交互契约
+const drawerIdx = detailVue.indexOf('db-admin-drawer')
+const heroIdx = detailVue.indexOf('<article')
+assert.ok(drawerIdx > 0 && heroIdx > 0 && drawerIdx < heroIdx, 'WorkDetailView 的编辑/多源快照抽屉必须置于页面最顶部（Hero 卡片上方）')
+assert.ok(!detailVue.includes('handleDeleteWork') && !worksVue.includes('@deleted'), '作品详情页与资料库必须移除高危删除按钮与事件')
+for (const field of ['workExtBindForm', 'tagline', 'content_rating', 'tags_text', 'theatrical_date', 'end_date', 'season_air_date', 'continuing_announcement', 'episode_en_title', 'expected_data_version']) {
+  assert.ok(detailVue.includes(field), `WorkDetailView 必须支持全量字段编辑: ${field}`)
+}
+assert.ok(dashVue.includes('effectiveDocsEnabled') && dashVue.includes('regular_seasons_total'), 'DashboardTab 必须按 docs_enabled 门控文档入口并拆分正片/S00 统计')
+assert.ok(dashVue.includes('本次成功') && dashVue.includes('actual_rps_1m') && dashVue.includes('last_risk_error') && dashVue.includes('recheck_stages'), 'DashboardTab 必须展示中文批次状态、实测速率、风控记录与复核生命周期')
+assert.ok(importVue.includes('openJobDetail') && importVue.includes('/items?') && importVue.includes('retry-failed') && importVue.includes('embySyncReceipt'), 'ImportDiscoveryTab 必须支持任务明细分页抽屉、幂等重试与 Emby 回执')
+assert.ok(settingsVue.includes("saveRuntimeSection('scheduler')"), 'SettingsTab 必须支持分区独立保存定时调度策略')
+assert.ok(worksVue.includes('recheckFilter'), 'WorksTab 必须支持待周期自愈复核筛选')
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

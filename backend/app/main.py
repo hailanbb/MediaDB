@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 import mimetypes
@@ -18,6 +19,7 @@ from app.api.v1 import router as v1_router
 from app.core.cache import cache
 from app.core.cluster_state import read_cluster_health, upsert_service_heartbeat
 from app.core.config import get_settings
+from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import redact_sensitive_text, setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
@@ -57,6 +59,8 @@ async def lifespan(_app: FastAPI):
         )
     if settings.effective_enable_scheduler:
         await patrol_scheduler.start()
+    api_hb_stop = asyncio.Event()
+    api_hb_task: asyncio.Task[None] | None = None
     if not is_candidate:
         ident = settings.effective_build_identity()
         svc_key = f"api-{ident['slot']}" if ident["slot"] else f"api-{settings.normalized_app_role}"
@@ -64,13 +68,45 @@ async def lifespan(_app: FastAPI):
             service_key=svc_key,
             role=settings.normalized_app_role,
             status="ok",
-            meta={"slot": ident["slot"], "release_tag": ident["release_tag"]},
+            meta={
+                "slot": ident["slot"],
+                "release_tag": ident["release_tag"],
+                "sources_health": rate_circuit_manager.snapshot_status(),
+            },
             mark_success=True,
         )
+
+        async def _api_heartbeat_loop() -> None:
+            while not api_hb_stop.is_set():
+                try:
+                    await asyncio.wait_for(api_hb_stop.wait(), timeout=30.0)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                await upsert_service_heartbeat(
+                    service_key=svc_key,
+                    role=settings.normalized_app_role,
+                    status="ok",
+                    meta={
+                        "slot": ident["slot"],
+                        "release_tag": ident["release_tag"],
+                        "sources_health": rate_circuit_manager.snapshot_status(),
+                    },
+                    mark_success=True,
+                )
+
+        api_hb_task = asyncio.create_task(_api_heartbeat_loop())
     try:
         yield
     finally:
         logger.info("MediaDB v%s stopping (role=%s)", APP_VERSION, settings.normalized_app_role)
+        api_hb_stop.set()
+        if api_hb_task is not None:
+            api_hb_task.cancel()
+            try:
+                await api_hb_task
+            except asyncio.CancelledError:
+                pass
         await patrol_scheduler.stop()
         await task_queue.stop()
         await usage_buffer.stop_auto_flush()
@@ -239,10 +275,10 @@ async def readyz() -> JSONResponse:
 
 @app.get("/cluster-health", tags=["Health"])
 async def cluster_health() -> dict[str, Any]:
-    """整套服务状态探针：聚合 DB 持久化待处理队列、独立 worker / scheduler 共享心跳、最后成功时间与停滞检测"""
+    """整套服务状态探针：聚合 DB 持久化待处理队列、独立 worker / scheduler 共享心跳、最后成功时间与停滞检测（公开探针不含敏感诊断明细）"""
     settings = get_settings()
     ident = settings.effective_build_identity()
-    data = await read_cluster_health()
+    data = await read_cluster_health(include_private_details=False)
     return {
         "service": "mediadb",
         "version": app.version,

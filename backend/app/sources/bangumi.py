@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from app.core.text_utils import contains_japanese_kana, parse_datetime_cst, to_simplified
-from app.sources.base import BaseSourceClient
+from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
 
 DURATION_MIN_RE = re.compile(r"(\d+)\s*(?:m|min|分钟|分)", re.IGNORECASE)
 DURATION_HMS_RE = re.compile(r"(\d+):(\d+):(\d+)")
@@ -76,16 +76,36 @@ class BangumiClient(BaseSourceClient):
 
     async def fetch_characters(self, subject_id: int | str) -> list[dict[str, Any]]:
         try:
-            data = await self.request_json("GET", f"{self.base_url}/v0/subjects/{subject_id}/characters", headers=self._headers(), retries=1)
+            data = await self.request_json(
+                "GET",
+                f"{self.base_url}/v0/subjects/{subject_id}/characters",
+                headers=self._headers(),
+                retries=1,
+                operation="bangumi_characters",
+            )
             return list(data) if isinstance(data, list) else []
-        except Exception:
+        except CircuitOpenError:
+            raise
+        except SourceFetchError as exc:
+            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked:
+                raise
             return []
 
     async def fetch_persons(self, subject_id: int | str) -> list[dict[str, Any]]:
         try:
-            data = await self.request_json("GET", f"{self.base_url}/v0/subjects/{subject_id}/persons", headers=self._headers(), retries=1)
+            data = await self.request_json(
+                "GET",
+                f"{self.base_url}/v0/subjects/{subject_id}/persons",
+                headers=self._headers(),
+                retries=1,
+                operation="bangumi_persons",
+            )
             return list(data) if isinstance(data, list) else []
-        except Exception:
+        except CircuitOpenError:
+            raise
+        except SourceFetchError as exc:
+            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked:
+                raise
             return []
 
     async def fetch_relations(self, subject_id: int | str) -> list[dict[str, Any]]:
@@ -104,11 +124,16 @@ class BangumiClient(BaseSourceClient):
                 json_body={"keyword": keyword, "filter": {"type": [2]}},
                 headers=self._headers(),
                 retries=1,
+                operation="bangumi_search",
             )
             if isinstance(data, dict):
                 return list(data.get("data") or [])
-        except Exception:
-            pass
+        except SourceFetchError as exc:
+            if exc.status_code == 404:
+                return []
+            raise
+        except CircuitOpenError:
+            raise
         return []
 
     async def fetch_calendar(self) -> list[dict[str, Any]]:

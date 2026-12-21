@@ -84,6 +84,20 @@ async function loadSettings() {
         auto_sync_interval_hours: 12,
       }
     }
+    if (!runtimeCfg.value.scheduler) {
+      runtimeCfg.value.scheduler = {
+        enabled: true,
+        auto_trending_enabled: false,
+        airing_interval_hours: 6,
+        recheck_interval_hours: 12,
+        upcoming_interval_hours: 12,
+        trending_interval_hours: 12,
+        ended_refresh_days: 45,
+        patrol_batch_limit: 50,
+      }
+    } else if (runtimeCfg.value.scheduler.patrol_batch_limit === undefined) {
+      runtimeCfg.value.scheduler.patrol_batch_limit = 50
+    }
     apiKeys.value = keys
   } catch (e: any) {
     emit('notify', e.message, 'error')
@@ -106,20 +120,26 @@ async function saveSources() {
   }
 }
 
-async function saveRuntime() {
-  if (runtimeCfg.value?.emby) {
+async function saveRuntimeSection(section: 'emby' | 'mediaflow' | 'scheduler') {
+  if (!runtimeCfg.value) return
+  if (section === 'emby' && runtimeCfg.value.emby) {
     runtimeCfg.value.emby.enabled = Boolean(
       runtimeCfg.value.emby.base_url?.trim() &&
         (runtimeCfg.value.emby.api_key?.trim() || runtimeCfg.value.emby.api_key_configured)
     )
   }
   saving.value = true
+  const labels: Record<string, string> = {
+    emby: 'Emby 服务器连接与定时差量同步配置',
+    mediaflow: 'MediaFlow Open API v1 联动配置',
+    scheduler: '定时追更与自愈复核调度策略',
+  }
   try {
     await apiFetch('/api/admin/settings/runtime', {
       method: 'PUT',
-      body: JSON.stringify(runtimeCfg.value),
+      body: JSON.stringify({ [section]: runtimeCfg.value[section] }),
     })
-    emit('notify', 'MediaFlow Open API、Emby 自动差量同步与周期调度配置已保存（留空密钥已自动保留原值）', 'ok')
+    emit('notify', `${labels[section]}已独立保存（其余分区配置与既有密钥自动保留）`, 'ok')
     await loadSettings()
   } catch (e: any) {
     emit('notify', e.message, 'error')
@@ -464,7 +484,7 @@ onMounted(loadSettings)
           </div>
         </div>
 
-        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntime">保存 Emby 与运行调度配置</button>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeSection('emby')">保存 Emby 同步配置</button>
       </div>
 
       <div class="card">
@@ -512,15 +532,45 @@ onMounted(loadSettings)
             <label>PT 检索接口路径</label>
             <input v-model="runtimeCfg.mediaflow.search_endpoint" type="text" placeholder="/api/open/v1/pt/search" />
           </div>
-          <div class="field">
-            <label>在播追更(h) / 分歧自愈复核周期(h)</label>
-            <div class="row">
-              <input v-model.number="runtimeCfg.scheduler.airing_interval_hours" type="number" min="1" style="width: 85px;" />
-              <input v-model.number="runtimeCfg.scheduler.recheck_interval_hours" type="number" min="1" style="width: 85px;" />
-            </div>
-          </div>
         </div>
-        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntime">保存 MediaFlow 与调度配置</button>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeSection('mediaflow')">保存 MediaFlow 配置</button>
+      </div>
+    </div>
+
+    <!-- 独立的定时追更、自愈复核与巡检调度配置卡片（仅保存本分区，绝不影响 Emby / MediaFlow 配置） -->
+    <div v-if="runtimeCfg.scheduler" class="card">
+      <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+        <div>
+          <h3 style="margin: 0;">定时追更、自愈复核与后台巡检调度策略</h3>
+          <span class="muted">
+            默认保持保守稳妥配置（在播 6 小时、分歧复核 12 小时、每 5 分钟单轮最多派发 50 部），避免缩短周期放大豆瓣等上游风控压力。
+          </span>
+        </div>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeSection('scheduler')">
+          保存调度策略
+        </button>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label>定时后台巡检开关</label>
+          <label class="row" style="padding-top: 6px; cursor: pointer;">
+            <input v-model="runtimeCfg.scheduler.enabled" type="checkbox" />
+            <span>启用 5 分钟周期自动追更与到期自愈派发</span>
+          </label>
+        </div>
+        <div class="field">
+          <label>在播连载剧追更间隔（小时）</label>
+          <input v-model.number="runtimeCfg.scheduler.airing_interval_hours" type="number" min="1" max="168" />
+        </div>
+        <div class="field">
+          <label>待复核/分歧作品自愈间隔（小时）</label>
+          <input v-model.number="runtimeCfg.scheduler.recheck_interval_hours" type="number" min="1" max="168" />
+        </div>
+        <div class="field">
+          <label>单轮巡检最大派发数（1~200 部）</label>
+          <input v-model.number="runtimeCfg.scheduler.patrol_batch_limit" type="number" min="1" max="200" />
+        </div>
       </div>
     </div>
 

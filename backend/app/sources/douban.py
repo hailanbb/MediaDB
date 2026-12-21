@@ -6,6 +6,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
+from app.core.limiter import CircuitOpenError, rate_circuit_manager
 from app.core.text_utils import parse_date_safe, to_simplified
 from app.sources.base import BaseSourceClient, SourceFetchError
 
@@ -46,7 +47,7 @@ class DoubanClient(BaseSourceClient):
         return {"ok": True, "sample_items": len(items), "proxy": self.proxy or "direct"}
 
     async def fetch_subject(self, douban_id: str, media_type: str = "tv") -> dict[str, Any]:
-        """优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端"""
+        """优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端；触发风控/熔断时严禁切通道继续请求"""
         last_err: Exception | None = None
         if self.cfg.get("enable_frodo_api", True):
             for kind in (("tv", "movie") if media_type == "tv" else ("movie", "tv")):
@@ -56,13 +57,17 @@ class DoubanClient(BaseSourceClient):
                         f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}",
                         headers=self._mobile_headers(),
                         retries=1,
+                        operation="douban_subject",
                     )
                     if isinstance(data, dict) and data.get("id"):
                         await self._enrich_frodo_subresources(kind, douban_id, data)
+                        rate_circuit_manager.record_channel_hit("douban", "frodo_ok")
                         return {"channel": "frodo", "raw": data, "normalized": self.normalize_frodo(data)}
+                except CircuitOpenError:
+                    raise
                 except SourceFetchError as exc:
                     last_err = exc
-                    if exc.is_blocked:
+                    if exc.is_blocked or exc.status_code in (403, 418, 429):
                         raise
                     if exc.status_code == 404:
                         continue
@@ -72,39 +77,40 @@ class DoubanClient(BaseSourceClient):
             _, _, html = await self.request_text(
                 f"https://movie.douban.com/subject/{douban_id}/",
                 headers=self._web_headers(),
+                operation="douban_web_subject",
             )
             norm = self.parse_web_html(douban_id, html)
+            rate_circuit_manager.record_channel_hit("douban", "web_fallback_ok")
             return {"channel": "web", "raw": {"douban_id": douban_id, "parsed": norm}, "normalized": norm}
 
-        raise SourceFetchError("douban", f"豆瓣条目 {douban_id} 获取失败: {last_err}")
+        raise SourceFetchError("douban", f"豆瓣条目 {douban_id} 获取失败: {last_err}", operation="douban_subject")
 
     async def search_subject(self, keyword: str, count: int = 8) -> list[dict[str, Any]]:
-        try:
-            data = await self.request_json(
-                "GET",
-                "https://m.douban.com/rexxar/api/v2/search/weixin",
-                params={"q": keyword, "start": 0, "count": count},
-                headers=self._mobile_headers(),
-                retries=1,
-            )
-            if isinstance(data, dict):
-                items = data.get("items") or []
-                out = []
-                for it in items:
-                    target = it.get("target") or it
-                    if target.get("id"):
-                        out.append({
-                            "douban_id": str(target["id"]),
-                            "title": to_simplified(target.get("title") or ""),
-                            "year": target.get("year"),
-                            "type": target.get("type") or it.get("target_type") or "tv",
-                            "rating": (target.get("rating") or {}).get("value"),
-                            "url": f"https://movie.douban.com/subject/{target['id']}/",
-                        })
-                return out
-        except Exception:
-            pass
-        return []
+        """搜索豆瓣词条：空数组仅代表正常无匹配；熔断、403/418/429 及网络异常必须向上抛出"""
+        data = await self.request_json(
+            "GET",
+            "https://m.douban.com/rexxar/api/v2/search/weixin",
+            params={"q": keyword, "start": 0, "count": count},
+            headers=self._mobile_headers(),
+            retries=1,
+            operation="douban_search",
+        )
+        if not isinstance(data, dict):
+            return []
+        items = data.get("items") or []
+        out = []
+        for it in items:
+            target = it.get("target") or it
+            if target.get("id"):
+                out.append({
+                    "douban_id": str(target["id"]),
+                    "title": to_simplified(target.get("title") or ""),
+                    "year": target.get("year"),
+                    "type": target.get("type") or it.get("target_type") or "tv",
+                    "rating": (target.get("rating") or {}).get("value"),
+                    "url": f"https://movie.douban.com/subject/{target['id']}/",
+                })
+        return out
 
     async def search_tv(self, keyword: str, count: int = 8) -> list[dict[str, Any]]:
         return await self.search_subject(keyword, count=count)
@@ -142,6 +148,10 @@ class DoubanClient(BaseSourceClient):
         base = f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}"
         desc_url = f"https://www.douban.com/doubanapp/h5/movie/{douban_id}/desc"
         try:
+            rate_circuit_manager.check_circuit("douban", count_skip=False)
+        except CircuitOpenError:
+            return
+        try:
             async with self._build_client(headers=self._mobile_headers()) as client:
                 tasks: dict[str, Any] = {
                     "celebrities": client.get(f"{base}/celebrities", timeout=10.0),
@@ -151,8 +161,33 @@ class DoubanClient(BaseSourceClient):
                     tasks["rating"] = client.get(f"{base}/rating", timeout=10.0)
                 keys = list(tasks.keys())
                 resps = await asyncio.gather(*tasks.values(), return_exceptions=True)
+                sub_missing: list[str] = []
                 for k, r in zip(keys, resps):
-                    if isinstance(r, Exception) or getattr(r, "status_code", 500) != 200:
+                    if isinstance(r, Exception):
+                        sub_missing.append(k)
+                        continue
+                    sc = int(getattr(r, "status_code", 500) or 500)
+                    r_url = str(getattr(r, "url", "") or "")
+                    if "sec.douban.com" in r_url or sc in (403, 418):
+                        rate_circuit_manager.record_failure(
+                            "douban",
+                            f"豆瓣子资源({k})触发风控拦截 (HTTP {sc})",
+                            immediate_trip=True,
+                            status_code=sc,
+                            is_risk_block=True,
+                        )
+                        sub_missing.append(f"{k}:blocked_{sc}")
+                        continue
+                    if sc == 429:
+                        rate_circuit_manager.record_failure(
+                            "douban",
+                            f"豆瓣子资源({k})触发 429 频控",
+                            status_code=429,
+                        )
+                        sub_missing.append(f"{k}:429")
+                        continue
+                    if sc != 200:
+                        sub_missing.append(f"{k}:http_{sc}")
                         continue
                     if k == "desc_html":
                         txt = getattr(r, "text", "") or ""
@@ -162,9 +197,12 @@ class DoubanClient(BaseSourceClient):
                         try:
                             j = r.json()
                         except Exception:
+                            sub_missing.append(f"{k}:parse_err")
                             continue
                         if isinstance(j, dict):
                             data[f"_{k}_detail"] = j
+                if sub_missing:
+                    data["_subresource_gaps"] = sub_missing
         except Exception:
             pass
 

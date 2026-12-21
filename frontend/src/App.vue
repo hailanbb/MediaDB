@@ -7,14 +7,17 @@ import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
-const appVersion = ref('1.2.3')
+const appVersion = ref('1.2.4')
+const docsEnabled = ref<boolean | null>(null)
+const healthLoadFailed = ref(false)
 const username = ref('admin')
 const password = ref('')
 const loginErr = ref('')
 const activeTab = ref<'dashboard' | 'works' | 'imports' | 'settings'>('dashboard')
-const worksPreset = reactive<{ categoryGroup: string; subCategory: string }>({
+const worksPreset = reactive<{ categoryGroup: string; subCategory: string; recheckFilter: string }>({
   categoryGroup: '',
   subCategory: '',
+  recheckFilter: '',
 })
 const toast = ref<{ msg: string; kind: 'ok' | 'error' } | null>(null)
 let toastTimer: number | undefined
@@ -31,10 +34,14 @@ function notify(msg: string, kind: 'ok' | 'error' = 'ok') {
   }, 4000)
 }
 
-function handleNavigate(tab: 'dashboard' | 'works' | 'imports' | 'settings', filter?: { categoryGroup?: string; subCategory?: string }) {
+function handleNavigate(
+  tab: 'dashboard' | 'works' | 'imports' | 'settings',
+  filter?: { categoryGroup?: string; subCategory?: string; recheckFilter?: string }
+) {
   if (tab === 'works') {
     worksPreset.categoryGroup = filter?.categoryGroup ?? ''
     worksPreset.subCategory = filter?.subCategory ?? ''
+    worksPreset.recheckFilter = filter?.recheckFilter ?? ''
   }
   activeTab.value = tab
 }
@@ -74,6 +81,7 @@ function logout() {
 }
 
 async function loadAppVersion() {
+  healthLoadFailed.value = false
   try {
     const resp = await fetch('/health')
     if (resp.ok) {
@@ -81,9 +89,14 @@ async function loadAppVersion() {
       if (h?.version) {
         appVersion.value = String(h.version).replace(/^v/i, '')
       }
+      if (typeof h?.docs_enabled === 'boolean') {
+        docsEnabled.value = h.docs_enabled
+      }
+    } else {
+      healthLoadFailed.value = true
     }
   } catch {
-    // 离线或预热期使用内置版本号兜底
+    healthLoadFailed.value = true
   }
 }
 
@@ -168,13 +181,17 @@ onMounted(() => {
     <main class="main">
       <DashboardTab
         v-if="activeTab === 'dashboard'"
+        :docs-enabled="docsEnabled"
+        :health-load-failed="healthLoadFailed"
         @notify="notify"
         @navigate="handleNavigate"
+        @retry-health="loadAppVersion"
       />
       <WorksTab
         v-else-if="activeTab === 'works'"
         :preset-category="worksPreset.categoryGroup"
         :preset-sub-category="worksPreset.subCategory"
+        :preset-recheck-filter="worksPreset.recheckFilter"
         @notify="notify"
       />
       <ImportDiscoveryTab

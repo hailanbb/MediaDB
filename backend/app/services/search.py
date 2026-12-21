@@ -489,6 +489,7 @@ async def search_works_local(
     category_group: str | None = None,
     sub_category: str | None = None,
     work_status: str | None = None,
+    recheck_filter: str | None = None,
     year: int | None = None,
     year_band: str | None = None,
     country: str | None = None,
@@ -496,7 +497,7 @@ async def search_works_local(
     page: int = 1,
     page_size: int = 24,
 ) -> tuple[list[Work], int]:
-    """支持三级分类筛选、年代区间、播映状态、多语种/繁简/拼音/演职员/外部ID检索与多维排序（默认最近更新 新→旧）"""
+    """支持三级分类筛选、年代区间、播映状态、自愈复核筛选、多语种/繁简/拼音/演职员/外部ID检索与多维排序（默认最近更新 新→旧）"""
     q_raw = (query or "").strip()
     q_simp = to_simplified(q_raw).lower()
 
@@ -509,6 +510,17 @@ async def search_works_local(
         stmt = stmt.where(Work.sub_category == sub_category)
     if work_status and work_status not in ("all", ""):
         stmt = stmt.where(Work.work_status == work_status)
+    if recheck_filter == "needs_recheck":
+        stmt = stmt.where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+    elif recheck_filter == "overdue":
+        stmt = stmt.where(
+            Work.is_demo.is_(False),
+            Work.needs_recheck.is_(True),
+            Work.next_check_at.is_not(None),
+            Work.next_check_at <= utcnow(),
+        )
+    elif recheck_filter == "partial":
+        stmt = stmt.where(Work.is_demo.is_(False), Work.sync_status == "partial")
     if year is not None:
         stmt = stmt.where(Work.release_year == year)
     elif year_band:

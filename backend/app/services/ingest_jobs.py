@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+import inspect
 import os
 import random
 from typing import Any
@@ -15,7 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.config import get_settings
+from app.core.log_archiver import redact_sensitive_text
 from app.core.queue import QueuedTask, TaskPriority, task_queue
+from app.db.init_db import get_setting_value, set_setting_value
 from app.db.models import IngestJob, IngestJobItem, Work, utcnow
 from app.db.session import get_session_factory
 from app.services import ingest as ingest_mod
@@ -67,16 +70,97 @@ async def _run_db_write_with_retry(fn: Any, *args: Any, max_retries: int = 10, *
             raise
 
 
+def classify_ingest_error_detail(exc: Exception) -> dict[str, Any]:
+    """结构化错误归类：返回 category / retryable / source / operation / http_status，杜绝按“不存在”字面误判为 404"""
+    if isinstance(exc, CircuitOpenError):
+        return {
+            "category": "rate_limited",
+            "retryable": True,
+            "source": exc.source,
+            "operation": "",
+            "http_status": None,
+        }
+    if isinstance(exc, SourceFetchError):
+        status_code = exc.status_code
+        op = getattr(exc, "operation", "") or ""
+        if status_code == 404:
+            return {
+                "category": "not_found",
+                "retryable": False,
+                "source": exc.source,
+                "operation": op,
+                "http_status": 404,
+            }
+        if status_code == 429 or exc.is_blocked:
+            return {
+                "category": "rate_limited",
+                "retryable": True,
+                "source": exc.source,
+                "operation": op,
+                "http_status": status_code,
+            }
+        if status_code in (401, 403):
+            return {
+                "category": "auth_error",
+                "retryable": False,
+                "source": exc.source,
+                "operation": op,
+                "http_status": status_code,
+            }
+        if status_code is not None and status_code >= 500:
+            return {
+                "category": "upstream_5xx",
+                "retryable": True,
+                "source": exc.source,
+                "operation": op,
+                "http_status": status_code,
+            }
+        retryable = True if getattr(exc, "retryable", None) is None else bool(exc.retryable)
+        return {
+            "category": "network" if retryable else "upstream_4xx",
+            "retryable": retryable,
+            "source": exc.source,
+            "operation": op,
+            "http_status": status_code,
+        }
+    if isinstance(exc, (httpx.HTTPError, TimeoutError, asyncio.TimeoutError)):
+        return {
+            "category": "network",
+            "retryable": True,
+            "source": "",
+            "operation": "",
+            "http_status": None,
+        }
+    msg = str(exc).lower()
+    if "429" in msg or "熔断" in msg or "冷却" in msg:
+        return {
+            "category": "rate_limited",
+            "retryable": True,
+            "source": "",
+            "operation": "",
+            "http_status": 429 if "429" in msg else None,
+        }
+    if "timeout" in msg:
+        return {
+            "category": "network",
+            "retryable": True,
+            "source": "",
+            "operation": "",
+            "http_status": None,
+        }
+    return {
+        "category": "internal",
+        "retryable": False,
+        "source": "",
+        "operation": "",
+        "http_status": None,
+    }
+
+
 def classify_ingest_error(exc: Exception) -> tuple[str, bool]:
     """返回 (error_category, is_retryable)"""
-    msg = str(exc).lower()
-    if isinstance(exc, CircuitOpenError) or "429" in msg or "熔断" in msg or "冷却" in msg:
-        return "rate_limited", True
-    if "404" in msg or "not found" in msg or "不存在" in msg:
-        return "not_found", False
-    if isinstance(exc, (httpx.HTTPError, TimeoutError, asyncio.TimeoutError, SourceFetchError)) or "timeout" in msg:
-        return "network", True
-    return "internal", False
+    d = classify_ingest_error_detail(exc)
+    return str(d["category"]), bool(d["retryable"])
 
 
 def _normalize_priority(priority: str) -> tuple[str, TaskPriority]:
@@ -301,7 +385,7 @@ async def enqueue_system_enrich_persistent(
     }
 
 
-async def create_and_enqueue_ingest_job(
+async def create_ingest_job_in_tx(
     session: AsyncSession,
     *,
     job_name: str,
@@ -312,15 +396,12 @@ async def create_and_enqueue_ingest_job(
     skipped_count: int = 0,
     extra_duplicate_count: int = 0,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    wake_queue: bool = True,
     job_kind: str = "user_batch",
     source_origin: str | None = None,
 ) -> dict[str, Any]:
     """
-    统一用户导入投递入口（API / 管理后台文本与文件上传 / Emby 差量同步共用）：
-    1. 保留原始接收数，精确区分重复、跳过、有效待处理数；
-    2. 同一事务原子写入 IngestJob 主表与 IngestJobItem 明细表（唯一键 job_id+media_type+tmdb_id）；
-    3. 仅消费进程在有界容量内唤醒内存队列，API / scheduler 进程绝不向本地内存队列堆任务。
+    在调用方当前事务内写入 IngestJob 与 IngestJobItem（仅 flush，不自行 commit）：
+    供 Emby 同步等需要将「任务持久化 + 同步水位回执」绑定到同一原子事务的场景复用（修复 E08）。
     """
     prio_str, prio_enum = _normalize_priority(priority)
     seen: set[tuple[str, int]] = set()
@@ -396,16 +477,11 @@ async def create_and_enqueue_ingest_job(
     ]
     if item_rows:
         session.add_all(item_rows)
-
-    await session.commit()
-
-    enqueued = 0
-    if wake_queue and unique_items:
-        enqueued = await wake_local_worker_if_running([(mt, tid, prio_enum) for mt, tid in unique_items])
+        await session.flush()
 
     return {
         "ok": True,
-        "job_id": job.id,
+        "job_id": int(job.id),
         "job_kind": kind_val,
         "source_format": source_format,
         "media_type": job.media_type,
@@ -418,8 +494,52 @@ async def create_and_enqueue_ingest_job(
         "tv_count": tv_cnt,
         "movie_count": movie_cnt,
         "enqueued": len(unique_items),
-        "queue_woken": enqueued,
+        "_wake_targets": [(mt, tid, prio_enum) for mt, tid in unique_items],
     }
+
+
+async def create_and_enqueue_ingest_job(
+    session: AsyncSession,
+    *,
+    job_name: str,
+    source_format: str,
+    items: list[tuple[str, int]],
+    priority: str = "bulk",
+    submitted_count: int | None = None,
+    skipped_count: int = 0,
+    extra_duplicate_count: int = 0,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    wake_queue: bool = True,
+    job_kind: str = "user_batch",
+    source_origin: str | None = None,
+) -> dict[str, Any]:
+    """
+    统一用户导入投递入口（API / 管理后台文本与文件上传 / Emby 差量同步共用）：
+    1. 保留原始接收数，精确区分重复、跳过、有效待处理数；
+    2. 同一事务原子写入 IngestJob 主表与 IngestJobItem 明细表（唯一键 job_id+media_type+tmdb_id）；
+    3. 仅消费进程在有界容量内唤醒内存队列，API / scheduler 进程绝不向本地内存队列堆任务。
+    """
+    res = await create_ingest_job_in_tx(
+        session,
+        job_name=job_name,
+        source_format=source_format,
+        items=items,
+        priority=priority,
+        submitted_count=submitted_count,
+        skipped_count=skipped_count,
+        extra_duplicate_count=extra_duplicate_count,
+        max_attempts=max_attempts,
+        job_kind=job_kind,
+        source_origin=source_origin,
+    )
+    wake_targets = res.pop("_wake_targets", [])
+    await session.commit()
+
+    enqueued = 0
+    if wake_queue and wake_targets:
+        enqueued = await wake_local_worker_if_running(wake_targets)
+    res["queue_woken"] = enqueued
+    return res
 
 
 async def recompute_ingest_job_summary(session: AsyncSession, job_id: int) -> IngestJob | None:
@@ -949,15 +1069,25 @@ async def process_ingest_target(
 
     renew_task = asyncio.create_task(_lease_renewer())
     try:
+        # 显式检查目标函数签名，仅当测试 mock 确实未声明 lease_guard 时省略该参数；严禁捕获采集内部 TypeError 绕过租约守卫（修复 E14）
+        enrich_fn = ingest_mod.enrich_work_full
+        accepts_lease_guard = True
         try:
-            res = await ingest_mod.enrich_work_full(
+            sig = inspect.signature(enrich_fn)
+            accepts_lease_guard = "lease_guard" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_lease_guard = True
+
+        if accepts_lease_guard:
+            res = await enrich_fn(
                 media_type=media_type,
                 tmdb_id=tmdb_id,
                 lease_guard=_lease_guard,
             )
-        except TypeError:
-            # 兼容单测中未声明 lease_guard 关键字参数的自定义 mock 函数
-            res = await ingest_mod.enrich_work_full(media_type=media_type, tmdb_id=tmdb_id)
+        else:
+            res = await enrich_fn(media_type=media_type, tmdb_id=tmdb_id)
         errors = res.get("errors") or {}
         failed_seasons = res.get("failed_seasons") or {}
         enrichment_complete = bool(res.get("enrichment_complete", not errors and not failed_seasons))
@@ -989,7 +1119,7 @@ async def process_ingest_target(
             }
 
         err_cat = "partial_season" if failed_seasons else "partial_source"
-        err_msg = "; ".join(f"{k}: {v}" for k, v in errors.items())[:500]
+        err_msg = redact_sensitive_text("; ".join(f"{k}: {v}" for k, v in errors.items()))[:500]
         settle_res = await _run_db_write_with_retry(
             _settle_items_tx,
             claimed_ids,
@@ -1023,11 +1153,19 @@ async def process_ingest_target(
             "media_type": media_type,
             "tmdb_id": tmdb_id,
             "error_category": "lease_lost",
-            "error": str(exc)[:400],
+            "error": redact_sensitive_text(str(exc))[:400],
         }
     except Exception as exc:
-        err_cat, retryable = classify_ingest_error(exc)
-        err_msg = str(exc)
+        err_info = classify_ingest_error_detail(exc)
+        err_cat = str(err_info["category"])
+        retryable = bool(err_info["retryable"])
+        err_msg = redact_sensitive_text(str(exc))
+        err_summary = {
+            "error_source": err_info["source"],
+            "error_operation": err_info["operation"],
+            "http_status": err_info["http_status"],
+            "retryable": retryable,
+        }
         settle_res = await _run_db_write_with_retry(
             _settle_items_tx,
             claimed_ids,
@@ -1039,6 +1177,7 @@ async def process_ingest_target(
             outcome="failed",
             error_category=err_cat,
             error_message=err_msg,
+            result_summary=err_summary,
             retryable=retryable,
         )
         return {
@@ -1298,23 +1437,13 @@ async def reconcile_orphaned_enriching_works(
     }
 
 
-async def serialize_ingest_job(
-    session: AsyncSession,
+def _build_job_summary_dict(
     job: IngestJob,
+    counts: dict[str, int],
     *,
-    include_items: bool = False,
-    items_limit: int = 200,
+    include_failed_summary: bool = True,
 ) -> dict[str, Any]:
-    counts_rows = (
-        await session.execute(
-            select(IngestJobItem.status, func.count(IngestJobItem.id))
-            .where(IngestJobItem.job_id == job.id)
-            .group_by(IngestJobItem.status)
-        )
-    ).all()
-    counts = {str(st): int(cnt) for st, cnt in counts_rows}
-
-    payload: dict[str, Any] = {
+    return {
         "id": job.id,
         "job_id": job.id,
         "job_name": job.job_name,
@@ -1332,13 +1461,335 @@ async def serialize_ingest_job(
         "success_count": int(job.success_count),
         "partial_count": int(job.partial_count or 0),
         "failed_count": int(job.failed_count),
+        "item_skipped_count": counts.get("skipped", 0),
         "pending_count": counts.get("pending", 0),
         "running_count": counts.get("claimed", 0),
-        "failed_items": (job.failed_items or [])[:50],
+        "failed_items": (job.failed_items or [])[:50] if include_failed_summary else [],
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat() if job.updated_at else job.created_at.isoformat(),
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
     }
+
+
+async def serialize_ingest_jobs_batch(
+    session: AsyncSession,
+    jobs: list[IngestJob],
+    *,
+    include_failed_summary: bool = False,
+) -> list[dict[str, Any]]:
+    """批量聚合任务列表状态计数（1 次 GROUP BY 查询替代 N+1，默认列表不搬运大段异常数组）"""
+    if not jobs:
+        return []
+    job_ids = [int(j.id) for j in jobs]
+    rows = (
+        await session.execute(
+            select(IngestJobItem.job_id, IngestJobItem.status, func.count(IngestJobItem.id))
+            .where(IngestJobItem.job_id.in_(job_ids))
+            .group_by(IngestJobItem.job_id, IngestJobItem.status)
+        )
+    ).all()
+    counts_by_job: dict[int, dict[str, int]] = {}
+    for jid, st, cnt in rows:
+        counts_by_job.setdefault(int(jid), {})[str(st)] = int(cnt or 0)
+    return [
+        _build_job_summary_dict(j, counts_by_job.get(int(j.id), {}), include_failed_summary=include_failed_summary)
+        for j in jobs
+    ]
+
+
+async def list_ingest_job_items_paginated(
+    session: AsyncSession,
+    job_id: int,
+    *,
+    status: str = "all",
+    error_category: str | None = None,
+    after_id: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """按自增主键稳定游标分页查询任意导入任务明细（支持第 201+ 条异常检索与批次结束后长期留痕）"""
+    job = await session.get(IngestJob, job_id)
+    if job is None:
+        raise ValueError(f"导入任务 #{job_id} 不存在")
+
+    safe_limit = max(1, min(int(limit), 200))
+    conds = [IngestJobItem.job_id == job_id]
+    st_clean = (status or "all").strip().lower()
+    if st_clean == "issues":
+        conds.append(IngestJobItem.status.in_(("failed", "partial")))
+    elif st_clean in ("pending", "claimed", "succeeded", "partial", "failed", "skipped"):
+        conds.append(IngestJobItem.status == st_clean)
+    if error_category and error_category.strip():
+        conds.append(IngestJobItem.error_category == error_category.strip())
+
+    total_matching = int(
+        await session.scalar(select(func.count(IngestJobItem.id)).where(*conds)) or 0
+    )
+
+    page_conds = list(conds)
+    if after_id > 0:
+        page_conds.append(IngestJobItem.id > int(after_id))
+
+    rows = list(
+        (
+            await session.scalars(
+                select(IngestJobItem)
+                .where(*page_conds)
+                .order_by(IngestJobItem.id.asc())
+                .limit(safe_limit + 1)
+            )
+        ).all()
+    )
+    has_more = len(rows) > safe_limit
+    page_rows = rows[:safe_limit]
+
+    # 批量检查对应作品当前是否已存在本地资料库（避免把已有骨架/已补回的条目误认为完全未入库）
+    work_map: dict[tuple[str, int], dict[str, Any]] = {}
+    if page_rows:
+        tids = sorted({int(it.tmdb_id) for it in page_rows})
+        w_rows = (
+            await session.execute(
+                select(Work.id, Work.media_type, Work.tmdb_id, Work.title, Work.sync_status, Work.needs_recheck)
+                .where(Work.tmdb_id.in_(tids))
+            )
+        ).all()
+        for wid, wmt, wtid, wtitle, wst, wrecheck in w_rows:
+            work_map[(str(wmt), int(wtid))] = {
+                "work_id": int(wid),
+                "title": wtitle or "",
+                "sync_status": wst or "",
+                "needs_recheck": bool(wrecheck),
+            }
+
+    items_out: list[dict[str, Any]] = []
+    for it in page_rows:
+        w_info = work_map.get((str(it.media_type), int(it.tmdb_id)))
+        items_out.append(
+            {
+                "id": int(it.id),
+                "media_type": it.media_type,
+                "tmdb_id": int(it.tmdb_id),
+                "source_origin": getattr(it, "source_origin", "batch_import"),
+                "status": it.status,
+                "attempt_count": int(it.attempt_count),
+                "max_attempts": int(it.max_attempts),
+                "next_retry_at": it.next_retry_at.isoformat() if it.next_retry_at else None,
+                "error_category": it.error_category or "",
+                "error_message": redact_sensitive_text(it.error_message or "")[:400],
+                "failed_seasons_by_source": it.failed_seasons_by_source or {},
+                "result_summary": it.result_summary or {},
+                "has_local_work": w_info is not None,
+                "local_work": w_info,
+                "updated_at": it.updated_at.isoformat() if it.updated_at else None,
+                "finished_at": it.finished_at.isoformat() if it.finished_at else None,
+            }
+        )
+
+    next_after_id = int(page_rows[-1].id) if page_rows else int(after_id)
+    return {
+        "job_id": int(job.id),
+        "job_name": job.job_name,
+        "job_status": job.status,
+        "snapshot_at": utcnow().isoformat(),
+        "status_filter": st_clean,
+        "error_category_filter": error_category or "",
+        "total_matching": total_matching,
+        "limit": safe_limit,
+        "has_more": has_more,
+        "next_after_id": next_after_id if has_more else None,
+        "items": items_out,
+    }
+
+
+async def preview_or_retry_job_items(
+    session: AsyncSession,
+    job_id: int,
+    *,
+    statuses: tuple[str, ...] = ("failed", "partial"),
+    item_ids: list[int] | None = None,
+    apply: bool = False,
+    idempotency_key: str | None = None,
+    include_confirmed_404: bool = False,
+) -> dict[str, Any]:
+    """
+    安全预览或幂等重试导入批次的失败/部分完成项：
+    - 保留原批次历史结果不变，提交时创建关联新批次；
+    - 自动跳过已在队列中（pending/claimed）或已完整就绪的作品；
+    - 批量重试默认排除已确认的 TMDB 主详情 404（仅单项复核或显式确认允许）；
+    - 携带同一 idempotency_key 的重复请求返回首次创建的新批次 ID，绝不重复建批。
+    """
+    job = await session.get(IngestJob, job_id)
+    if job is None:
+        raise ValueError(f"导入任务 #{job_id} 不存在")
+
+    idem_clean = (idempotency_key or "").strip()[:128]
+    idem_state_key = "ingest_retry_idempotency"
+    if apply and idem_clean:
+        idem_map = dict(await get_setting_value(session, idem_state_key) or {})
+        prev_rec = idem_map.get(idem_clean)
+        if isinstance(prev_rec, dict) and prev_rec.get("new_job_id"):
+            return {
+                "ok": True,
+                "applied": True,
+                "idempotent_replay": True,
+                "source_job_id": int(job.id),
+                "new_job_id": int(prev_rec["new_job_id"]),
+                "enqueued": int(prev_rec.get("enqueued") or 0),
+                "preview": prev_rec.get("preview") or {},
+            }
+
+    stmt = select(IngestJobItem).where(IngestJobItem.job_id == job_id)
+    if item_ids:
+        clean_ids = [int(x) for x in item_ids if isinstance(x, int) and x > 0]
+        if not clean_ids:
+            return {"ok": True, "applied": False, "source_job_id": int(job.id), "retryable_count": 0, "preview": {}}
+        stmt = stmt.where(IngestJobItem.id.in_(clean_ids))
+    else:
+        valid_st = [s for s in statuses if s in ("failed", "partial")]
+        if not valid_st:
+            valid_st = ["failed", "partial"]
+        stmt = stmt.where(IngestJobItem.status.in_(valid_st))
+
+    cand_rows = list((await session.scalars(stmt.order_by(IngestJobItem.id.asc()))).all())
+    if not cand_rows:
+        return {
+            "ok": True,
+            "applied": False,
+            "source_job_id": int(job.id),
+            "new_job_id": None,
+            "enqueued": 0,
+            "preview": {
+                "total_candidates": 0,
+                "retryable_count": 0,
+                "already_active_count": 0,
+                "already_recovered_count": 0,
+                "confirmed_404_skipped_count": 0,
+            },
+        }
+
+    cand_tids = sorted({int(r.tmdb_id) for r in cand_rows})
+    active_pairs: set[tuple[str, int]] = set()
+    ready_pairs: set[tuple[str, int]] = set()
+    for i in range(0, len(cand_tids), 500):
+        chunk = cand_tids[i : i + 500]
+        act_rows = (
+            await session.execute(
+                select(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+                .where(IngestJobItem.tmdb_id.in_(chunk), IngestJobItem.status.in_(("pending", "claimed")))
+                .distinct()
+            )
+        ).all()
+        for mt, tid in act_rows:
+            active_pairs.add((str(mt), int(tid)))
+        w_rows = (
+            await session.execute(
+                select(Work.media_type, Work.tmdb_id)
+                .where(Work.tmdb_id.in_(chunk), Work.sync_status == "ready", Work.needs_recheck.is_(False))
+            )
+        ).all()
+        for mt, tid in w_rows:
+            ready_pairs.add((str(mt), int(tid)))
+
+    allow_404 = bool(include_confirmed_404 or (item_ids and len(item_ids) == 1))
+    retry_targets: list[tuple[str, int]] = []
+    seen_targets: set[tuple[str, int]] = set()
+    already_active_count = 0
+    already_recovered_count = 0
+    confirmed_404_skipped_count = 0
+
+    for it in cand_rows:
+        pair = (str(it.media_type), int(it.tmdb_id))
+        if pair in seen_targets:
+            continue
+        seen_targets.add(pair)
+        if pair in active_pairs:
+            already_active_count += 1
+            continue
+        if pair in ready_pairs and not item_ids:
+            already_recovered_count += 1
+            continue
+        rs = it.result_summary if isinstance(it.result_summary, dict) else {}
+        is_confirmed_tmdb_404 = (
+            it.status == "failed"
+            and it.error_category == "not_found"
+            and rs.get("error_source") == "tmdb"
+            and rs.get("http_status") == 404
+        )
+        if is_confirmed_tmdb_404 and not allow_404:
+            confirmed_404_skipped_count += 1
+            continue
+        retry_targets.append(pair)
+
+    preview = {
+        "total_candidates": len(seen_targets),
+        "retryable_count": len(retry_targets),
+        "already_active_count": already_active_count,
+        "already_recovered_count": already_recovered_count,
+        "confirmed_404_skipped_count": confirmed_404_skipped_count,
+    }
+    if not apply or not retry_targets:
+        return {
+            "ok": True,
+            "applied": False,
+            "idempotent_replay": False,
+            "source_job_id": int(job.id),
+            "new_job_id": None,
+            "enqueued": 0,
+            "preview": preview,
+        }
+
+    created = await create_ingest_job_in_tx(
+        session,
+        job_name=f"重试任务 #{job.id} 异常项 ({len(retry_targets)} 部)",
+        source_format="retry",
+        items=retry_targets,
+        priority="bulk",
+        submitted_count=len(retry_targets),
+        source_origin=f"retry_job_{job.id}",
+    )
+    wake_targets = created.pop("_wake_targets", [])
+    if idem_clean:
+        idem_map = dict(await get_setting_value(session, idem_state_key) or {})
+        idem_map[idem_clean] = {
+            "source_job_id": int(job.id),
+            "new_job_id": int(created["job_id"]),
+            "enqueued": int(created["enqueued"]),
+            "preview": preview,
+            "ts": utcnow().isoformat(),
+        }
+        if len(idem_map) > 200:
+            for old_k in list(idem_map.keys())[: len(idem_map) - 150]:
+                idem_map.pop(old_k, None)
+        await set_setting_value(session, idem_state_key, idem_map)
+    await session.commit()
+    if wake_targets:
+        await wake_local_worker_if_running(wake_targets)
+    return {
+        "ok": True,
+        "applied": True,
+        "idempotent_replay": False,
+        "source_job_id": int(job.id),
+        "new_job_id": int(created["job_id"]),
+        "enqueued": int(created["enqueued"]),
+        "preview": preview,
+    }
+
+
+async def serialize_ingest_job(
+    session: AsyncSession,
+    job: IngestJob,
+    *,
+    include_items: bool = False,
+    items_limit: int = 200,
+) -> dict[str, Any]:
+    counts_rows = (
+        await session.execute(
+            select(IngestJobItem.status, func.count(IngestJobItem.id))
+            .where(IngestJobItem.job_id == job.id)
+            .group_by(IngestJobItem.status)
+        )
+    ).all()
+    counts = {str(st): int(cnt) for st, cnt in counts_rows}
+    payload = _build_job_summary_dict(job, counts, include_failed_summary=True)
 
     if include_items:
         item_rows = list(

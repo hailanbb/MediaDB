@@ -171,10 +171,19 @@ def merge_runtime_config_secrets(
     incoming: dict[str, Any],
     existing: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """合并运行配置：MediaFlow / Emby API Key 留空或掩码时保留数据库既有密钥"""
-    out = deepcopy(incoming or {})
+    """合并运行配置：保留未提交分区（防局部保存丢失 emby/mediaflow/scheduler），且留空或掩码时保留既有密钥"""
     prev = existing if isinstance(existing, dict) else {}
-    clear_set = {str(x).strip() for x in (out.pop("clear_secrets", None) or []) if str(x).strip()}
+    out = deepcopy(prev)
+    inc = deepcopy(incoming or {})
+    clear_set = {str(x).strip() for x in (inc.pop("clear_secrets", None) or []) if str(x).strip()}
+
+    for key, val in inc.items():
+        if isinstance(val, dict) and isinstance(out.get(key), dict):
+            merged_sec = dict(out[key])
+            merged_sec.update(val)
+            out[key] = merged_sec
+        else:
+            out[key] = val
 
     for section in ("mediaflow", "emby"):
         sec = out.get(section)

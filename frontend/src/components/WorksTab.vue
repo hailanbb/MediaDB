@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CATEGORY_CONFIG, apiFetch } from '../api'
+import { CATEGORY_CONFIG, apiFetch, formatDateTimeCST } from '../api'
 import WorkDetailView from './WorkDetailView.vue'
 
 const props = defineProps<{
   presetCategory?: string
   presetSubCategory?: string
+  presetRecheckFilter?: string
 }>()
 
 const emit = defineEmits<{
@@ -14,6 +15,7 @@ const emit = defineEmits<{
 
 const categoryGroup = ref<string>(props.presetCategory || '')
 const subCategory = ref<string>(props.presetSubCategory || '')
+const recheckFilter = ref<string>(props.presetRecheckFilter || '')
 const query = ref('')
 const yearBand = ref('')
 const workStatus = ref('')
@@ -51,10 +53,11 @@ const ambiguousTmdbId = ref<number | null>(null)
 const ambiguousCandidates = ref<any[]>([])
 
 watch(
-  () => [props.presetCategory, props.presetSubCategory],
-  ([cat, sub]) => {
+  () => [props.presetCategory, props.presetSubCategory, props.presetRecheckFilter],
+  ([cat, sub, rflt]) => {
     categoryGroup.value = cat || ''
     subCategory.value = sub || ''
+    recheckFilter.value = rflt || ''
     selectedWorkId.value = null
     page.value = 1
     loadWorks()
@@ -121,6 +124,7 @@ async function loadWorks() {
     if (subCategory.value) params.set('sub_category', subCategory.value)
     if (yearBand.value) params.set('year_band', yearBand.value)
     if (workStatus.value) params.set('work_status', workStatus.value)
+    if (recheckFilter.value) params.set('recheck_filter', recheckFilter.value)
 
     const res = await apiFetch(`/api/admin/works?${params.toString()}`, {
       signal: controller.signal,
@@ -182,6 +186,7 @@ function resetFilters() {
   subCategory.value = ''
   yearBand.value = ''
   workStatus.value = ''
+  recheckFilter.value = ''
   sortBy.value = 'updated_desc'
   page.value = 1
   loadWorks()
@@ -332,7 +337,6 @@ onMounted(loadWorks)
     @back="selectedWorkId = null"
     @notify="(m, k) => emit('notify', m, k)"
     @updated="loadWorks"
-    @deleted="selectedWorkId = null; loadWorks()"
   />
 
   <!-- 影视资料库检索与分类浏览列表 -->
@@ -465,6 +469,12 @@ onMounted(loadWorks)
             <option value="ended">已完结 / 已上映</option>
             <option value="upcoming">待开播 / 待上映</option>
           </select>
+          <select v-model="recheckFilter" aria-label="自愈复核筛选" @change="applyFilters">
+            <option value="">全部复核状态</option>
+            <option value="needs_recheck">仅看待周期复核</option>
+            <option value="overdue">仅看已到期待派发</option>
+            <option value="partial">仅看部分源待补齐</option>
+          </select>
           <select v-model="sortBy" @change="applyFilters">
             <option value="updated_desc">排序：最近更新（新 → 旧）</option>
             <option value="air_date_desc">排序：首播/上映日（新 → 旧）</option>
@@ -552,10 +562,31 @@ onMounted(loadWorks)
                   />
                   <span v-else class="work-row-thumb-fallback">{{ w.title.slice(0, 1) }}</span>
                   <span class="work-row-titles">
-                    <strong class="work-row-main-title">{{ w.title }}</strong>
+                    <strong class="work-row-main-title">
+                      {{ w.title }}
+                      <span
+                        v-if="w.needs_recheck"
+                        class="badge badge-warn"
+                        style="margin-left: 6px; font-weight: 500;"
+                        :title="`${w.adjudication_summary || '待周期自愈复核'}${w.next_check_at ? ` · 下次计划：${formatDateTimeCST(w.next_check_at)}` : ''}`"
+                      >
+                        待复核
+                      </span>
+                      <span
+                        v-else-if="w.sync_status === 'partial'"
+                        class="badge badge-muted"
+                        style="margin-left: 6px; font-weight: 500;"
+                      >
+                        部分待补
+                      </span>
+                    </strong>
                     <span class="muted mono">
                       TMDB {{ w.tmdb_id }}
                       <template v-if="w.original_title && w.original_title !== w.title"> · {{ w.original_title }}</template>
+                      <template v-if="recheckFilter && w.next_check_at"> · 下次复核 {{ formatDateTimeCST(w.next_check_at) }}</template>
+                    </span>
+                    <span v-if="recheckFilter && w.adjudication_summary" class="muted" style="font-size: 11px;">
+                      {{ w.adjudication_summary }}
                     </span>
                   </span>
                 </button>

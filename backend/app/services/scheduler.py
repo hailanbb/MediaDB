@@ -7,7 +7,7 @@ import os
 import secrets
 from typing import Any
 
-from sqlalchemy import case, func, select, text
+from sqlalchemy import case, exists, func, select, text
 
 from app.core.cache import cache
 from app.core.cluster_state import build_aggregated_runtime_telemetry, get_shared_source_daily_usage, upsert_service_heartbeat
@@ -255,7 +255,19 @@ class PatrolScheduler:
                     include_trending=include_trending,
                     include_emby=include_emby,
                 )
+            # 巡检会话已释放后再执行 Emby 外部 HTTP 差量同步，避免长外部请求占用巡检数据库事务
+            if res.pop("_run_emby_sync", False):
+                try:
+                    async with factory() as emby_session:
+                        emby_res = await sync_from_emby_server(emby_session, mode="delta", triggered_by="scheduler")
+                    if emby_res.get("ok"):
+                        self._last_emby_sync_at = now
+                        self._last_emby_enqueued = int(emby_res.get("enqueued") or 0)
+                    res["emby_sync"] = emby_res
+                except Exception as exc:
+                    res["emby_sync"] = {"ok": False, "error": str(exc)}
             self._last_error = ""
+            st_full = self.status()
             await upsert_service_heartbeat(
                 service_key="scheduler",
                 role="scheduler",
@@ -263,8 +275,11 @@ class PatrolScheduler:
                 last_error="",
                 meta={
                     "dispatched": res.get("dispatched", 0),
+                    "last_patrol_at": st_full.get("last_patrol_at"),
                     "oldest_overdue_seconds": res.get("oldest_overdue_seconds", 0),
                     "lock_kind": lock_kind,
+                    "scheduler_status": st_full,
+                    "sources_health": rate_circuit_manager.snapshot_status(),
                 },
                 mark_success=True,
             )
@@ -387,30 +402,29 @@ class PatrolScheduler:
             if not tmdb_budget_exhausted and not all_sources_exhausted:
                 scan_limit = min(500, patrol_batch_limit * 3)
                 prio_rank = case((Work.work_status.in_(("returning", "upcoming")), 0), else_=1)
+                # 先在 SQL 层排除已在持久化队列（pending/claimed）的条目，杜绝队首在途项阻塞后续到期作品
+                active_item_exists = exists(
+                    select(1).where(
+                        IngestJobItem.media_type == Work.media_type,
+                        IngestJobItem.tmdb_id == Work.tmdb_id,
+                        IngestJobItem.status.in_(("pending", "claimed")),
+                    )
+                )
                 due_works = list(
                     (
                         await session.scalars(
                             select(Work)
-                            .where(Work.is_demo.is_(False), Work.next_check_at.is_not(None), Work.next_check_at <= now)
+                            .where(
+                                Work.is_demo.is_(False),
+                                Work.next_check_at.is_not(None),
+                                Work.next_check_at <= now,
+                                ~active_item_exists,
+                            )
                             .order_by(Work.needs_recheck.desc(), prio_rank.asc(), Work.next_check_at.asc())
                             .limit(scan_limit)
                         )
                     ).all()
                 )
-                active_db_targets: set[tuple[str, int]] = set()
-                if due_works:
-                    cand_tids = sorted({int(w.tmdb_id) for w in due_works})
-                    active_pairs = (
-                        await session.execute(
-                            select(IngestJobItem.media_type, IngestJobItem.tmdb_id)
-                            .where(
-                                IngestJobItem.tmdb_id.in_(cand_tids),
-                                IngestJobItem.status.in_(("pending", "claimed")),
-                            )
-                            .distinct()
-                        )
-                    ).all()
-                    active_db_targets = {(str(mt), int(tid)) for mt, tid in active_pairs}
 
                 high_patrol: list[tuple[str, int]] = []
                 bulk_patrol: list[tuple[str, int]] = []
@@ -419,8 +433,7 @@ class PatrolScheduler:
                         break
                     tkey = (w.media_type, int(w.tmdb_id))
                     if (
-                        tkey in active_db_targets
-                        or task_queue.has_inflight(f"enrich:{w.media_type}:{w.tmdb_id}")
+                        task_queue.has_inflight(f"enrich:{w.media_type}:{w.tmdb_id}")
                         or task_queue.has_inflight(f"ingest_target:{w.media_type}:{w.tmdb_id}")
                     ):
                         continue
@@ -486,13 +499,6 @@ class PatrolScheduler:
             should_emby = include_emby and emby_ready and (
                 self._last_emby_sync_at is None or (now - self._last_emby_sync_at) >= timedelta(hours=emby_hours)
             )
-            if should_emby:
-                try:
-                    emby_res = await sync_from_emby_server(session, mode="delta", triggered_by="scheduler")
-                    self._last_emby_sync_at = now
-                    self._last_emby_enqueued = int(emby_res.get("enqueued") or 0)
-                except Exception as exc:
-                    emby_res = {"ok": False, "error": str(exc)}
 
         for prefix in changed_cache_prefixes:
             await cache.delete_prefix(prefix)
@@ -563,6 +569,7 @@ class PatrolScheduler:
             "recovered_ingest": recovery_res,
             "trending": trending_res,
             "emby_sync": emby_res,
+            "_run_emby_sync": should_emby,
         }
 
     def status(self) -> dict[str, Any]:

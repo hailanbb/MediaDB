@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from app.core.text_utils import to_simplified
-from app.sources.base import BaseSourceClient
+from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
 
 DOUBAN_ID_RE = re.compile(r"movie\.douban\.com/subject/(\d+)")
 BANGUMI_ID_RE = re.compile(r"(?:bgm\.tv|bangumi\.tv|chii\.in)/subject/(\d+)")
@@ -44,10 +44,15 @@ class NeoDBClient(BaseSourceClient):
                 params={"url": external_url},
                 headers=self._headers(),
                 retries=1,
+                operation="neodb_fetch_external",
             )
             return data if isinstance(data, dict) and (data.get("uuid") or data.get("id")) else None
-        except Exception:
-            return None
+        except SourceFetchError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        except CircuitOpenError:
+            raise
 
     async def fetch_by_uuid(self, uuid: str, media_type: str = "tv", is_season: bool = False) -> dict[str, Any] | None:
         if media_type == "movie":
@@ -55,10 +60,14 @@ class NeoDBClient(BaseSourceClient):
         else:
             endpoint = f"{self.base_url}/api/tv/season/{uuid}" if is_season else f"{self.base_url}/api/tv/{uuid}"
         try:
-            data = await self.request_json("GET", endpoint, headers=self._headers(), retries=1)
+            data = await self.request_json("GET", endpoint, headers=self._headers(), retries=1, operation="neodb_fetch_uuid")
             return data if isinstance(data, dict) else None
-        except Exception:
-            return None
+        except SourceFetchError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        except CircuitOpenError:
+            raise
 
     async def search_catalog(self, query: str, media_type: str = "tv", page: int = 1) -> list[dict[str, Any]]:
         category = "movie" if media_type == "movie" else "tv"
@@ -69,11 +78,16 @@ class NeoDBClient(BaseSourceClient):
                 params={"query": query, "category": category, "page": page},
                 headers=self._headers(),
                 retries=1,
+                operation="neodb_search",
             )
             if isinstance(data, dict):
                 return list(data.get("data") or [])
-        except Exception:
-            pass
+        except SourceFetchError as exc:
+            if exc.status_code == 404:
+                return []
+            raise
+        except CircuitOpenError:
+            raise
         return []
 
     async def fetch_trending_tv(self) -> list[dict[str, Any]]:

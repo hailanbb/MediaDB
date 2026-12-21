@@ -363,8 +363,10 @@ async def upsert_external_link(
     external_url: str = "",
     confidence: float = 1.0,
     lock: bool = False,
+    allow_unlock: bool = False,
 ) -> ExternalLink | None:
-    if not external_id:
+    cleaned_id = str(external_id or "").strip()
+    if not cleaned_id:
         return None
     existing = await session.scalar(
         select(ExternalLink).where(
@@ -374,14 +376,16 @@ async def upsert_external_link(
         )
     )
     if existing is not None:
-        if existing.is_locked and not lock:
+        if existing.is_locked and not lock and not allow_unlock:
             return existing
-        existing.external_id = str(external_id)
+        existing.external_id = cleaned_id
         if external_url:
             existing.external_url = external_url
         existing.confidence = confidence
         if lock:
             existing.is_locked = True
+        elif allow_unlock:
+            existing.is_locked = False
         existing.updated_at = utcnow()
         return existing
 
@@ -389,7 +393,7 @@ async def upsert_external_link(
         work_id=work_id,
         season_number=season_number,
         source=source,
-        external_id=str(external_id),
+        external_id=cleaned_id,
         external_url=external_url,
         confidence=confidence,
         is_locked=lock,
@@ -664,17 +668,11 @@ async def fuse_work_from_snapshots(
     profile = _detect_source_priority_profile(work, work_snaps)
     locks = work.field_locks or {}
 
-    # 非动漫作品彻底剔除 Bangumi 快照、外部链接与评分，仅动漫启用 Bangumi
+    # 非动漫作品停止让 Bangumi 参与融合与输出，但保留底层原始 SourceSnapshot 证据以防误切丢证
     if profile != "anime":
         work_snaps.pop("bangumi", None)
         for s_dict in season_snaps.values():
             s_dict.pop("bangumi", None)
-        await session.execute(
-            delete(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "bangumi")
-        )
-        await session.execute(
-            delete(SourceSnapshot).where(SourceSnapshot.work_id == work.id, SourceSnapshot.source == "bangumi")
-        )
 
     # 以 TMDB 与豆瓣为双核心权威；仅动漫兼采 Bangumi 中文译名/声优，非动漫完全不含 Bangumi
     if profile == "anime":
@@ -745,7 +743,8 @@ async def fuse_work_from_snapshots(
         d_parsed = parse_date_safe(d_raw)
         if d_parsed:
             work.first_air_date = d_parsed
-            work.release_year = d_parsed.year
+            if not _is_locked(locks, "release_year"):
+                work.release_year = d_parsed.year
 
     if not _is_locked(locks, "overview"):
         ov = _pick_best_work_overview(work_snaps, overview_order)
@@ -847,8 +846,9 @@ async def fuse_work_from_snapshots(
 
     if not _is_locked(locks, "work_status") and tmdb_w.get("work_status"):
         work.work_status = str(tmdb_w["work_status"])
-        if tmdb_w.get("end_date"):
-            work.end_date = parse_date_safe(tmdb_w["end_date"])
+    # 独立校验 end_date 字段锁，防止仅锁完结日时被 work_status 融合顺带覆盖（修复 E05）
+    if not _is_locked(locks, "end_date") and tmdb_w.get("end_date"):
+        work.end_date = parse_date_safe(tmdb_w["end_date"])
 
     # 自动计算一级与二级分类（电影 / 电视剧 / 动漫剧 + 子分类），严格尊重字段锁
     apply_work_classification(work, runtime_cfg=runtime_cfg, respect_locks=True)

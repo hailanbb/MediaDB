@@ -138,7 +138,13 @@ class TMDBClient(BaseSourceClient):
             "append_to_response": "external_ids,alternative_titles,translations,content_ratings,credits,images,episode_groups",
             "include_image_language": "zh,zh-CN,zh-TW,en,ja,null",
         }
-        raw = await self.request_json("GET", f"{self.base_url}/tv/{tmdb_id}", params=req_params, headers=headers)
+        raw = await self.request_json(
+            "GET",
+            f"{self.base_url}/tv/{tmdb_id}",
+            params=req_params,
+            headers=headers,
+            operation="tmdb_detail",
+        )
         assert isinstance(raw, dict)
         return raw
 
@@ -188,7 +194,13 @@ class TMDBClient(BaseSourceClient):
             "append_to_response": "external_ids,alternative_titles,translations,release_dates,credits,images",
             "include_image_language": "zh,zh-CN,zh-TW,en,ja,null",
         }
-        raw = await self.request_json("GET", f"{self.base_url}/movie/{tmdb_id}", params=req_params, headers=headers)
+        raw = await self.request_json(
+            "GET",
+            f"{self.base_url}/movie/{tmdb_id}",
+            params=req_params,
+            headers=headers,
+            operation="tmdb_detail",
+        )
         assert isinstance(raw, dict)
         return raw
 
@@ -232,9 +244,17 @@ class TMDBClient(BaseSourceClient):
         return list(data.get("results", [])) if isinstance(data, dict) else []
 
     async def find_by_imdb_id(self, imdb_id: str, preferred_media_type: str = "tv") -> tuple[str, int] | None:
-        """通过 TMDB 官方 /find/{imdb_id} 接口将 IMDb ID 1:1 精确换算为真实 (media_type, tmdb_id)"""
-        cleaned = (imdb_id or "").strip()
+        """
+        通过 TMDB 官方 /find/{imdb_id} 接口将 IMDb ID 精确换算为 (media_type, tmdb_id)：
+        - 429 / 5xx / 网络错误 / 熔断异常一律向上抛出，严禁吞异常伪装为无匹配（避免误写负缓存）；
+        - 同类型多候选或仅在另一类型命中（影剧类型冲突）时记录到 _imdb_lookup_details 供人工核对，绝不自动切换影剧类型；
+        - 仅在明确无候选或 404 时返回 None 并标记 not_found。
+        """
+        cleaned = (imdb_id or "").strip().lower()
+        details_map: dict[str, dict[str, Any]] = getattr(self, "_imdb_lookup_details", None) or {}
+        self._imdb_lookup_details = details_map
         if not cleaned.startswith("tt"):
+            details_map[cleaned] = {"status": "invalid", "candidates": []}
             return None
         params, headers = self._auth_params_and_headers()
         try:
@@ -244,16 +264,61 @@ class TMDBClient(BaseSourceClient):
                 params={**params, "external_source": "imdb_id", "language": "zh-CN"},
                 headers=headers,
                 retries=1,
+                operation="tmdb_find_imdb",
             )
-            if not isinstance(data, dict):
+        except SourceFetchError as exc:
+            if exc.status_code == 404:
+                details_map[cleaned] = {"status": "not_found", "candidates": []}
                 return None
-            check_order = ("movie", "tv") if preferred_media_type == "movie" else ("tv", "movie")
-            for mt in check_order:
-                arr = data.get(f"{mt}_results") or []
-                if arr and arr[0].get("id"):
-                    return mt, int(arr[0]["id"])
-        except Exception:
+            raise
+
+        if not isinstance(data, dict):
+            details_map[cleaned] = {"status": "not_found", "candidates": []}
             return None
+
+        pref = "movie" if preferred_media_type == "movie" else "tv"
+        other = "tv" if pref == "movie" else "movie"
+        pref_hits = [x for x in (data.get(f"{pref}_results") or []) if isinstance(x, dict) and x.get("id")]
+        other_hits = [x for x in (data.get(f"{other}_results") or []) if isinstance(x, dict) and x.get("id")]
+
+        if len(pref_hits) == 1:
+            tid = int(pref_hits[0]["id"])
+            details_map[cleaned] = {"status": "matched", "media_type": pref, "tmdb_id": tid}
+            return pref, tid
+
+        if len(pref_hits) > 1:
+            details_map[cleaned] = {
+                "status": "needs_review",
+                "reason": "multiple_candidates",
+                "candidates": [
+                    {
+                        "media_type": pref,
+                        "tmdb_id": int(x["id"]),
+                        "title": x.get("title") or x.get("name") or "",
+                        "date": x.get("release_date") or x.get("first_air_date") or "",
+                    }
+                    for x in pref_hits[:5]
+                ],
+            }
+            return None
+
+        if other_hits:
+            details_map[cleaned] = {
+                "status": "needs_review",
+                "reason": "type_conflict",
+                "candidates": [
+                    {
+                        "media_type": other,
+                        "tmdb_id": int(x["id"]),
+                        "title": x.get("title") or x.get("name") or "",
+                        "date": x.get("release_date") or x.get("first_air_date") or "",
+                    }
+                    for x in other_hits[:5]
+                ],
+            }
+            return None
+
+        details_map[cleaned] = {"status": "not_found", "candidates": []}
         return None
 
     def _extract_credits(self, raw: dict[str, Any]) -> list[dict[str, Any]]:

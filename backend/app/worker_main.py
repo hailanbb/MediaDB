@@ -13,8 +13,8 @@ from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
-from app.db.init_db import init_database
-from app.db.session import close_engine
+from app.db.init_db import apply_rate_policies_from_db, init_database
+from app.db.session import close_engine, get_session_factory
 from app.services.ingest_jobs import recover_pending_ingest_items
 from app.services.scheduler import patrol_scheduler
 
@@ -35,6 +35,14 @@ async def _wait_inflight_drain(timeout_sec: float = 30.0) -> None:
         if int(st.get("in_flight_count") or 0) == 0:
             return
         await asyncio.sleep(0.5)
+
+
+async def _refresh_rate_policies_best_effort() -> None:
+    try:
+        async with get_session_factory()() as session:
+            await apply_rate_policies_from_db(session)
+    except Exception:
+        pass
 
 
 async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.0) -> None:
@@ -79,11 +87,15 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
     )
     logger.info("MediaDB worker started (fast=%d, bulk=%d)", settings.fast_workers, settings.bulk_workers)
 
+    last_policy_sync = time.monotonic()
     try:
         while not stop_event.is_set():
             poll_err = ""
             pending_cnt = 0
             await apply_pending_circuit_resets(applied_resets)
+            if (time.monotonic() - last_policy_sync) >= 30.0:
+                await _refresh_rate_policies_best_effort()
+                last_policy_sync = time.monotonic()
             try:
                 rec = await recover_pending_ingest_items(
                     reclaim_other_owners=False,
@@ -140,12 +152,28 @@ async def run_scheduler_role() -> None:
     await init_database(auto_migrate=False)
     await patrol_scheduler.start()
     _touch_heartbeat(hb_path)
-    await upsert_service_heartbeat(service_key="scheduler", role="scheduler", status="ok", mark_success=True)
+    init_st = patrol_scheduler.status()
+    await upsert_service_heartbeat(
+        service_key="scheduler",
+        role="scheduler",
+        status="ok",
+        meta={
+            "last_patrol_at": init_st.get("last_patrol_at"),
+            "oldest_overdue_seconds": init_st.get("oldest_overdue_seconds", 0),
+            "scheduler_status": init_st,
+            "sources_health": rate_circuit_manager.snapshot_status(),
+        },
+        mark_success=True,
+    )
     logger.info("MediaDB scheduler started")
 
+    last_policy_sync = time.monotonic()
     try:
         while not stop_event.is_set():
             await apply_pending_circuit_resets(applied_resets)
+            if (time.monotonic() - last_policy_sync) >= 30.0:
+                await _refresh_rate_policies_best_effort()
+                last_policy_sync = time.monotonic()
             _touch_heartbeat(hb_path)
             st = patrol_scheduler.status()
             await upsert_service_heartbeat(

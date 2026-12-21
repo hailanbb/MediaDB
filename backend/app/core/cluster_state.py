@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import time
 from typing import Any
+import uuid
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -13,11 +14,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import APP_VERSION
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
+from app.core.log_archiver import redact_sensitive_text
 from app.core.queue import task_queue
 from app.core.text_utils import today_cst
 from app.db.init_db import get_setting_value, set_setting_value
 from app.db.models import IngestJob, IngestJobItem, Season, ServiceHeartbeat, SourceDailyUsage, Work, utcnow
 from app.db.session import get_session_factory
+
+# 进程级唯一实例后缀：彻底消除容器内多角色共享 PID=1 时心跳自过滤误杀（E02）
+_PROCESS_BOOT_ID = uuid.uuid4().hex[:8]
+_OWN_INSTANCE_IDS: set[str] = set()
+
+
+def get_process_instance_id(role: str) -> str:
+    return f"{role}-{os.getpid()}-{_PROCESS_BOOT_ID}"[:64]
 
 
 async def upsert_service_heartbeat(
@@ -36,8 +46,12 @@ async def upsert_service_heartbeat(
     settings = get_settings()
     ident = settings.effective_build_identity()
     now = utcnow()
-    inst = (instance_id or f"{role}-{os.getpid()}")[:64]
-    err_clean = (last_error or "")[:500]
+    if instance_id:
+        inst = str(instance_id)[:64]
+    else:
+        inst = get_process_instance_id(role)
+        _OWN_INSTANCE_IDS.add(inst)
+    err_clean = redact_sensitive_text(last_error or "")[:500]
     meta_payload = dict(meta or {})
 
     try:
@@ -141,12 +155,17 @@ async def get_shared_source_daily_usage(day_str: str | None = None) -> dict[str,
         return {}
 
 
-async def read_cluster_health(*, worker_stale_seconds: int = 45, scheduler_stale_seconds: int = 90) -> dict[str, Any]:
+async def read_cluster_health(
+    *,
+    worker_stale_seconds: int = 45,
+    scheduler_stale_seconds: int = 90,
+    include_private_details: bool = False,
+) -> dict[str, Any]:
     """
     聚合整套集群健康视图（面向多角色拆分部署）：
     - 从数据库读取持久化待执行/执行中任务数与最老待处理等待时长；
-    - 从 service_heartbeats 读取 worker / scheduler / api 共享心跳、最后成功时间与最近错误；
-    - 断开独立 worker 后，能立即检测出消费停滞（worker_stalled=True）与积压告警。
+    - 从 service_heartbeats 读取 worker / scheduler / api 共享心跳、最后成功时间与停滞检测；
+    - 公开探针默认收敛输出（不暴露心跳 meta 与原始错误，仅管理端显式传 include_private_details=True 才返回）。
     """
     now = utcnow()
     factory = get_session_factory()
@@ -186,7 +205,7 @@ async def read_cluster_health(*, worker_stale_seconds: int = 45, scheduler_stale
             worker_alive = True
         if row.role == "scheduler" and healthy:
             scheduler_alive = True
-        services[row.service_key] = {
+        svc_entry: dict[str, Any] = {
             "role": row.role,
             "instance_id": row.instance_id,
             "status": "stale" if stale else row.status,
@@ -197,11 +216,13 @@ async def read_cluster_health(*, worker_stale_seconds: int = 45, scheduler_stale
             "build_commit": row.build_commit,
             "queue_backlog": int(row.queue_backlog or 0),
             "in_flight_count": int(row.in_flight_count or 0),
-            "last_error": row.last_error,
             "last_success_at": row.last_success_at.isoformat() if row.last_success_at else None,
             "updated_at": upd.isoformat(),
-            "meta": row.meta_json or {},
         }
+        if include_private_details:
+            svc_entry["last_error"] = redact_sensitive_text(row.last_error or "")
+            svc_entry["meta"] = row.meta_json or {}
+        services[row.service_key] = svc_entry
 
     settings = get_settings()
     split_mode = settings.normalized_app_role in ("api", "candidate")
@@ -285,7 +306,6 @@ async def build_aggregated_runtime_telemetry(
     now = utcnow()
     now_epoch = now.timestamp()
     settings = get_settings()
-    local_pid = os.getpid()
 
     hb_rows = list((await session.scalars(select(ServiceHeartbeat))).all())
     today_str = today_cst().isoformat()
@@ -336,6 +356,7 @@ async def build_aggregated_runtime_telemetry(
                 func.coalesce(func.sum(IngestJob.success_count), 0),
                 func.coalesce(func.sum(IngestJob.partial_count), 0),
                 func.coalesce(func.sum(IngestJob.failed_count), 0),
+                func.coalesce(func.sum(IngestJob.skipped_count), 0),
             ).where(
                 IngestJob.job_kind == "user_batch",
                 IngestJob.status.in_(("queued", "running")),
@@ -348,6 +369,23 @@ async def build_aggregated_runtime_telemetry(
     active_jobs_success = int(active_job_row[3] or 0)
     active_jobs_partial = int(active_job_row[4] or 0)
     active_jobs_failed = int(active_job_row[5] or 0)
+    active_jobs_skipped = int(active_job_row[6] or 0)
+
+    active_jobs_unique_works = 0
+    if active_jobs_count > 0:
+        active_uniq_subq = (
+            select(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+            .join(IngestJob, IngestJob.id == IngestJobItem.job_id)
+            .where(
+                IngestJob.job_kind == "user_batch",
+                IngestJob.status.in_(("queued", "running")),
+            )
+            .distinct()
+            .subquery()
+        )
+        active_jobs_unique_works = int(
+            await session.scalar(select(func.count()).select_from(active_uniq_subq)) or 0
+        )
 
     local_health = rate_circuit_manager.snapshot_status()
     remote_snaps: list[tuple[str, bool, float, dict[str, Any]]] = []
@@ -372,12 +410,15 @@ async def build_aggregated_runtime_telemetry(
             scheduler_hb_alive = alive
             scheduler_meta = meta
 
-        # 排除与当前进程相同 PID 的心跳，防止同进程重复累加
-        if row.instance_id == f"{row.role}-{local_pid}":
+        # 仅排除本进程自身写入的精确 instance_id，绝不按裸 PID 误杀不同容器的同号进程（修复 E02）
+        if row.instance_id in _OWN_INSTANCE_IDS:
             continue
         sh = meta.get("sources_health")
         if isinstance(sh, dict):
             remote_snaps.append((row.role, alive, upd_epoch, sh))
+
+    split_mode = settings.normalized_app_role in ("api", "candidate")
+    telemetry_incomplete = bool(split_mode and not worker_hb_alive)
 
     merged_sources: dict[str, dict[str, Any]] = {}
     for src in allowed_sources:
@@ -388,9 +429,22 @@ async def build_aggregated_runtime_telemetry(
         proc_fail = int(base.get("total_failures") or 0)
         consec_fail = int(base.get("consecutive_failures") or 0)
         cooldown_trig = int(base.get("cooldown_triggers") or 0)
+        blocked_skips = int(base.get("blocked_skips") or 0)
+        http_403_418 = int(base.get("http_403_418_count") or 0)
+        http_429 = int(base.get("http_429_count") or 0)
+        timeout_cnt = int(base.get("timeout_count") or 0)
         status = str(base.get("status") or "closed")
         retry_after = int(base.get("retry_after_seconds") or 0)
         last_err = str(base.get("last_error") or "")
+        last_risk_err = str(base.get("last_risk_error") or "")
+        last_risk_at = base.get("last_risk_at")
+        channel_stats: dict[str, int] = {
+            str(k): int(v or 0) for k, v in (base.get("channel_stats") or {}).items()
+        }
+        sent_1m = int(base.get("sent_1m") or 0)
+        sent_5m = int(base.get("sent_5m") or 0)
+        completed_5m = int(base.get("completed_5m") or 0)
+        latency_sum_5m = float(base.get("latency_sum_5m") or 0.0)
         reset_ts = float(reset_signals.get(src) or 0.0)
 
         # 按 worker -> scheduler 优先级合并跨容器实时指标
@@ -404,8 +458,27 @@ async def build_aggregated_runtime_telemetry(
             proc_req += int(r_item.get("total_requests") or 0)
             proc_fail += int(r_item.get("total_failures") or 0)
             cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
+            blocked_skips += int(r_item.get("blocked_skips") or 0)
+            http_403_418 += int(r_item.get("http_403_418_count") or 0)
+            http_429 += int(r_item.get("http_429_count") or 0)
+            timeout_cnt += int(r_item.get("timeout_count") or 0)
+            for ck, cv in (r_item.get("channel_stats") or {}).items():
+                channel_stats[str(ck)] = channel_stats.get(str(ck), 0) + int(cv or 0)
 
-            # 若管理端刚下发了重置信号且心跳早于重置时间，忽略旧心跳中的熔断/错误残留
+            r_risk_err = str(r_item.get("last_risk_error") or "").strip()
+            r_risk_at = r_item.get("last_risk_at")
+            if r_risk_err:
+                if not last_risk_at or (r_risk_at and str(r_risk_at) >= str(last_risk_at)):
+                    last_risk_err = r_risk_err
+                    last_risk_at = r_risk_at
+
+            if is_alive:
+                sent_1m += int(r_item.get("sent_1m") or 0)
+                sent_5m += int(r_item.get("sent_5m") or 0)
+                completed_5m += int(r_item.get("completed_5m") or 0)
+                latency_sum_5m += float(r_item.get("latency_sum_5m") or 0.0)
+
+            # 若管理端刚下发了重置信号且心跳早于重置时间，忽略旧心跳中的当前活跃熔断/错误残留（历史风控计数仍保留）
             was_reset_after_hb = reset_ts > 0 and hb_epoch < reset_ts and (now_epoch - reset_ts) < 120
             if was_reset_after_hb:
                 continue
@@ -426,6 +499,7 @@ async def build_aggregated_runtime_telemetry(
 
         total_req = max(proc_req, all_time_usage.get(src, 0))
         today_req = max(today_usage.get(src, 0), proc_req if all_time_usage.get(src, 0) == 0 else 0)
+        avg_lat = round(latency_sum_5m / completed_5m, 1) if completed_5m > 0 else None
         base.update(
             {
                 "status": status,
@@ -434,8 +508,24 @@ async def build_aggregated_runtime_telemetry(
                 "today_requests": today_req,
                 "total_failures": proc_fail,
                 "cooldown_triggers": cooldown_trig,
+                "blocked_skips": blocked_skips,
+                "http_403_418_count": http_403_418,
+                "http_429_count": http_429,
+                "timeout_count": timeout_cnt,
+                "last_risk_error": last_risk_err,
+                "last_risk_at": last_risk_at,
+                "channel_stats": channel_stats,
                 "retry_after_seconds": retry_after if status == "open" else 0,
                 "last_error": last_err,
+                "sent_1m": sent_1m,
+                "sent_5m": sent_5m,
+                "completed_5m": completed_5m,
+                "actual_rps_1m": round(sent_1m / 60.0, 3),
+                "actual_rpm_1m": round(float(sent_1m), 1),
+                "actual_rps_5m": round(sent_5m / 300.0, 3),
+                "actual_rpm_5m": round(sent_5m / 5.0, 1),
+                "avg_latency_ms": avg_lat,
+                "telemetry_incomplete": telemetry_incomplete,
             }
         )
         merged_sources[src] = base
@@ -461,6 +551,7 @@ async def build_aggregated_runtime_telemetry(
     q_stats["failed"] = max(int(q_stats.get("failed") or 0), db_fail_total)
     eff_q["stats"] = q_stats
     eff_q["worker_online"] = worker_online
+    eff_q["telemetry_incomplete"] = telemetry_incomplete
     eff_q["db_pending_items"] = db_pending_items
     eff_q["db_pending_unique_works"] = db_pending_unique
     eff_q["db_claimed_items"] = db_claimed_items
@@ -470,6 +561,8 @@ async def build_aggregated_runtime_telemetry(
     eff_q["active_jobs_success"] = active_jobs_success
     eff_q["active_jobs_partial"] = active_jobs_partial
     eff_q["active_jobs_failed"] = active_jobs_failed
+    eff_q["active_jobs_skipped"] = active_jobs_skipped
+    eff_q["active_jobs_unique_works"] = active_jobs_unique_works
 
     eff_sched = dict(local_scheduler_status or {})
     remote_sched = scheduler_meta.get("scheduler_status") if isinstance(scheduler_meta.get("scheduler_status"), dict) else {}
@@ -482,49 +575,166 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
-    # 全自动裁决与周期自愈进度聚合（季级裁决分布 + 待复核作品到期态势 + 系统自愈重抓队列）
-    adj_rows = (
+    # 全自动裁决与周期自愈进度聚合（严格排除演示数据，修正 PT 暂定分类 E03，按作品去重归类生命周期）
+    season_adj_rows = (
         await session.execute(
-            select(Season.adjudication_source, func.count(Season.id))
-            .where(Season.season_number >= 1)
-            .group_by(Season.adjudication_source)
+            select(Season.work_id, Season.adjudication_source, Season.field_locks)
+            .join(Work, Work.id == Season.work_id)
+            .where(Work.is_demo.is_(False), Season.season_number >= 1)
         )
     ).all()
     dual_consensus_seasons = 0
     pt_verified_seasons = 0
     single_authority_seasons = 0
     pending_recheck_seasons = 0
-    for adj_src, cnt in adj_rows:
-        c = int(cnt or 0)
+    manual_locked_seasons = 0
+    unknown_adjudication_seasons = 0
+    dispute_work_ids: set[int] = set()
+    for wid, adj_src, flocks in season_adj_rows:
         key = str(adj_src or "")
-        if key == "tmdb_douban_consensus":
-            dual_consensus_seasons += c
-        elif key in ("mediaflow_pt_verified", "mediaflow_pt_tentative_lower_bound"):
-            pt_verified_seasons += c
-        elif key == "auto_priority_recheck":
-            pending_recheck_seasons += c
+        is_locked_ep = bool((flocks or {}).get("total_episodes"))
+        if is_locked_ep:
+            manual_locked_seasons += 1
+        elif key == "tmdb_douban_consensus":
+            dual_consensus_seasons += 1
+        elif key == "mediaflow_pt_verified":
+            pt_verified_seasons += 1
+        elif key in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound"):
+            pending_recheck_seasons += 1
+            dispute_work_ids.add(int(wid))
+        elif key == "single_authority" or key.startswith("single_"):
+            single_authority_seasons += 1
         else:
-            single_authority_seasons += c
+            unknown_adjudication_seasons += 1
 
-    recheck_works_total = int(
-        await session.scalar(select(func.count(Work.id)).where(Work.needs_recheck.is_(True))) or 0
-    )
-    due_recheck_works = int(
-        await session.scalar(
-            select(func.count(Work.id)).where(
-                Work.needs_recheck.is_(True),
-                Work.next_check_at.is_not(None),
-                Work.next_check_at <= now,
-            )
+    recheck_works_rows = (
+        await session.execute(
+            select(
+                Work.id,
+                Work.media_type,
+                Work.tmdb_id,
+                Work.next_check_at,
+                Work.sync_status,
+                Work.adjudication_summary,
+            ).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
         )
-        or 0
+    ).all()
+    recheck_works_total = len(recheck_works_rows)
+
+    active_by_target: dict[tuple[str, int], dict[str, bool]] = {}
+    if recheck_works_rows:
+        cand_tids = sorted({int(r[2]) for r in recheck_works_rows})
+        recheck_keys = {(str(r[1]), int(r[2])) for r in recheck_works_rows}
+        for i in range(0, len(cand_tids), 500):
+            chunk = cand_tids[i : i + 500]
+            act_rows = (
+                await session.execute(
+                    select(
+                        IngestJobItem.media_type,
+                        IngestJobItem.tmdb_id,
+                        IngestJobItem.status,
+                        IngestJobItem.lease_expires_at,
+                        IngestJobItem.next_retry_at,
+                    ).where(
+                        IngestJobItem.tmdb_id.in_(chunk),
+                        IngestJobItem.status.in_(("pending", "claimed")),
+                    )
+                )
+            ).all()
+            for mt, tid, st, lexp, nret in act_rows:
+                tk = (str(mt), int(tid))
+                if tk not in recheck_keys:
+                    continue
+                bucket = active_by_target.setdefault(
+                    tk,
+                    {"running": False, "queued": False, "backoff": False, "expired_lease": False},
+                )
+                if st == "claimed":
+                    exp_dt = lexp.replace(tzinfo=timezone.utc) if (lexp and lexp.tzinfo is None) else lexp
+                    if exp_dt is not None and exp_dt > now:
+                        bucket["running"] = True
+                    else:
+                        bucket["expired_lease"] = True
+                elif st == "pending":
+                    ret_dt = nret.replace(tzinfo=timezone.utc) if (nret and nret.tzinfo is None) else nret
+                    if ret_dt is None or ret_dt <= now:
+                        bucket["queued"] = True
+                    else:
+                        bucket["backoff"] = True
+
+    stage_counts = {
+        "running": 0,
+        "queued": 0,
+        "backoff": 0,
+        "due": 0,
+        "future": 0,
+        "unscheduled": 0,
+    }
+    expired_lease_works = 0
+    due_recheck_works = 0
+    oldest_overdue_dt: datetime | None = None
+    next_future_dt: datetime | None = None
+    reason_counts = {
+        "source_cooldown_or_error": 0,
+        "episode_dispute": 0,
+        "low_confidence_or_season_gap": 0,
+        "legacy_unknown": 0,
+    }
+
+    for wid, mt, tid, nchk, sync_st, summary in recheck_works_rows:
+        tk = (str(mt), int(tid))
+        act = active_by_target.get(tk) or {}
+        if act.get("expired_lease"):
+            expired_lease_works += 1
+
+        nchk_utc = nchk.replace(tzinfo=timezone.utc) if (nchk and nchk.tzinfo is None) else nchk
+        if nchk_utc is not None:
+            if nchk_utc <= now:
+                due_recheck_works += 1
+                if oldest_overdue_dt is None or nchk_utc < oldest_overdue_dt:
+                    oldest_overdue_dt = nchk_utc
+            else:
+                if next_future_dt is None or nchk_utc < next_future_dt:
+                    next_future_dt = nchk_utc
+
+        if act.get("running"):
+            stage_counts["running"] += 1
+        elif act.get("queued"):
+            stage_counts["queued"] += 1
+        elif act.get("backoff"):
+            stage_counts["backoff"] += 1
+        elif nchk_utc is None:
+            stage_counts["unscheduled"] += 1
+        elif nchk_utc <= now:
+            stage_counts["due"] += 1
+        else:
+            stage_counts["future"] += 1
+
+        summary_s = str(summary or "")
+        matched_any_reason = False
+        if (
+            sync_st == "partial"
+            or "豆瓣" in summary_s
+            or "外部源异常" in summary_s
+            or "冷却" in summary_s
+            or "暂忙" in summary_s
+        ):
+            reason_counts["source_cooldown_or_error"] += 1
+            matched_any_reason = True
+        if int(wid) in dispute_work_ids or "不一致" in summary_s or "分歧" in summary_s or "暂采纳" in summary_s:
+            reason_counts["episode_dispute"] += 1
+            matched_any_reason = True
+        if "置信度不足" in summary_s or "部分季抓取失败" in summary_s:
+            reason_counts["low_confidence_or_season_gap"] += 1
+            matched_any_reason = True
+        if not matched_any_reason:
+            reason_counts["legacy_unknown"] += 1
+
+    oldest_overdue_recheck_sec = (
+        max(0, int((now - oldest_overdue_dt).total_seconds())) if oldest_overdue_dt is not None else 0
     )
-    next_recheck_dt = await session.scalar(
-        select(func.min(Work.next_check_at)).where(
-            Work.needs_recheck.is_(True),
-            Work.next_check_at.is_not(None),
-        )
-    )
+    earliest_recheck_dt = oldest_overdue_dt or next_future_dt
+
     sys_heal_rows = (
         await session.execute(
             select(IngestJobItem.status, func.count(IngestJobItem.id))
@@ -540,9 +750,17 @@ async def build_aggregated_runtime_telemetry(
         "pt_verified_seasons": pt_verified_seasons,
         "single_authority_seasons": single_authority_seasons,
         "pending_recheck_seasons": pending_recheck_seasons,
+        "manual_locked_seasons": manual_locked_seasons,
+        "unknown_adjudication_seasons": unknown_adjudication_seasons,
         "recheck_works_total": recheck_works_total,
         "due_recheck_works": due_recheck_works,
-        "next_recheck_at": next_recheck_dt.isoformat() if next_recheck_dt else None,
+        "recheck_stages": stage_counts,
+        "recheck_expired_lease_works": expired_lease_works,
+        "recheck_reasons": reason_counts,
+        "oldest_overdue_recheck_at": oldest_overdue_dt.isoformat() if oldest_overdue_dt else None,
+        "oldest_overdue_recheck_seconds": oldest_overdue_recheck_sec,
+        "next_future_recheck_at": next_future_dt.isoformat() if next_future_dt else None,
+        "next_recheck_at": earliest_recheck_dt.isoformat() if earliest_recheck_dt else None,
         "healing_pending": sys_heal_counts.get("pending", 0),
         "healing_running": sys_heal_counts.get("claimed", 0),
         "healing_completed": sys_heal_counts.get("succeeded", 0) + sys_heal_counts.get("partial", 0),

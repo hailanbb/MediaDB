@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import APP_VERSION
 from app.api.deps import require_admin
 from app.core.cache import cache
-from app.core.cluster_state import build_aggregated_runtime_telemetry, record_circuit_reset_signal
+from app.core.cluster_state import (
+    build_aggregated_runtime_telemetry,
+    read_cluster_health,
+    record_circuit_reset_signal,
+)
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import current_cst_week_key, list_weekly_log_archives
@@ -82,7 +86,10 @@ from app.services.ingest_jobs import (
     cancel_pending_ingest_job,
     create_and_enqueue_ingest_job,
     deduplicate_pending_user_jobs,
+    list_ingest_job_items_paginated,
+    preview_or_retry_job_items,
     serialize_ingest_job,
+    serialize_ingest_jobs_batch,
 )
 from app.services.mediaflow_pt import test_mediaflow_connection
 from app.services.poster_storage import (
@@ -128,6 +135,7 @@ class WorkPatchRequest(BaseModel):
     updates: dict[str, Any] = Field(default_factory=dict)
     lock_updated_fields: bool = True
     unlock_fields: list[str] = Field(default_factory=list)
+    expected_data_version: int | None = None
 
 
 class SeasonPatchRequest(BaseModel):
@@ -149,6 +157,15 @@ class ExternalLinkBindRequest(BaseModel):
     external_id: str = Field(..., min_length=1)
     external_url: str = ""
     lock: bool = True
+    allow_unlock: bool = False
+
+
+class RetryJobItemsRequest(BaseModel):
+    statuses: list[str] = Field(default_factory=lambda: ["failed", "partial"])
+    item_ids: list[int] | None = None
+    apply: bool = False
+    idempotency_key: str | None = None
+    include_confirmed_404: bool = False
 
 
 class BulkImportIdsRequest(BaseModel):
@@ -261,15 +278,74 @@ async def get_dashboard(
     works_total = movie_count + tv_count + anime_count
 
     demo_count = int(await session.scalar(select(func.count(Work.id)).where(Work.is_demo.is_(True))) or 0)
-    recheck_count = int(await session.scalar(select(func.count(Work.id)).where(Work.needs_recheck.is_(True))) or 0)
+    recheck_count = int(
+        await session.scalar(
+            select(func.count(Work.id)).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+        )
+        or 0
+    )
     seasons_total = int(await session.scalar(select(func.count(Season.id))) or 0)
     episodes_total = int(await session.scalar(select(func.count(Episode.id))) or 0)
     airing_seasons = int(
         await session.scalar(select(func.count(Season.id)).where(Season.season_broadcast_status == "airing")) or 0
     )
 
+    # 精确区分正片季（S01+）与特典季（S00）、正片单集与非正片单集（统一排除演示数据，不改动存量播期字段）
+    regular_seasons_total = int(
+        await session.scalar(
+            select(func.count(Season.id))
+            .join(Work, Work.id == Season.work_id)
+            .where(Work.is_demo.is_(False), Season.season_number >= 1)
+        )
+        or 0
+    )
+    special_seasons_total = int(
+        await session.scalar(
+            select(func.count(Season.id))
+            .join(Work, Work.id == Season.work_id)
+            .where(Work.is_demo.is_(False), Season.season_number == 0)
+        )
+        or 0
+    )
+    airing_regular_seasons = int(
+        await session.scalar(
+            select(func.count(Season.id))
+            .join(Work, Work.id == Season.work_id)
+            .where(Work.is_demo.is_(False), Season.season_number >= 1, Season.season_broadcast_status == "airing")
+        )
+        or 0
+    )
+    airing_special_seasons = int(
+        await session.scalar(
+            select(func.count(Season.id))
+            .join(Work, Work.id == Season.work_id)
+            .where(Work.is_demo.is_(False), Season.season_number == 0, Season.season_broadcast_status == "airing")
+        )
+        or 0
+    )
+    regular_episodes_total = int(
+        await session.scalar(
+            select(func.count(Episode.id))
+            .join(Work, Work.id == Episode.work_id)
+            .where(Work.is_demo.is_(False), Episode.season_number >= 1, Episode.is_regular.is_(True))
+        )
+        or 0
+    )
+    non_regular_episodes_total = int(
+        await session.scalar(
+            select(func.count(Episode.id))
+            .join(Work, Work.id == Episode.work_id)
+            .where(
+                Work.is_demo.is_(False),
+                (Episode.season_number <= 0) | (Episode.is_regular.is_(False)),
+            )
+        )
+        or 0
+    )
+
     sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
     runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    emby_auto_state = await get_setting_value(session, "emby_auto_sync_state") or {}
     tmdb_configured = bool(((sources_cfg.get("sources") or {}).get("tmdb") or {}).get("api_key"))
     mf_cfg = runtime_cfg.get("mediaflow") or {}
     mediaflow_enabled = bool(mf_cfg.get("enabled") and mf_cfg.get("base_url"))
@@ -292,14 +368,22 @@ async def get_dashboard(
             "seasons_total": seasons_total,
             "episodes_total": episodes_total,
             "airing_seasons": airing_seasons,
+            "regular_seasons_total": regular_seasons_total,
+            "special_seasons_total": special_seasons_total,
+            "airing_regular_seasons": airing_regular_seasons,
+            "airing_special_seasons": airing_special_seasons,
+            "regular_episodes_total": regular_episodes_total,
+            "non_regular_episodes_total": non_regular_episodes_total,
             "recheck_count": recheck_count,
             "demo_count": demo_count,
         },
         "category_breakdown": breakdown,
+        "docs_enabled": bool(get_settings().enable_docs),
         "tmdb_configured": tmdb_configured,
         "mediaflow_enabled": mediaflow_enabled,
         "emby_configured": emby_configured,
         "emby_auto_sync": emby_auto_sync,
+        "emby_last_auto_sync": emby_auto_state if isinstance(emby_auto_state, dict) else {},
         "sources_health": telemetry["sources_health"],
         "queue": telemetry["queue"],
         "scheduler": telemetry["scheduler"],
@@ -313,6 +397,22 @@ async def get_dashboard(
     }
 
 
+@router.get("/cluster-health")
+async def admin_cluster_health(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
+    """管理端完整集群健康诊断（含脱敏错误与服务元数据，需管理员鉴权）"""
+    settings = get_settings()
+    ident = settings.effective_build_identity()
+    data = await read_cluster_health(include_private_details=True)
+    return {
+        "service": "mediadb",
+        "version": APP_VERSION,
+        "slot": ident["slot"],
+        "release_tag": ident["release_tag"],
+        "build_commit": ident["build_commit"],
+        **data,
+    }
+
+
 # ==================== 3. 影视资料库检索、豆瓣风详情与按需维护 ====================
 
 @router.get("/works")
@@ -322,6 +422,7 @@ async def admin_list_works(
     sub_category: str | None = Query(default=None),
     media_type: str | None = Query(default=None),
     work_status: str | None = Query(default=None),
+    recheck_filter: str | None = Query(default=None),
     year_band: str | None = Query(default=None),
     sort_by: str = Query(default="updated_desc"),
     page: int = Query(default=1, ge=1),
@@ -336,6 +437,7 @@ async def admin_list_works(
         category_group=category_group,
         sub_category=sub_category,
         work_status=work_status,
+        recheck_filter=recheck_filter,
         year_band=year_band,
         sort_by=sort_by,
         page=page,
@@ -343,7 +445,7 @@ async def admin_list_works(
     )
     breakdown = await _compute_category_breakdown(session)
     # 管理台与浏览器同源，海报/头像一律返回相对路径 /posters/...，避免 public_base_url 为内网 IP 或协议不一致时裂图
-    items = await serialize_works_batch(session, rows, "", include_seasons=True)
+    items = await serialize_works_batch(session, rows, "", include_seasons=True, include_admin_fields=True)
     return {
         "total": total,
         "page": page,
@@ -512,6 +614,7 @@ async def admin_get_work_detail(
         episodes_season_number=target_ep_season,
         include_cast=True,
         include_episode_groups=True,
+        include_admin_fields=True,
     )
 
     if include_episodes == "all":
@@ -585,6 +688,11 @@ async def admin_patch_work(
     work = await session.get(Work, work_id)
     if work is None:
         raise HTTPException(status_code=404, detail="作品不存在")
+    if body.expected_data_version is not None and int(work.data_version) != int(body.expected_data_version):
+        raise HTTPException(
+            status_code=409,
+            detail=f"作品已被其他任务或管理员更新（当前版本 v{work.data_version}，提交基线 v{body.expected_data_version}），请刷新后重试",
+        )
 
     editable = {
         "title", "original_title", "en_title", "aliases", "sort_title", "is_anime",
@@ -740,18 +848,17 @@ async def admin_patch_work(
         if new_sub != prev_sub and "sub_category" not in changed_fields:
             changed_fields.append("sub_category")
 
-    # 若当前作品变为非动漫，同步清理遗留的 Bangumi 评分、链接与快照
+    # 若当前作品变为非动漫，停止让 Bangumi 评分参与展示，但保留历史原始 SourceSnapshot 证据以防误切丢证
     if not (work.is_anime or work.category_group == "anime") and any(
         k in changed_fields for k in ("is_anime", "category_group", "genres")
     ):
         if isinstance(work.multi_ratings, dict) and "bangumi" in work.multi_ratings:
             work.multi_ratings = {k: v for k, v in work.multi_ratings.items() if k != "bangumi"}
-        await session.execute(
-            delete(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "bangumi")
-        )
-        await session.execute(
-            delete(SourceSnapshot).where(SourceSnapshot.work_id == work.id, SourceSnapshot.source == "bangumi")
-        )
+
+    if "work_status" in changed_fields:
+        all_seasons = list((await session.scalars(select(Season).where(Season.work_id == work.id))).all())
+        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+        work.next_check_at = compute_next_check_at(work, all_seasons, runtime_cfg.get("scheduler") or {})
 
     if changed_fields:
         await sync_search_document(session, work)
@@ -862,7 +969,10 @@ async def admin_patch_season(
     season.field_locks = locks
 
     if changed_fields:
+        all_seasons = list((await session.scalars(select(Season).where(Season.work_id == work_id))).all())
         await recalculate_season_aggregates(session, work, season)
+        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+        work.next_check_at = compute_next_check_at(work, all_seasons, runtime_cfg.get("scheduler") or {})
         await record_work_change(session, work, "season", f"更新第 {season_number} 季: {changed_fields}")
         await session.commit()
         await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
@@ -878,8 +988,11 @@ async def admin_patch_season(
         "season": {
             "season_number": season.season_number,
             "season_name": season.season_name,
+            "season_overview": season.season_overview,
+            "season_air_date": season.season_air_date.isoformat() if season.season_air_date else None,
             "total_episodes": season.total_episodes,
             "season_broadcast_status": season.season_broadcast_status,
+            "continuing_announcement": season.continuing_announcement,
             "aired_regular_count": season.aired_regular_count,
             "regular_episode_count": season.regular_episode_count,
             "last_episode_air_date": season.last_episode_air_date.isoformat() if season.last_episode_air_date else None,
@@ -1125,22 +1238,92 @@ async def admin_bind_external_link(
     work = await session.get(Work, work_id)
     if work is None:
         raise HTTPException(status_code=404, detail="作品不存在")
+    cleaned_id = body.external_id.strip()
+    if not cleaned_id:
+        raise HTTPException(status_code=422, detail="外部平台 ID 不能为空或纯空白")
+    if body.season_number < -1:
+        raise HTTPException(status_code=422, detail="season_number 必须为 -1（作品级）或非负季号")
+    if body.season_number >= 0:
+        if work.media_type != "tv":
+            raise HTTPException(status_code=422, detail="电影作品仅支持作品级（season_number=-1）外部 ID 绑定")
+        season_exists = await session.scalar(
+            select(Season.id).where(Season.work_id == work.id, Season.season_number == body.season_number).limit(1)
+        )
+        if season_exists is None:
+            raise HTTPException(status_code=422, detail=f"第 {body.season_number} 季不存在，无法绑定单季外部 ID")
     if body.source == "bangumi" and not (work.is_anime or work.category_group == "anime"):
         raise HTTPException(status_code=400, detail="非动漫作品不支持绑定或展示 Bangumi 信息")
+
+    prev_link = await session.scalar(
+        select(ExternalLink).where(
+            ExternalLink.work_id == work.id,
+            ExternalLink.season_number == body.season_number,
+            ExternalLink.source == body.source,
+        )
+    )
+    old_id = prev_link.external_id if prev_link else ""
+
     link = await upsert_external_link(
         session,
         work.id,
         body.source,
-        body.external_id.strip(),
+        cleaned_id,
         season_number=body.season_number,
         external_url=body.external_url.strip(),
         confidence=1.0,
         lock=body.lock,
+        allow_unlock=body.allow_unlock,
     )
-    await record_work_change(session, work, "metadata", f"绑定外部 ID {body.source}={body.external_id} (S{body.season_number})")
+    # 若重绑为不同外部 ID，清除对应旧外部 ID 的快照，防止后续融合混入旧对象数据
+    if old_id and old_id != cleaned_id:
+        await session.execute(
+            delete(SourceSnapshot).where(
+                SourceSnapshot.work_id == work.id,
+                SourceSnapshot.season_number == body.season_number,
+                SourceSnapshot.source == body.source,
+                SourceSnapshot.external_id == old_id,
+            )
+        )
+    await sync_search_document(session, work)
+    await record_work_change(
+        session,
+        work,
+        "metadata",
+        f"绑定外部 ID {body.source}={cleaned_id} (S{body.season_number}, lock={body.lock})",
+    )
     await session.commit()
     await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
-    return {"ok": True, "link_id": link.id if link else None}
+    return {"ok": True, "link_id": link.id if link else None, "is_locked": bool(link.is_locked) if link else False}
+
+
+@router.delete("/works/{work_id}/external-links")
+async def admin_unbind_external_link(
+    work_id: int,
+    source: str = Query(..., pattern="^(imdb|douban|neodb|bangumi)$"),
+    season_number: int = Query(default=-1, ge=-1),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """受审计的外部平台 ID 解绑接口（移除锁定绑定并清理对应旧快照关联）"""
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    existing = await session.scalar(
+        select(ExternalLink).where(
+            ExternalLink.work_id == work.id,
+            ExternalLink.season_number == season_number,
+            ExternalLink.source == source,
+        )
+    )
+    if existing is None:
+        return {"ok": True, "removed": False}
+    old_id = existing.external_id
+    await session.delete(existing)
+    await sync_search_document(session, work)
+    await record_work_change(session, work, "metadata", f"解绑外部 ID {source}={old_id} (S{season_number})")
+    await session.commit()
+    await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    return {"ok": True, "removed": True, "old_external_id": old_id}
 
 
 @router.post("/works/{work_id}/poster")
@@ -1448,7 +1631,7 @@ async def admin_list_import_jobs(
     if not include_system:
         stmt = stmt.where(IngestJob.job_kind == "user_batch")
     rows = list((await session.scalars(stmt.order_by(IngestJob.created_at.desc()).limit(30))).all())
-    return [await serialize_ingest_job(session, j, include_items=False) for j in rows]
+    return await serialize_ingest_jobs_batch(session, rows, include_failed_summary=False)
 
 
 @router.get("/imports/jobs/{job_id}")
@@ -1462,6 +1645,52 @@ async def admin_get_import_job_detail(
     if job is None:
         raise HTTPException(status_code=404, detail=f"导入任务 #{job_id} 不存在")
     return await serialize_ingest_job(session, job, include_items=include_items)
+
+
+@router.get("/imports/jobs/{job_id}/items")
+async def admin_list_import_job_items(
+    job_id: int,
+    status: str = Query(default="issues", description="筛选状态: issues|failed|partial|succeeded|pending|claimed|skipped|all"),
+    error_category: str | None = Query(default=None),
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按自增主键游标分页查询导入任务明细（支持第 201+ 条异常查阅，批次结束后长期可查）"""
+    try:
+        return await list_ingest_job_items_paginated(
+            session,
+            job_id,
+            status=status,
+            error_category=error_category,
+            after_id=after_id,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/imports/jobs/{job_id}/retry-failed")
+async def admin_retry_import_job_items(
+    job_id: int,
+    body: RetryJobItemsRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """安全预览或幂等重试失败/部分完成项（保留原批次历史结果，创建关联新批次）"""
+    try:
+        return await preview_or_retry_job_items(
+            session,
+            job_id,
+            statuses=tuple(body.statuses or ["failed", "partial"]),
+            item_ids=body.item_ids,
+            apply=body.apply,
+            idempotency_key=body.idempotency_key,
+            include_confirmed_404=body.include_confirmed_404,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/imports/jobs/deduplicate")
@@ -1498,15 +1727,30 @@ async def admin_scan_emby_inventory(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """扫描 Emby 服务器顶层电影与剧集，返回与本地资料库的差量对比报告"""
+    """只读预览扫描 Emby 服务器顶层电影与剧集（不覆写正式同步水位与 IMDb 正式缓存状态）"""
     try:
         scan = await scan_emby_inventory_delta(
             session,
             library_ids_override=body.library_ids if body else None,
+            persist_imdb_state=False,
         )
         return {"ok": True, **{k: v for k, v in scan.items() if not k.startswith("_")}}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/imports/emby/status")
+async def admin_get_emby_sync_status(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """返回 Emby 最近一次定时同步与手动同步的持久化回执（扫描完成 / 任务已持久化 / 错误摘要）"""
+    auto_state = await get_setting_value(session, "emby_auto_sync_state") or {}
+    manual_state = await get_setting_value(session, "emby_last_manual_sync_state") or {}
+    return {
+        "auto_sync": auto_state if isinstance(auto_state, dict) else {},
+        "manual_sync": manual_state if isinstance(manual_state, dict) else {},
+    }
 
 
 @router.post("/imports/emby/sync")
@@ -1634,6 +1878,32 @@ async def admin_update_runtime_settings(
 ) -> dict[str, Any]:
     existing = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
     merged = merge_runtime_config_secrets(payload, existing)
+    sched = merged.get("scheduler")
+    if isinstance(sched, dict):
+        if "airing_interval_hours" in sched:
+            try:
+                v = int(sched["airing_interval_hours"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="airing_interval_hours 必须为整数")
+            if v < 1 or v > 168:
+                raise HTTPException(status_code=422, detail="airing_interval_hours 必须在 1~168 小时之间")
+            sched["airing_interval_hours"] = v
+        if "recheck_interval_hours" in sched:
+            try:
+                v = int(sched["recheck_interval_hours"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="recheck_interval_hours 必须为整数")
+            if v < 1 or v > 168:
+                raise HTTPException(status_code=422, detail="recheck_interval_hours 必须在 1~168 小时之间")
+            sched["recheck_interval_hours"] = v
+        if "patrol_batch_limit" in sched:
+            try:
+                v = int(sched["patrol_batch_limit"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="patrol_batch_limit 必须为整数")
+            if v < 1 or v > 200:
+                raise HTTPException(status_code=422, detail="patrol_batch_limit 必须在 1~200 之间")
+            sched["patrol_batch_limit"] = v
     await set_setting_value(session, "runtime_config", merged)
     await session.commit()
     await cache.clear()

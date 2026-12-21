@@ -91,14 +91,20 @@ def serialize_season(
     return data
 
 
-def _build_work_base_payload(work: Work, links: list[ExternalLink], public_base: str) -> dict[str, Any]:
+def _build_work_base_payload(
+    work: Work,
+    links: list[ExternalLink],
+    public_base: str,
+    *,
+    include_admin_fields: bool = False,
+) -> dict[str, Any]:
     cat_label = (CATEGORY_TREE.get(work.category_group) or {}).get("label", "电视剧")
     anime_flag = is_work_anime(work)
     raw_ratings = dict(work.multi_ratings or {})
     if not anime_flag:
         raw_ratings.pop("bangumi", None)
 
-    return {
+    payload: dict[str, Any] = {
         "id": work.id,
         "tmdb_id": work.tmdb_id,
         "media_type": work.media_type,
@@ -145,6 +151,22 @@ def _build_work_base_payload(work: Work, links: list[ExternalLink], public_base:
         "created_at": work.created_at.isoformat() if work.created_at else None,
         "updated_at": work.updated_at.isoformat() if work.updated_at else None,
     }
+    if include_admin_fields:
+        payload["next_check_at"] = work.next_check_at.isoformat() if work.next_check_at else None
+        payload["poster_source_url"] = work.poster_source_url or ""
+        payload["external_links_detail"] = [
+            {
+                "season_number": int(l.season_number),
+                "source": l.source,
+                "external_id": l.external_id,
+                "external_url": l.external_url or "",
+                "is_locked": bool(l.is_locked),
+                "confidence": float(l.confidence or 1.0),
+            }
+            for l in links
+            if anime_flag or l.source != "bangumi"
+        ]
+    return payload
 
 
 async def serialize_works_batch(
@@ -153,6 +175,7 @@ async def serialize_works_batch(
     public_base: str,
     *,
     include_seasons: bool = False,
+    include_admin_fields: bool = False,
 ) -> list[dict[str, Any]]:
     """
     批量序列化整页作品（消除 N+1 查询）：
@@ -185,7 +208,7 @@ async def serialize_works_batch(
     for w in works:
         wid = int(w.id)
         w_links = links_by_work.get(wid, [])
-        item = _build_work_base_payload(w, w_links, public_base)
+        item = _build_work_base_payload(w, w_links, public_base, include_admin_fields=include_admin_fields)
         if include_seasons:
             anime_flag = is_work_anime(w)
             item["seasons"] = [
@@ -207,10 +230,11 @@ async def serialize_work_full(
     include_cast: bool = True,
     include_episode_groups: bool = False,
     regular_only: bool = False,
+    include_admin_fields: bool = False,
 ) -> dict[str, Any]:
     links = list((await session.scalars(select(ExternalLink).where(ExternalLink.work_id == work.id))).all())
     anime_flag = is_work_anime(work)
-    payload = _build_work_base_payload(work, links, public_base)
+    payload = _build_work_base_payload(work, links, public_base, include_admin_fields=include_admin_fields)
 
     if include_cast:
         stmt = (

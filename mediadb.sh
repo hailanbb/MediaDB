@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.3)
+# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.4)
 # 适用系统：Ubuntu 22.04 / 24.04 LTS (Bash 5 + Docker Compose v2)
 # 特性：
 #   - 可单文件下载直接安装，安装后从任意工作目录运行均定位同一套服务与数据
@@ -12,7 +12,7 @@
 set -u
 set -o pipefail
 
-SCRIPT_VERSION="1.2.3"
+SCRIPT_VERSION="1.2.4"
 DEFAULT_REPO_URL="${MEDIADB_REPO_URL:-https://github.com/hailanbb/MediaDB.git}"
 DEFAULT_INSTALL_DIR="${MEDIADB_INSTALL_DIR:-/root/docker/MediaDB}"
 DEFAULT_DATA_DIR="${MEDIADB_DEFAULT_DATA_DIR:-./data}"
@@ -726,24 +726,37 @@ perform_backup_core() {
     return 1
   fi
 
-  # 可选归档海报目录，并始终记录海报文件清单
-  local posters_dir="${ddir}/posters"
+  # 按真实独立海报目录（MEDIADB_POSTER_DIR）记录文件清单与可选归档，杜绝硬编码 data_root_dir/posters
+  local posters_dir
+  posters_dir="$(poster_root_dir)"
   local posters_manifest="${stage_dir}/posters_manifest.txt"
-  if [[ -d "$posters_dir" ]]; then
+  local posters_readable="false"
+  if [[ -d "$posters_dir" && -r "$posters_dir" ]]; then
+    posters_readable="true"
     (cd "$posters_dir" && find . -type f | sed 's|^\./||' | sort) > "$posters_manifest"
   else
     : > "$posters_manifest"
+    warn "海报目录不存在或不可读：${posters_dir}（请核对 MEDIADB_POSTER_DIR 与 NAS 挂载状态）。"
   fi
   local posters_count
   posters_count=$(wc -l < "$posters_manifest" | tr -d ' ')
   local posters_archived="false"
-  if [[ "$include_posters" == "yes" && -d "$posters_dir" ]]; then
-    info "正在归档本地海报目录（共 ${posters_count} 个文件）..."
-    if tar -czf "${stage_dir}/posters.tar.gz" -C "$ddir" posters; then
+  local posters_sha=""
+  local posters_layout=""
+  if [[ "$include_posters" == "yes" ]]; then
+    if [[ "$posters_readable" != "true" ]]; then
+      rm -rf "$stage_dir"
+      err "已要求归档海报，但海报目录不存在或不可读：${posters_dir}，已中止备份以防生成空归档。"
+      return 1
+    fi
+    info "正在归档独立海报目录 ${posters_dir}（共 ${posters_count} 个文件）..."
+    if tar -czf "${stage_dir}/posters.tar.gz" -C "$posters_dir" . && tar -tzf "${stage_dir}/posters.tar.gz" >/dev/null 2>&1; then
       posters_archived="true"
+      posters_layout="root_contents"
+      posters_sha=$(sha256sum "${stage_dir}/posters.tar.gz" | awk '{print $1}')
     else
       rm -rf "$stage_dir"
-      err "海报归档失败。"
+      err "海报归档或自检校验失败（源目录：${posters_dir}）。"
       return 1
     fi
   fi
@@ -786,11 +799,11 @@ PYEOF
   # 从同恢复点产物 db_manifest_json 生成目录级 manifest.json（不另读在线库，确保游标 100% 精确对应备份时刻）
   if ! python3 - "${stage_dir}/manifest.json" "$bkp_id" "$(now_iso)" "$git_commit" "$release_tag" \
     "$active_image" "$mode" "$(basename "$db_file")" "$db_sha" "$db_size" \
-    "$verify_ok" "$posters_count" "$posters_archived" "$note" "$db_manifest_json" <<'PYEOF'
+    "$verify_ok" "$posters_count" "$posters_archived" "$posters_dir" "$posters_layout" "$posters_sha" "$note" "$db_manifest_json" <<'PYEOF'
 import json, pathlib, sys
 (
     out_path, bkp_id, created_at, commit, release_tag, image, db_type, db_fname,
-    db_sha, db_size, verify_ok, posters_cnt, posters_archived, note, bkp_meta_raw
+    db_sha, db_size, verify_ok, posters_cnt, posters_archived, posters_dir, posters_layout, posters_sha, note, bkp_meta_raw
 ) = sys.argv[1:]
 meta = json.loads(bkp_meta_raw)
 if meta.get("db_sha256") and str(meta["db_sha256"]) != db_sha:
@@ -814,8 +827,11 @@ manifest = {
     "change_cursor_seq": cursor_seq,
     "counts": meta.get("counts") or {},
     "work_keys_version_sha256": meta.get("work_keys_version_sha256", ""),
+    "posters_source_dir": posters_dir,
     "posters_count": int(posters_cnt),
     "posters_included": posters_archived == "true",
+    "posters_archive_layout": posters_layout,
+    "posters_sha256": posters_sha,
     "note": note,
 }
 pathlib.Path(out_path).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1273,15 +1289,37 @@ action_upgrade() {
     target_commit_short="$target_commit_full"
   fi
 
-  local new_tag="v${SCRIPT_VERSION}-${target_commit_short}-$(date +%H%M%S)"
+  local target_app_ver="$SCRIPT_VERSION"
+  if [[ -f "${build_src}/backend/app/__init__.py" ]]; then
+    local parsed_ver
+    parsed_ver=$(python3 - "${build_src}/backend/app/__init__.py" <<'PYEOF' 2>/dev/null || true
+import pathlib, re, sys
+m = re.search(r'APP_VERSION\s*=\s*["\']([^"\']+)["\']', pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if m:
+    print(m.group(1).strip())
+PYEOF
+    )
+    [[ -n "$parsed_ver" ]] && target_app_ver="$parsed_ver"
+  fi
+  local new_tag="v${target_app_ver}-${target_commit_short}-$(date +%H%M%S)"
   local new_image="mediadb-app:${new_tag}"
-  printf "  目标提交 : %s\n" "$target_commit_full"
+  printf "  目标提交 : %s (应用版本 v%s)\n" "$target_commit_full" "$target_app_ver"
   printf "  升级路径 : %s  -->  %s (内部预热槽位: %s)\n" "$old_ver" "$new_tag" "$new_slot"
-  printf "  切换机制 : 独立构建 → 强制备库 → 迁移预检 → 候选预热(只读+静态资源) → 重建直连 API（短暂中断） → 后台心跳交接\n"
+  printf "  切换机制 : 独立构建 → 强制备库 → 迁移预检 → 同步编排 → 候选预热(只读+静态资源) → 重建直连 API（短暂中断） → 后台心跳交接\n"
   confirm_yn "确认执行安全升级" "Y" || { op_status="cancelled"; rm -rf "$staging_src"; return 0; }
 
-  # 若新提交更新了编排配置，先备份再受控同步，使脚本、编排与镜像一起版本化
+  # 若新提交更新了编排配置，先备份原编排，且必须等到备份与迁移预检通过后再应用；升级失败时自动还原原编排
   local cfg_bak_dir=""
+  local compose_applied=0
+  restore_compose_backup() {
+    if (( compose_applied == 1 )) && [[ -n "$cfg_bak_dir" && -d "$cfg_bak_dir" ]]; then
+      for f_rel in docker-compose.yml docker-compose.prod.yml; do
+        [[ -f "${cfg_bak_dir}/${f_rel}" ]] && cp -f "${cfg_bak_dir}/${f_rel}" "${INSTALL_DIR}/${f_rel}" 2>/dev/null || true
+      done
+      compose_applied=0
+      warn "已还原升级前的 docker-compose 编排配置（来自 ${cfg_bak_dir}）。"
+    fi
+  }
   if [[ -n "$staging_src" ]]; then
     local cfg_changed=0
     for f_rel in docker-compose.yml docker-compose.prod.yml; do
@@ -1294,7 +1332,7 @@ action_upgrade() {
       mkdir -p "${cfg_bak_dir}"
       cp -f "${INSTALL_DIR}/docker-compose.yml" "${cfg_bak_dir}/docker-compose.yml" 2>/dev/null || true
       cp -f "${INSTALL_DIR}/docker-compose.prod.yml" "${cfg_bak_dir}/docker-compose.prod.yml" 2>/dev/null || true
-      info "检测到目标版本更新了编排文件，将在构建通过后同步（原配置已备份至 ${cfg_bak_dir}）。"
+      info "检测到目标版本更新了编排文件，将在备库与迁移预检通过后同步（原配置已备份至 ${cfg_bak_dir}）。"
     fi
   fi
 
@@ -1314,20 +1352,15 @@ action_upgrade() {
   fi
   local image_digest
   image_digest=$(docker image inspect --format='{{.Id}}' "$new_image" 2>/dev/null || echo "unknown")
-  if [[ -n "$cfg_bak_dir" && -n "$staging_src" ]]; then
-    for f_rel in docker-compose.yml docker-compose.prod.yml; do
-      [[ -f "${staging_src}/${f_rel}" ]] && cp -f "${staging_src}/${f_rel}" "${INSTALL_DIR}/${f_rel}"
-    done
-  fi
-  rm -rf "$staging_src"
   local build_ms=$(( $(now_ms) - build_t0 ))
   ok "候选镜像构建完成（耗时 $((build_ms / 1000))s | 摘要 ${image_digest}）。"
 
-  # Step 2: 强制执行升级前在线备份与同恢复点自检
+  # Step 2: 强制执行升级前在线备份与同恢复点自检（先备库再碰编排文件）
   info "[2/5] 正在执行升级前强制在线备份与同恢复点自检..."
   if ! perform_backup_core "pre-upgrade-${old_ver}-to-${new_tag}" "no"; then
+    rm -rf "$staging_src"
     op_detail="pre_upgrade_backup_failed"
-    err "升级前备份失败，已立即中止升级！旧版 ${old_svc} (${old_ver}) 继续正常服务。"
+    err "升级前备份失败，已立即中止升级！旧版 ${old_svc} (${old_ver}) 与原编排均未修改。"
     return 1
   fi
   local bkp_id="${LAST_CREATED_BACKUP_ID:-unknown}"
@@ -1348,6 +1381,7 @@ action_upgrade() {
       -v "$(backup_root_dir):/app/backups" \
       -v "$(log_root_dir):/app/logs" \
       "$new_image" python -m app.db.maintenance migrate-schema); then
+    rm -rf "$staging_src"
     op_detail="schema_preview_failed"
     err "数据库结构迁移预检失败，已中止升级并保留旧版 ${old_svc} 继续服务！"
     return 1
@@ -1362,6 +1396,7 @@ if not isinstance(p, list):
 print(len(p))
 PYEOF
   ); then
+    rm -rf "$staging_src"
     op_detail="schema_preview_parse_failed"
     err "无法解析迁移预检 JSON：${mig_preview}，已中止升级！"
     return 1
@@ -1381,12 +1416,14 @@ PYEOF
         -v "$(backup_root_dir):/app/backups" \
         -v "$(log_root_dir):/app/logs" \
         "$new_image" python -m app.db.maintenance migrate-schema --apply); then
+      rm -rf "$staging_src"
       op_detail="schema_apply_failed"
       err "数据库结构迁移执行失败！已中止升级，原服务与备份 ${bkp_id} 均保持安全。"
       [[ -n "$mig_apply_out" ]] && err "迁移输出：${mig_apply_out}"
       return 1
     fi
     if ! python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d.get('mode') == 'applied'" "$mig_apply_out" 2>/dev/null; then
+      rm -rf "$staging_src"
       op_detail="schema_apply_invalid_output"
       err "数据库结构迁移返回异常：${mig_apply_out}，已中止升级。"
       return 1
@@ -1396,6 +1433,15 @@ PYEOF
     info "数据库结构已是最新版本，无需执行迁移。"
   fi
 
+  # 备库与迁移均通过后再同步新版编排，随后清理暂存源码目录
+  if [[ -n "$cfg_bak_dir" && -n "$staging_src" ]]; then
+    for f_rel in docker-compose.yml docker-compose.prod.yml; do
+      [[ -f "${staging_src}/${f_rel}" ]] && cp -f "${staging_src}/${f_rel}" "${INSTALL_DIR}/${f_rel}"
+    done
+    compose_applied=1
+  fi
+  rm -rf "$staging_src"
+
   # Step 3: 预热候选槽位（独立槽位身份变量 + 只读预热 + 精确 JSON 与静态资源校验）
   info "[3/5] 正在预热候选槽位 ${new_svc}（candidate 只读预热模式）..."
   if [[ "$new_slot" == "green" ]]; then
@@ -1404,6 +1450,7 @@ PYEOF
     MEDIADB_GREEN_RELEASE_TAG="$new_tag" \
     MEDIADB_GREEN_BUILD_COMMIT="$target_commit_full" \
       compose_cmd --profile green up -d --force-recreate app-green || {
+        restore_compose_backup
         op_detail="candidate_start_failed"
         err "启动候选槽位 app-green 失败，旧版继续服务。"
         return 1
@@ -1415,6 +1462,7 @@ PYEOF
     MEDIADB_BLUE_RELEASE_TAG="$new_tag" \
     MEDIADB_BLUE_BUILD_COMMIT="$target_commit_full" \
       compose_cmd up -d --force-recreate app-blue || {
+        restore_compose_backup
         op_detail="candidate_start_failed"
         err "启动候选槽位 app-blue 失败，旧版继续服务。"
         return 1
@@ -1423,6 +1471,7 @@ PYEOF
 
   if ! wait_container_readyz "$new_svc" 60; then
     compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
+    restore_compose_backup
     op_detail="candidate_readyz_failed"
     err "候选实例 ${new_svc} 未通过 /readyz 预热检查！已停止候选实例，旧版 ${old_svc} 继续正常服务。"
     return 1
@@ -1430,6 +1479,7 @@ PYEOF
 
   if ! verify_http_entry_identity container "$new_svc" "$new_tag" "$target_commit_full" "$new_slot"; then
     compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
+    restore_compose_backup
     op_detail="candidate_identity_or_static_failed"
     err "候选实例 ${new_svc} 未通过 JSON 版本身份/静态资源预热核验，已中止切换。"
     return 1
@@ -1535,6 +1585,7 @@ PYEOF
   if (( cutover_ms < 0 )) || ! verify_http_entry_identity host "http://127.0.0.1:${port}" "$new_tag" "$target_commit_full" blue; then
     warn "切换后用户入口校验异常（cutover_ms=${cutover_ms}, failed=${failed_reqs}, new_hits=${new_hits}），正在自动回切旧槽位 ${old_svc}（保留数据库最新写入，绝不还原旧库）..."
     compose_cmd --profile green stop "$new_svc" >/dev/null 2>&1 || true
+    restore_compose_backup
     op_detail="post_cutover_auto_reverted"
     restore_direct_api "$port"
     return 1
@@ -1641,7 +1692,7 @@ action_configure() {
         "MEDIADB_PORT|宿主机访问端口|0|5217|port"
         "MEDIADB_PUBLIC_BASE_URL|对外访问基址|0|http://127.0.0.1:5217|url"
         "MEDIADB_CORS_ORIGINS|CORS 允许源(*或逗号分隔)|0|*|str"
-        "MEDIADB_ENABLE_DOCS|启用 Swagger 文档(true/false)|0|false|bool"
+        "MEDIADB_ENABLE_DOCS|启用公开 Swagger/OpenAPI 文档(true将暴露/docs /redoc /openapi.json，生产建议false)|0|false|bool"
       )
       ;;
     2)
@@ -2442,8 +2493,40 @@ PYEOF
   fi
 
   if [[ "$bkp_has_posters" == "yes" && -f "${target_bkp_dir}/posters.tar.gz" ]]; then
-    if confirm_yn "该备份包含海报归档，是否同时恢复海报目录" "N"; then
-      tar -xzf "${target_bkp_dir}/posters.tar.gz" -C "$ddir" || warn "海报恢复解压出现警告，请复核海报目录。"
+    local pdir
+    pdir="$(poster_root_dir)"
+    if confirm_yn "该备份包含海报归档，是否同时恢复到海报目录 (${pdir})" "N"; then
+      local poster_stage="${STATE_DIR}/poster_restore_${rb_ts}"
+      rm -rf "$poster_stage"
+      mkdir -p "$poster_stage"
+      # 先在隔离目录校验归档无路径穿越且结构合法，再同步到实际海报根（兼容旧 posters/ 包装层与新平铺格式，杜绝双层 posters/posters）
+      if python3 - "${target_bkp_dir}/posters.tar.gz" "$poster_stage" <<'PYEOF'
+import os, pathlib, sys, tarfile
+arc_path, out_dir = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+with tarfile.open(arc_path, "r:gz") as tf:
+    for m in tf.getmembers():
+        if m.islnk() or m.issym():
+            raise SystemExit(f"海报归档包含不安全链接项: {m.name}")
+        target = (out_dir / m.name).resolve()
+        if target != out_dir and out_dir not in target.parents:
+            raise SystemExit(f"海报归档存在路径穿越风险: {m.name}")
+    tf.extractall(out_dir)
+PYEOF
+      then
+        if mkdir -p "$pdir" && [[ -w "$pdir" ]]; then
+          if [[ -d "${poster_stage}/posters" ]]; then
+            cp -a "${poster_stage}/posters/." "${pdir}/" || warn "恢复海报目录（兼容旧格式）时出现警告，请复核 ${pdir}。"
+          else
+            cp -a "${poster_stage}/." "${pdir}/" || warn "恢复海报目录时出现警告，请复核 ${pdir}。"
+          fi
+          ok "已将海报归档安全恢复至独立海报目录：${pdir}"
+        else
+          warn "海报目标目录不可写：${pdir}，已跳过海报文件恢复（数据库已恢复）。"
+        fi
+      else
+        warn "海报归档安全校验或解包失败，已跳过海报恢复（请人工检查 ${target_bkp_dir}/posters.tar.gz）。"
+      fi
+      rm -rf "$poster_stage"
     fi
   fi
 

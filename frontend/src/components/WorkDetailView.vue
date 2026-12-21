@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { CATEGORY_CONFIG, apiFetch } from '../api'
 
 const props = defineProps<{
@@ -10,7 +10,6 @@ const emit = defineEmits<{
   (e: 'back'): void
   (e: 'notify', msg: string, kind?: 'ok' | 'error'): void
   (e: 'updated'): void
-  (e: 'deleted'): void
 }>()
 
 const work = ref<any>(null)
@@ -22,18 +21,26 @@ const showAllEpisodes = ref(false)
 const focusedEpisodeNum = ref<number | null>(null)
 const selectedSeasonNum = ref<number>(1)
 
-// 按需展开的维护与多源快照面板（默认收起，保持纯粹豆瓣书页阅读质感）
+// 按需展开的维护与多源快照面板（置顶展开，默认收起）
 const editMode = ref(false)
 const editTab = ref<'base' | 'seasons' | 'episodes' | 'snapshots'>('base')
+const adminDrawerRef = ref<HTMLElement | null>(null)
 
 const baseForm = reactive<any>({
   title: '',
   original_title: '',
   en_title: '',
+  sort_title: '',
+  tagline: '',
   category_group: 'tv',
   sub_category: '国产剧',
+  is_anime: false,
   aliases_text: '',
   first_air_date: '',
+  end_date: '',
+  theatrical_date: '',
+  digital_date: '',
+  physical_date: '',
   work_status: 'unknown',
   episode_run_time: '',
   content_rating: '',
@@ -44,6 +51,11 @@ const baseForm = reactive<any>({
   tags_text: '',
   studios_text: '',
   overview: '',
+})
+
+const workExtBindForm = reactive({
+  source: 'douban',
+  external_id: '',
 })
 
 const extBindForm = reactive({
@@ -72,14 +84,20 @@ const WORK_FIELD_LABELS: Record<string, string> = {
   title: '简体中文主标题',
   original_title: '原语种标题',
   en_title: '英文译名',
+  sort_title: '拼音/排序标题',
+  tagline: '宣传标语',
   category_group: '一级分类',
   sub_category: '二级子分类',
   is_anime: '动漫标识',
   aliases: '别名',
   first_air_date: '首播/上映日期',
+  end_date: '完结日期',
+  theatrical_date: '院线上映日',
+  digital_date: '流媒体发行日',
+  physical_date: '蓝光实体发行日',
   work_status: '连载/上映状态',
   episode_run_time: '片长',
-  content_rating: '分级',
+  content_rating: '内容分级',
   community_rating: '主评分',
   origin_country: '国家代码',
   original_language: '语言代码',
@@ -106,14 +124,18 @@ function normalizeOptionalNumber(raw: any): number | null {
 }
 
 function buildNormalizedBaseForm(): Record<string, any> {
-  return {
+  const payload: Record<string, any> = {
     title: String(baseForm.title || '').trim(),
     original_title: String(baseForm.original_title || '').trim(),
     en_title: String(baseForm.en_title || '').trim(),
+    sort_title: String(baseForm.sort_title || '').trim(),
+    tagline: String(baseForm.tagline || '').trim(),
     category_group: baseForm.category_group,
     sub_category: baseForm.sub_category,
+    is_anime: Boolean(baseForm.is_anime),
     aliases: splitCleanList(baseForm.aliases_text),
     first_air_date: String(baseForm.first_air_date || '').trim() || null,
+    end_date: String(baseForm.end_date || '').trim() || null,
     work_status: baseForm.work_status,
     episode_run_time: normalizeOptionalNumber(baseForm.episode_run_time),
     content_rating: String(baseForm.content_rating || '').trim(),
@@ -125,16 +147,29 @@ function buildNormalizedBaseForm(): Record<string, any> {
     studios: splitCleanList(baseForm.studios_text),
     overview: String(baseForm.overview || '').trim(),
   }
+  if (work.value?.media_type === 'movie') {
+    payload.theatrical_date = String(baseForm.theatrical_date || '').trim() || null
+    payload.digital_date = String(baseForm.digital_date || '').trim() || null
+    payload.physical_date = String(baseForm.physical_date || '').trim() || null
+  }
+  return payload
 }
 
 function syncBaseForm(w: any) {
   baseForm.title = w.title || ''
   baseForm.original_title = w.original_title || ''
   baseForm.en_title = w.en_title || ''
+  baseForm.sort_title = w.sort_title || ''
+  baseForm.tagline = w.tagline || ''
   baseForm.category_group = w.category_group || (w.media_type === 'movie' ? 'movie' : 'tv')
   baseForm.sub_category = w.sub_category || '其他'
+  baseForm.is_anime = Boolean(w.is_anime || w.category_group === 'anime')
   baseForm.aliases_text = (w.aliases || []).join(' / ')
   baseForm.first_air_date = w.first_air_date || ''
+  baseForm.end_date = w.end_date || ''
+  baseForm.theatrical_date = w.theatrical_date || ''
+  baseForm.digital_date = w.digital_date || ''
+  baseForm.physical_date = w.physical_date || ''
   baseForm.work_status = w.work_status || 'unknown'
   baseForm.episode_run_time = w.episode_run_time ?? ''
   baseForm.content_rating = w.content_rating || ''
@@ -152,17 +187,23 @@ function syncBaseForm(w: any) {
 function buildSeasonSnapshot(s: any): Record<string, any> {
   return {
     season_name: String(s.season_name || '').trim(),
+    season_air_date: String(s.season_air_date || '').trim() || null,
     total_episodes: normalizeOptionalNumber(s.total_episodes),
     season_broadcast_status: s.season_broadcast_status || 'unknown',
+    continuing_announcement: Boolean(s.continuing_announcement),
+    season_overview: String(s.season_overview || '').trim(),
   }
 }
 
 function buildEpisodeSnapshot(ep: any): Record<string, any> {
   return {
     episode_title: String(ep.episode_title || '').trim(),
+    episode_en_title: String(ep.episode_en_title || '').trim(),
     episode_air_date: String(ep.episode_air_date || '').trim() || null,
+    episode_runtime: normalizeOptionalNumber(ep.episode_runtime),
     is_regular: Boolean(ep.is_regular),
     episode_type: ep.episode_type || (ep.is_regular ? 'standard' : 'trailer'),
+    episode_overview: String(ep.episode_overview || '').trim(),
   }
 }
 
@@ -615,13 +656,37 @@ function formatRoleLabel(person: any): string {
 function adjudicationBadgeText(src: string): string {
   const map: Record<string, string> = {
     tmdb_douban_consensus: 'TMDB+豆瓣一致直通',
-    mediaflow_pt_verified: 'MediaFlow PT 印证',
-    auto_priority_recheck: '自动暂定 · 周期复核中',
+    mediaflow_pt_verified: 'MediaFlow PT 确认',
+    mediaflow_pt_tentative_lower_bound: 'PT 下限暂定 · 待复核',
+    auto_priority_recheck: '自动暂定 · 待复核',
     single_tmdb: 'TMDB 单源采纳',
     single_douban: '豆瓣单源采纳',
     single_bangumi: 'Bangumi 采纳',
   }
   return map[src] || '自动融合'
+}
+
+const workLevelExternalLinks = computed(() => {
+  const list = work.value?.external_links_detail || []
+  return list.filter((l: any) => Number(l.season_number) === -1)
+})
+
+async function toggleEditMode() {
+  editMode.value = !editMode.value
+  if (editMode.value) {
+    await nextTick()
+    adminDrawerRef.value?.focus({ preventScroll: true })
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+}
+
+function onCategoryGroupChange() {
+  baseForm.sub_category = availableSubCategories.value[0]
+  if (baseForm.category_group === 'anime') {
+    baseForm.is_anime = true
+  } else if (baseForm.category_group === 'tv') {
+    baseForm.is_anime = false
+  }
 }
 
 const workStatusLabel = computed(() => {
@@ -860,7 +925,11 @@ async function saveBaseFields() {
   try {
     await apiFetch(`/api/admin/works/${work.value.id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ updates, lock_updated_fields: true }),
+      body: JSON.stringify({
+        updates,
+        lock_updated_fields: true,
+        expected_data_version: work.value.data_version,
+      }),
     })
     emit('notify', `已保存并锁定 ${Object.keys(updates).length} 项变更字段`, 'ok')
     await loadDetail()
@@ -897,6 +966,9 @@ async function saveSeason(s: any) {
     })
     if (res.season) {
       s.season_name = res.season.season_name
+      if (res.season.season_overview !== undefined) s.season_overview = res.season.season_overview
+      if (res.season.season_air_date !== undefined) s.season_air_date = res.season.season_air_date
+      if (res.season.continuing_announcement !== undefined) s.continuing_announcement = res.season.continuing_announcement
       s.total_episodes = res.season.total_episodes
       s.season_broadcast_status = res.season.season_broadcast_status
       s.aired_regular_count = res.season.aired_regular_count
@@ -912,6 +984,71 @@ async function saveSeason(s: any) {
     }
     updateSeasonBaseline(s)
     emit('notify', `第 ${s.season_number} 季已保存并锁定变更字段：${Object.keys(updates).join(', ')}`, 'ok')
+    emit('updated')
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  }
+}
+
+async function bindWorkExternalId() {
+  if (!work.value) return
+  const extVal = workExtBindForm.external_id.trim()
+  if (!extVal) {
+    emit('notify', '请输入要绑定的外部平台 ID', 'error')
+    return
+  }
+  try {
+    await apiFetch(`/api/admin/works/${work.value.id}/external-links`, {
+      method: 'POST',
+      body: JSON.stringify({
+        season_number: -1,
+        source: workExtBindForm.source,
+        external_id: extVal,
+        lock: true,
+      }),
+    })
+    emit('notify', `已绑定并锁定作品级 ${workExtBindForm.source}=${extVal}`, 'ok')
+    workExtBindForm.external_id = ''
+    await loadDetail()
+    emit('updated')
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  }
+}
+
+async function unlockExternalLink(lnk: any) {
+  if (!work.value) return
+  try {
+    await apiFetch(`/api/admin/works/${work.value.id}/external-links`, {
+      method: 'POST',
+      body: JSON.stringify({
+        season_number: Number(lnk.season_number),
+        source: lnk.source,
+        external_id: lnk.external_id,
+        lock: false,
+        allow_unlock: true,
+      }),
+    })
+    emit('notify', `已解锁外部 ID 绑定 ${lnk.source}=${lnk.external_id}`, 'ok')
+    await loadDetail()
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  }
+}
+
+async function unbindExternalLink(lnk: any) {
+  if (!work.value) return
+  if (!confirm(`确定解绑外部平台 ID「${lnk.source}: ${lnk.external_id}」吗？`)) return
+  try {
+    const qs = new URLSearchParams({
+      source: lnk.source,
+      season_number: String(lnk.season_number),
+    })
+    await apiFetch(`/api/admin/works/${work.value.id}/external-links?${qs.toString()}`, {
+      method: 'DELETE',
+    })
+    emit('notify', `已解绑外部 ID ${lnk.source}=${lnk.external_id}`, 'ok')
+    await loadDetail()
     emit('updated')
   } catch (e: any) {
     emit('notify', e.message, 'error')
@@ -989,18 +1126,6 @@ async function saveEpisode(ep: any) {
     emit('notify', e.message, 'error')
   }
 }
-
-async function handleDeleteWork() {
-  if (!work.value) return
-  if (!confirm(`确定从影视资料库中删除《${work.value.title}》？`)) return
-  try {
-    await apiFetch(`/api/admin/works/${work.value.id}`, { method: 'DELETE' })
-    emit('notify', `已删除《${work.value.title}》`, 'ok')
-    emit('deleted')
-  } catch (e: any) {
-    emit('notify', e.message, 'error')
-  }
-}
 </script>
 
 <template>
@@ -1050,18 +1175,551 @@ async function handleDeleteWork() {
         <button
           type="button"
           :class="['btn btn-sm', editMode ? 'btn-primary' : '']"
-          @click="editMode = !editMode"
+          :aria-expanded="editMode"
+          @click="toggleEditMode"
         >
           <svg class="db-btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
             <path d="M3.5 14.25V16.5h2.25l7.9-7.9-2.25-2.25-7.9 7.9ZM12.7 5.05l2.25 2.25 1.2-1.2a.8.8 0 0 0 0-1.13l-1.12-1.12a.8.8 0 0 0-1.13 0l-1.2 1.2Z" stroke-linejoin="round" />
           </svg>
           <span>{{ editMode ? '收起维护面板' : '编辑 / 多源快照' }}</span>
         </button>
-        <button type="button" class="btn btn-sm db-btn-ghost-danger" @click="handleDeleteWork">
-          删除
-        </button>
       </div>
     </header>
+
+    <!-- 置顶展开的「编辑资料 & 多源原始快照对比」维护抽屉（点击即在首屏原地展开，无需滚动到底部） -->
+    <section
+      v-if="work && editMode"
+      ref="adminDrawerRef"
+      tabindex="-1"
+      class="card db-admin-drawer db-admin-drawer-top"
+      aria-label="作品资料编辑与多源快照维护面板"
+    >
+      <div class="tabs">
+        <button type="button" :class="['tab-btn', { active: editTab === 'base' }]" @click="editTab = 'base'">基础资料修改</button>
+        <button v-if="work.media_type === 'tv'" type="button" :class="['tab-btn', { active: editTab === 'seasons' }]" @click="editTab = 'seasons'">单季集数与外部 ID</button>
+        <button v-if="work.media_type === 'tv'" type="button" :class="['tab-btn', { active: editTab === 'episodes' }]" @click="editTab = 'episodes'">分集明细修正</button>
+        <button type="button" :class="['tab-btn', { active: editTab === 'snapshots' }]" @click="editTab = 'snapshots'">多源原始快照对比</button>
+      </div>
+
+      <!-- 1. 基础资料修改（覆盖全部抓取且后端可写字段 + 电影/剧集通用作品级外部 ID 绑定） -->
+      <div v-if="editTab === 'base'">
+        <div v-if="lockedWorkFields.length > 0" class="lock-summary-bar">
+          <span class="muted">当前已锁定字段（防自动刷新覆写，点击可单独解锁恢复上游更新）：</span>
+          <span v-for="lf in lockedWorkFields" :key="lf" class="lock-chip">
+            🔒 {{ WORK_FIELD_LABELS[lf] || lf }}
+            <button type="button" class="lock-chip-btn" :aria-label="`解锁${WORK_FIELD_LABELS[lf] || lf}`" @click="unlockWorkField(lf)">解锁</button>
+          </span>
+        </div>
+
+        <div v-if="formError" role="alert" aria-live="polite" class="form-error-banner">
+          {{ formError }}
+        </div>
+
+        <!-- 作品级外部平台 ID 绑定区（电影与剧集通用，season_number = -1） -->
+        <div class="wd-ext-box">
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 6px;">
+            <div>
+              <strong>作品级外部平台 ID（电影与剧集通用）</strong>
+              <span class="badge badge-info mono" style="margin-left: 8px;">TMDB {{ work.media_type }}:{{ work.tmdb_id }}（只读主标识）</span>
+              <span v-if="work.release_year" class="badge badge-muted mono" style="margin-left: 6px;">年份 {{ work.release_year }}（随首播日派生）</span>
+              <span v-if="work.media_type === 'tv' && work.seasons_present?.length" class="badge badge-muted mono" style="margin-left: 6px;">
+                在册季号 S{{ work.seasons_present.join(', S') }}
+              </span>
+            </div>
+          </div>
+
+          <div v-if="workLevelExternalLinks.length > 0" class="row" style="gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+            <span
+              v-for="lnk in workLevelExternalLinks"
+              :key="`wext-${lnk.source}`"
+              class="lock-chip"
+            >
+              <strong class="mono">{{ lnk.source }}={{ lnk.external_id }}</strong>
+              <span v-if="lnk.is_locked">🔒</span>
+              <button
+                v-if="lnk.is_locked"
+                type="button"
+                class="lock-chip-btn"
+                @click="unlockExternalLink(lnk)"
+              >
+                解锁
+              </button>
+              <button
+                type="button"
+                class="lock-chip-btn"
+                @click="unbindExternalLink(lnk)"
+              >
+                解绑
+              </button>
+            </span>
+          </div>
+          <div v-else class="muted" style="margin-bottom: 8px; font-size: 12px;">
+            当前尚未绑定作品级外部平台 ID，可在下方补充豆瓣 / IMDb / NeoDB{{ isAnimeWork ? ' / Bangumi' : '' }} 映射。
+          </div>
+
+          <div class="row" style="gap: 8px; flex-wrap: wrap;">
+            <select v-model="workExtBindForm.source" aria-label="作品级外部平台来源">
+              <option value="douban">豆瓣 ID</option>
+              <option value="imdb">IMDb ID (tt...)</option>
+              <option value="neodb">NeoDB UUID</option>
+              <option v-if="isAnimeWork || baseForm.is_anime" value="bangumi">Bangumi ID</option>
+            </select>
+            <input
+              v-model="workExtBindForm.external_id"
+              type="text"
+              placeholder="输入对应平台 ID（如 26302614 或 tt1234567）"
+              style="flex: 1; min-width: 220px;"
+              @keyup.enter="bindWorkExternalId"
+            />
+            <button type="button" class="btn btn-primary btn-sm" @click="bindWorkExternalId">绑定并锁定</button>
+          </div>
+        </div>
+
+        <form @submit.prevent="saveBaseFields" novalidate>
+          <div class="form-grid" style="margin-bottom: 12px;">
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-title">简体中文主标题</label>
+                <button v-if="isWorkFieldLocked('title')" type="button" class="lock-inline-btn" @click="unlockWorkField('title')">🔒 解锁</button>
+              </div>
+              <input id="wd-title" v-model="baseForm.title" name="title" type="text" required :aria-invalid="Boolean(formError && !baseForm.title.trim())" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-orig-title">原语种标题</label>
+                <button v-if="isWorkFieldLocked('original_title')" type="button" class="lock-inline-btn" @click="unlockWorkField('original_title')">🔒 解锁</button>
+              </div>
+              <input id="wd-orig-title" v-model="baseForm.original_title" name="original_title" type="text" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-en-title">英文译名</label>
+                <button v-if="isWorkFieldLocked('en_title')" type="button" class="lock-inline-btn" @click="unlockWorkField('en_title')">🔒 解锁</button>
+              </div>
+              <input id="wd-en-title" v-model="baseForm.en_title" name="en_title" type="text" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-sort-title">拼音 / 排序标题 (sort_title)</label>
+                <button v-if="isWorkFieldLocked('sort_title')" type="button" class="lock-inline-btn" @click="unlockWorkField('sort_title')">🔒 解锁</button>
+              </div>
+              <input id="wd-sort-title" v-model="baseForm.sort_title" name="sort_title" type="text" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-tagline">宣传标语 (tagline)</label>
+                <button v-if="isWorkFieldLocked('tagline')" type="button" class="lock-inline-btn" @click="unlockWorkField('tagline')">🔒 解锁</button>
+              </div>
+              <input id="wd-tagline" v-model="baseForm.tagline" name="tagline" type="text" placeholder="一句话看点 / 宣传语" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-cat-group">一级分类 / 二级子分类 / 动漫属性</label>
+                <div class="row" style="gap: 4px;">
+                  <button v-if="isWorkFieldLocked('category_group')" type="button" class="lock-inline-btn" @click="unlockWorkField('category_group')">🔒 大类</button>
+                  <button v-if="isWorkFieldLocked('sub_category')" type="button" class="lock-inline-btn" @click="unlockWorkField('sub_category')">🔒 子类</button>
+                  <button v-if="isWorkFieldLocked('is_anime')" type="button" class="lock-inline-btn" @click="unlockWorkField('is_anime')">🔒 动漫</button>
+                </div>
+              </div>
+              <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                <select id="wd-cat-group" v-model="baseForm.category_group" name="category_group" @change="onCategoryGroupChange">
+                  <option value="movie">电影</option>
+                  <option value="tv">电视剧</option>
+                  <option value="anime">动漫剧</option>
+                </select>
+                <select id="wd-sub-cat" v-model="baseForm.sub_category" name="sub_category" aria-label="二级子分类" style="flex: 1;">
+                  <option v-for="sc in availableSubCategories" :key="sc" :value="sc">{{ sc }}</option>
+                </select>
+                <label class="row" style="gap: 4px; cursor: pointer; font-size: 12px;">
+                  <input v-model="baseForm.is_anime" type="checkbox" :disabled="baseForm.category_group === 'anime' || baseForm.category_group === 'tv'" />
+                  <span>动漫作品</span>
+                </label>
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-first-air">首播 / 上映日期</label>
+                <button v-if="isWorkFieldLocked('first_air_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('first_air_date')">🔒 解锁</button>
+              </div>
+              <input id="wd-first-air" v-model="baseForm.first_air_date" name="first_air_date" type="text" placeholder="YYYY-MM-DD" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-end-date">完结日期 (end_date)</label>
+                <button v-if="isWorkFieldLocked('end_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('end_date')">🔒 解锁</button>
+              </div>
+              <input id="wd-end-date" v-model="baseForm.end_date" name="end_date" type="text" placeholder="YYYY-MM-DD" />
+            </div>
+            <template v-if="work.media_type === 'movie'">
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="wd-theatrical-date">院线上映日</label>
+                  <button v-if="isWorkFieldLocked('theatrical_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('theatrical_date')">🔒 解锁</button>
+                </div>
+                <input id="wd-theatrical-date" v-model="baseForm.theatrical_date" name="theatrical_date" type="text" placeholder="YYYY-MM-DD" />
+              </div>
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="wd-digital-date">流媒体数字发行日</label>
+                  <button v-if="isWorkFieldLocked('digital_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('digital_date')">🔒 解锁</button>
+                </div>
+                <input id="wd-digital-date" v-model="baseForm.digital_date" name="digital_date" type="text" placeholder="YYYY-MM-DD" />
+              </div>
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="wd-physical-date">蓝光实体发行日</label>
+                  <button v-if="isWorkFieldLocked('physical_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('physical_date')">🔒 解锁</button>
+                </div>
+                <input id="wd-physical-date" v-model="baseForm.physical_date" name="physical_date" type="text" placeholder="YYYY-MM-DD" />
+              </div>
+            </template>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-status">连载 / 上映状态</label>
+                <button v-if="isWorkFieldLocked('work_status')" type="button" class="lock-inline-btn" @click="unlockWorkField('work_status')">🔒 解锁</button>
+              </div>
+              <select id="wd-status" v-model="baseForm.work_status" name="work_status">
+                <option value="ended">已完结 / 已上映 (ended)</option>
+                <option value="returning">连载中 (returning)</option>
+                <option value="upcoming">待开播 / 待映 (upcoming)</option>
+                <option value="unknown">未知 (unknown)</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-runtime">片长(分钟) / 分级 / 主评分</label>
+                <div class="row" style="gap: 4px;">
+                  <button v-if="isWorkFieldLocked('episode_run_time')" type="button" class="lock-inline-btn" @click="unlockWorkField('episode_run_time')">🔒 片长</button>
+                  <button v-if="isWorkFieldLocked('content_rating')" type="button" class="lock-inline-btn" @click="unlockWorkField('content_rating')">🔒 分级</button>
+                  <button v-if="isWorkFieldLocked('community_rating')" type="button" class="lock-inline-btn" @click="unlockWorkField('community_rating')">🔒 评分</button>
+                </div>
+              </div>
+              <div class="row">
+                <input id="wd-runtime" v-model="baseForm.episode_run_time" name="episode_run_time" type="number" min="1" max="1440" placeholder="分钟" style="width: 82px;" />
+                <input id="wd-content-rating" v-model="baseForm.content_rating" name="content_rating" type="text" aria-label="内容分级" placeholder="如 PG-13 / TV-MA" style="width: 110px;" />
+                <input id="wd-rating" v-model="baseForm.community_rating" name="community_rating" type="number" min="0" max="10" step="0.1" aria-label="主评分" placeholder="评分" style="width: 82px;" />
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-country">国家代码 & 语言代码</label>
+                <div class="row" style="gap: 4px;">
+                  <button v-if="isWorkFieldLocked('origin_country')" type="button" class="lock-inline-btn" @click="unlockWorkField('origin_country')">🔒 解锁国家</button>
+                  <button v-if="isWorkFieldLocked('original_language')" type="button" class="lock-inline-btn" @click="unlockWorkField('original_language')">🔒 解锁语言</button>
+                </div>
+              </div>
+              <div class="row">
+                <input id="wd-country" v-model="baseForm.origin_country_text" name="origin_country" type="text" placeholder="CN, US" style="flex: 1;" />
+                <input id="wd-lang" v-model="baseForm.original_language" name="original_language" type="text" aria-label="语言代码" placeholder="zh / en / ja" style="width: 90px;" />
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-genres">题材类型（逗号分隔）</label>
+                <button v-if="isWorkFieldLocked('genres')" type="button" class="lock-inline-btn" @click="unlockWorkField('genres')">🔒 解锁</button>
+              </div>
+              <input id="wd-genres" v-model="baseForm.genres_text" name="genres" type="text" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-tags">常用标签（逗号分隔）</label>
+                <button v-if="isWorkFieldLocked('tags')" type="button" class="lock-inline-btn" @click="unlockWorkField('tags')">🔒 解锁</button>
+              </div>
+              <input id="wd-tags" v-model="baseForm.tags_text" name="tags" type="text" placeholder="如 悬疑, 权谋, 治愈" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="wd-studios">出品公司 / 播出平台（逗号分隔）</label>
+                <button v-if="isWorkFieldLocked('studios')" type="button" class="lock-inline-btn" @click="unlockWorkField('studios')">🔒 解锁</button>
+              </div>
+              <input id="wd-studios" v-model="baseForm.studios_text" name="studios" type="text" />
+            </div>
+            <div class="field" style="grid-column: 1 / -1;">
+              <div class="field-label-row">
+                <label for="wd-aliases">又名 / 别名（以 / 或逗号分隔）</label>
+                <button v-if="isWorkFieldLocked('aliases')" type="button" class="lock-inline-btn" @click="unlockWorkField('aliases')">🔒 解锁</button>
+              </div>
+              <input id="wd-aliases" v-model="baseForm.aliases_text" name="aliases" type="text" />
+            </div>
+            <div class="field" style="grid-column: 1 / -1;">
+              <div class="field-label-row">
+                <label for="wd-overview">剧情简介</label>
+                <button v-if="isWorkFieldLocked('overview')" type="button" class="lock-inline-btn" @click="unlockWorkField('overview')">🔒 解锁</button>
+              </div>
+              <textarea id="wd-overview" v-model="baseForm.overview" name="overview" rows="4" />
+            </div>
+          </div>
+
+          <!-- 只读参考信息条：多源评分明细与本地海报资产状态（安全上传替换在海报区或右侧按钮） -->
+          <div class="wd-readonly-strip">
+            <div class="row" style="gap: 8px; flex-wrap: wrap;">
+              <span class="muted"><strong>各源抓取评分（只读）：</strong></span>
+              <template v-if="Object.keys(work.multi_ratings || {}).length">
+                <span v-for="(rv, rsrc) in work.multi_ratings" :key="String(rsrc)" class="badge badge-muted mono">
+                  {{ SOURCE_LABELS[String(rsrc)] || rsrc }}: ★{{ rv?.score ?? '-' }} ({{ rv?.votes ?? 0 }}人)
+                </span>
+              </template>
+              <span v-else class="muted">暂无分源评分记录</span>
+            </div>
+            <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 6px;">
+              <span class="muted">
+                <strong>主海报状态：</strong>
+                {{ work.poster_local ? '已本地持久化' : '尚未落盘' }}
+                <template v-if="work.poster_source_url"> · 来源 <code class="mono">{{ work.poster_source_url }}</code></template>
+              </span>
+              <label class="btn btn-sm" style="cursor: pointer;">
+                上传替换主海报
+                <input type="file" accept="image/*" class="sr-only-input" @change="handleUploadWorkPoster" />
+              </label>
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-primary" :disabled="savingBase">
+            {{ savingBase ? '保存中...' : '仅保存并锁定变更字段' }}
+          </button>
+        </form>
+      </div>
+
+      <!-- 2. 单季集数与外部 ID 绑定 -->
+      <div v-if="editTab === 'seasons'">
+        <div class="row" style="margin-bottom: 14px; background: var(--surface-muted); padding: 10px 12px; border-radius: 6px; flex-wrap: wrap;">
+          <strong>绑定外部平台 ID：</strong>
+          <select v-model.number="extBindForm.season_number">
+            <option :value="-1">作品全局</option>
+            <option v-for="s in work.seasons || []" :key="s.season_number" :value="s.season_number">
+              第 {{ s.season_number }} 季
+            </option>
+          </select>
+          <select v-model="extBindForm.source">
+            <option value="douban">豆瓣 ID</option>
+            <option v-if="isAnimeWork" value="bangumi">Bangumi ID</option>
+            <option value="neodb">NeoDB UUID</option>
+            <option value="imdb">IMDb ID</option>
+          </select>
+          <input v-model="extBindForm.external_id" type="text" placeholder="输入对应平台 ID" style="flex: 1; min-width: 180px;" />
+          <button type="button" class="btn btn-primary btn-sm" @click="bindExternalId">保存绑定</button>
+        </div>
+
+        <div tabindex="0" role="region" aria-label="单季维护表" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">季号</th>
+                <th scope="col">篇章名</th>
+                <th scope="col">首播日期</th>
+                <th scope="col">正片总集数</th>
+                <th scope="col">播期状态 / 续播</th>
+                <th scope="col">单季简介</th>
+                <th scope="col">裁决来源 / 外部 ID</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in work.seasons || []" :key="s.season_number">
+                <td class="mono"><strong>S{{ s.season_number }}</strong></td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="s.season_name" type="text" style="width: 130px;" />
+                    <button v-if="isSeasonFieldLocked(s, 'season_name')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_name')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="s.season_air_date" type="text" placeholder="YYYY-MM-DD" style="width: 108px;" />
+                    <button v-if="isSeasonFieldLocked(s, 'season_air_date')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_air_date')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="s.total_episodes" type="number" min="0" style="width: 72px;" />
+                    <button v-if="isSeasonFieldLocked(s, 'total_episodes')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'total_episodes')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <select v-model="s.season_broadcast_status">
+                      <option value="finished">已完结</option>
+                      <option value="airing">连载中</option>
+                      <option value="upcoming">待开播</option>
+                      <option value="unknown">未知</option>
+                    </select>
+                    <button v-if="isSeasonFieldLocked(s, 'season_broadcast_status')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_broadcast_status')">🔒</button>
+                  </div>
+                  <label class="row muted" style="gap: 4px; margin-top: 4px; font-size: 11px; cursor: pointer;">
+                    <input v-model="s.continuing_announcement" type="checkbox" />
+                    <span>官宣续播</span>
+                  </label>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="s.season_overview" type="text" placeholder="单季简介" style="width: 160px;" />
+                    <button v-if="isSeasonFieldLocked(s, 'season_overview')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_overview')">🔒</button>
+                  </div>
+                </td>
+                <td class="mono muted" style="font-size: 11px;">
+                  <div><span class="badge badge-muted">{{ adjudicationBadgeText(s.adjudication_source) }}</span></div>
+                  <div v-if="Object.keys(s.external_ids || {}).length">{{ JSON.stringify(s.external_ids) }}</div>
+                </td>
+                <td><button type="button" class="btn btn-primary btn-sm" @click="saveSeason(s)">保存变更</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 3. 分集修正 -->
+      <div v-if="editTab === 'episodes'">
+        <div tabindex="0" role="region" aria-label="分集编辑表" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">集号</th>
+                <th scope="col">中文标题 / 英文原题</th>
+                <th scope="col">播出日期</th>
+                <th scope="col">时长(分)</th>
+                <th scope="col">分集类型 / 正片</th>
+                <th scope="col">单集简介</th>
+                <th scope="col">保存</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="ep in currentSeasonEpisodes" :key="ep.episode_number">
+                <td class="mono"><strong>E{{ ep.episode_number }}</strong></td>
+                <td>
+                  <div class="cell-lock-wrap" style="margin-bottom: 4px;">
+                    <input v-model="ep.episode_title" type="text" placeholder="中文标题" style="width: 180px;" />
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_title')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_title')">🔒</button>
+                  </div>
+                  <div class="cell-lock-wrap">
+                    <input v-model="ep.episode_en_title" type="text" placeholder="英文/原名集题" style="width: 180px;" />
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_en_title')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_en_title')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="ep.episode_air_date" type="text" placeholder="YYYY-MM-DD" style="width: 110px;" />
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_air_date')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_air_date')">🔒</button>
+                  </div>
+                  <div v-if="ep.episode_air_timestamp" style="margin-top: 4px; font-size: 11px;" class="muted">
+                    <span class="mono">{{ String(ep.episode_air_timestamp).slice(11, 16) }} CST</span>
+                    <label style="margin-left: 6px; cursor: pointer;">
+                      <input v-model="preserveTimeByEpisode[`${ep.season_number}:${ep.episode_number}`]" type="checkbox" />
+                      改期保留时分
+                    </label>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="ep.episode_runtime" type="number" min="1" max="1440" placeholder="分" style="width: 64px;" />
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_runtime')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_runtime')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap" style="margin-bottom: 4px;">
+                    <select v-model="ep.episode_type" aria-label="分集类型" @change="onEpisodeTypeChange(ep)">
+                      <option value="standard">正片 (standard)</option>
+                      <option value="finale">季终集 (finale)</option>
+                      <option value="special">特典/番外 (special)</option>
+                      <option value="trailer">预告/花絮 (trailer)</option>
+                    </select>
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_type')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_type')">🔒</button>
+                  </div>
+                  <div class="cell-lock-wrap">
+                    <label class="row" style="gap: 4px; cursor: pointer; font-size: 12px;">
+                      <input v-model="ep.is_regular" type="checkbox" @change="onEpisodeRegularChange(ep)" /> 正片
+                    </label>
+                    <button v-if="isEpisodeFieldLocked(ep, 'is_regular')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'is_regular')">🔒</button>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-lock-wrap">
+                    <input v-model="ep.episode_overview" type="text" placeholder="单集简介" style="width: 170px;" />
+                    <button v-if="isEpisodeFieldLocked(ep, 'episode_overview')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_overview')">🔒</button>
+                  </div>
+                </td>
+                <td><button type="button" class="btn btn-primary btn-sm" @click="saveEpisode(ep)">保存变更</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 4. 多源原始快照同屏对比（动漫含 Bangumi，非动漫仅展示 TMDB / 豆瓣 / NeoDB） -->
+      <div v-if="editTab === 'snapshots'">
+        <div v-if="loadingSnapshots" class="muted" style="margin-bottom: 10px;">正在加载多源原始快照...</div>
+        <div v-if="work.adjudication_summary" class="db-adjudication-note">
+          自动裁决记录：{{ work.adjudication_summary }}
+        </div>
+
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <span class="muted">单源快捷重抓：</span>
+          <div class="row">
+            <button
+              v-for="src in activeSources"
+              :key="src"
+              type="button"
+              class="btn btn-sm"
+              :disabled="refreshing"
+              @click="handleForceRefresh([src])"
+            >
+              重抓 {{ SOURCE_LABELS[src] || src }}
+            </button>
+          </div>
+        </div>
+
+        <div tabindex="0" role="region" aria-label="多源快照对比表" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">对比字段</th>
+                <th scope="col">当前采纳值</th>
+                <th v-for="src in activeSources" :key="src" scope="col">{{ SOURCE_LABELS[src] || src }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>外部条目 ID</strong></td>
+                <td class="mono">TMDB {{ work.tmdb_id }}</td>
+                <td v-for="src in activeSources" :key="src" class="mono">
+                  {{ snapshotsCompareMap[src]?.external_id || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>标题 / 季名</strong></td>
+                <td>{{ work.title }}</td>
+                <td v-for="src in activeSources" :key="src">
+                  {{ snapshotsCompareMap[src]?.normalized_data?.title || snapshotsCompareMap[src]?.normalized_data?.season_name || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>正片总集数</strong></td>
+                <td class="mono"><strong>{{ currentSeason?.total_episodes ?? '-' }}</strong></td>
+                <td v-for="src in activeSources" :key="src" class="mono">
+                  {{ snapshotsCompareMap[src]?.normalized_data?.total_episodes ?? '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>评分 / 评价人数</strong></td>
+                <td class="mono">★{{ work.community_rating ?? '-' }}</td>
+                <td v-for="src in activeSources" :key="src" class="mono">
+                  <span v-if="snapshotsCompareMap[src]?.normalized_data?.rating?.score">
+                    ★{{ snapshotsCompareMap[src].normalized_data.rating.score }} ({{ snapshotsCompareMap[src].normalized_data.rating.votes || 0 }})
+                  </span>
+                  <span v-else class="muted">-</span>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>最近抓取时间</strong></td>
+                <td class="mono muted">{{ work.last_synced_at?.slice(0, 19) || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" class="mono muted">
+                  {{ snapshotsCompareMap[src]?.fetched_at?.slice(0, 19) || '-' }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
 
     <div v-if="loading && !work" class="db-detail-shell db-loading-state">
       正在加载作品详情...
@@ -1453,355 +2111,5 @@ async function handleDeleteWork() {
         <div v-else class="db-synopsis is-empty">当前季暂无逐集明细。</div>
       </section>
     </article>
-
-    <!-- 按需展开的「编辑资料 & 多源原始快照对比」维护抽屉卡片 -->
-    <section v-if="work && editMode" class="card db-admin-drawer">
-      <div class="tabs">
-        <button type="button" :class="['tab-btn', { active: editTab === 'base' }]" @click="editTab = 'base'">基础资料修改</button>
-        <button v-if="work.media_type === 'tv'" type="button" :class="['tab-btn', { active: editTab === 'seasons' }]" @click="editTab = 'seasons'">单季集数与外部 ID</button>
-        <button v-if="work.media_type === 'tv'" type="button" :class="['tab-btn', { active: editTab === 'episodes' }]" @click="editTab = 'episodes'">分集明细修正</button>
-        <button type="button" :class="['tab-btn', { active: editTab === 'snapshots' }]" @click="editTab = 'snapshots'">多源原始快照对比</button>
-      </div>
-
-      <!-- 1. 基础资料修改 -->
-      <form v-if="editTab === 'base'" @submit.prevent="saveBaseFields" novalidate>
-        <div v-if="lockedWorkFields.length > 0" class="lock-summary-bar">
-          <span class="muted">当前已锁定字段（防自动刷新覆写，点击单字段可单独解锁）：</span>
-          <span v-for="lf in lockedWorkFields" :key="lf" class="lock-chip">
-            🔒 {{ WORK_FIELD_LABELS[lf] || lf }}
-            <button type="button" class="lock-chip-btn" :aria-label="`解锁${WORK_FIELD_LABELS[lf] || lf}`" @click="unlockWorkField(lf)">解锁</button>
-          </span>
-        </div>
-
-        <div v-if="formError" role="alert" aria-live="polite" class="form-error-banner">
-          {{ formError }}
-        </div>
-
-        <div class="form-grid" style="margin-bottom: 12px;">
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-title">简体中文主标题</label>
-              <button v-if="isWorkFieldLocked('title')" type="button" class="lock-inline-btn" @click="unlockWorkField('title')">🔒 解锁</button>
-            </div>
-            <input id="wd-title" v-model="baseForm.title" name="title" type="text" required :aria-invalid="Boolean(formError && !baseForm.title.trim())" />
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-orig-title">原语种标题</label>
-              <button v-if="isWorkFieldLocked('original_title')" type="button" class="lock-inline-btn" @click="unlockWorkField('original_title')">🔒 解锁</button>
-            </div>
-            <input id="wd-orig-title" v-model="baseForm.original_title" name="original_title" type="text" />
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-en-title">英文译名</label>
-              <button v-if="isWorkFieldLocked('en_title')" type="button" class="lock-inline-btn" @click="unlockWorkField('en_title')">🔒 解锁</button>
-            </div>
-            <input id="wd-en-title" v-model="baseForm.en_title" name="en_title" type="text" />
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-cat-group">一级分类 / 二级子分类</label>
-              <div class="row" style="gap: 4px;">
-                <button v-if="isWorkFieldLocked('category_group')" type="button" class="lock-inline-btn" @click="unlockWorkField('category_group')">🔒 解锁大类</button>
-                <button v-if="isWorkFieldLocked('sub_category')" type="button" class="lock-inline-btn" @click="unlockWorkField('sub_category')">🔒 解锁子类</button>
-              </div>
-            </div>
-            <div class="row">
-              <select id="wd-cat-group" v-model="baseForm.category_group" name="category_group" @change="baseForm.sub_category = availableSubCategories[0]">
-                <option value="movie">电影</option>
-                <option value="tv">电视剧</option>
-                <option value="anime">动漫剧</option>
-              </select>
-              <select id="wd-sub-cat" v-model="baseForm.sub_category" name="sub_category" aria-label="二级子分类" style="flex: 1;">
-                <option v-for="sc in availableSubCategories" :key="sc" :value="sc">{{ sc }}</option>
-              </select>
-            </div>
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-first-air">首播 / 上映日期</label>
-              <button v-if="isWorkFieldLocked('first_air_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('first_air_date')">🔒 解锁</button>
-            </div>
-            <input id="wd-first-air" v-model="baseForm.first_air_date" name="first_air_date" type="text" placeholder="YYYY-MM-DD" />
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-status">连载 / 上映状态</label>
-              <button v-if="isWorkFieldLocked('work_status')" type="button" class="lock-inline-btn" @click="unlockWorkField('work_status')">🔒 解锁</button>
-            </div>
-            <select id="wd-status" v-model="baseForm.work_status" name="work_status">
-              <option value="ended">已完结 / 已上映 (ended)</option>
-              <option value="returning">连载中 (returning)</option>
-              <option value="upcoming">待开播 / 待映 (upcoming)</option>
-              <option value="unknown">未知 (unknown)</option>
-            </select>
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-runtime">片长(分钟) & 主评分</label>
-              <div class="row" style="gap: 4px;">
-                <button v-if="isWorkFieldLocked('episode_run_time')" type="button" class="lock-inline-btn" @click="unlockWorkField('episode_run_time')">🔒 解锁片长</button>
-                <button v-if="isWorkFieldLocked('community_rating')" type="button" class="lock-inline-btn" @click="unlockWorkField('community_rating')">🔒 解锁评分</button>
-              </div>
-            </div>
-            <div class="row">
-              <input id="wd-runtime" v-model="baseForm.episode_run_time" name="episode_run_time" type="number" min="1" max="1440" placeholder="分钟" style="width: 95px;" />
-              <input id="wd-rating" v-model="baseForm.community_rating" name="community_rating" type="number" min="0" max="10" step="0.1" aria-label="主评分" placeholder="评分" style="width: 95px;" />
-            </div>
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-country">国家代码 & 语言代码</label>
-              <div class="row" style="gap: 4px;">
-                <button v-if="isWorkFieldLocked('origin_country')" type="button" class="lock-inline-btn" @click="unlockWorkField('origin_country')">🔒 解锁国家</button>
-                <button v-if="isWorkFieldLocked('original_language')" type="button" class="lock-inline-btn" @click="unlockWorkField('original_language')">🔒 解锁语言</button>
-              </div>
-            </div>
-            <div class="row">
-              <input id="wd-country" v-model="baseForm.origin_country_text" name="origin_country" type="text" placeholder="CN, US" style="flex: 1;" />
-              <input id="wd-lang" v-model="baseForm.original_language" name="original_language" type="text" aria-label="语言代码" placeholder="zh / en / ja" style="width: 90px;" />
-            </div>
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-genres">题材类型（逗号分隔）</label>
-              <button v-if="isWorkFieldLocked('genres')" type="button" class="lock-inline-btn" @click="unlockWorkField('genres')">🔒 解锁</button>
-            </div>
-            <input id="wd-genres" v-model="baseForm.genres_text" name="genres" type="text" />
-          </div>
-          <div class="field">
-            <div class="field-label-row">
-              <label for="wd-studios">出品公司 / 平台（逗号分隔）</label>
-              <button v-if="isWorkFieldLocked('studios')" type="button" class="lock-inline-btn" @click="unlockWorkField('studios')">🔒 解锁</button>
-            </div>
-            <input id="wd-studios" v-model="baseForm.studios_text" name="studios" type="text" />
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <div class="field-label-row">
-              <label for="wd-aliases">又名 / 别名（以 / 或逗号分隔）</label>
-              <button v-if="isWorkFieldLocked('aliases')" type="button" class="lock-inline-btn" @click="unlockWorkField('aliases')">🔒 解锁</button>
-            </div>
-            <input id="wd-aliases" v-model="baseForm.aliases_text" name="aliases" type="text" />
-          </div>
-          <div class="field" style="grid-column: 1 / -1;">
-            <div class="field-label-row">
-              <label for="wd-overview">剧情简介</label>
-              <button v-if="isWorkFieldLocked('overview')" type="button" class="lock-inline-btn" @click="unlockWorkField('overview')">🔒 解锁</button>
-            </div>
-            <textarea id="wd-overview" v-model="baseForm.overview" name="overview" rows="4" />
-          </div>
-        </div>
-        <button type="submit" class="btn btn-primary" :disabled="savingBase">
-          {{ savingBase ? '保存中...' : '仅保存并锁定变更字段' }}
-        </button>
-      </form>
-
-      <!-- 2. 单季集数与外部 ID 绑定 -->
-      <div v-if="editTab === 'seasons'">
-        <div class="row" style="margin-bottom: 14px; background: var(--surface-muted); padding: 10px 12px; border-radius: 6px;">
-          <strong>绑定外部平台 ID：</strong>
-          <select v-model.number="extBindForm.season_number">
-            <option :value="-1">作品全局</option>
-            <option v-for="s in work.seasons || []" :key="s.season_number" :value="s.season_number">
-              第 {{ s.season_number }} 季
-            </option>
-          </select>
-          <select v-model="extBindForm.source">
-            <option value="douban">豆瓣 ID</option>
-            <option v-if="isAnimeWork" value="bangumi">Bangumi ID</option>
-            <option value="neodb">NeoDB UUID</option>
-            <option value="imdb">IMDb ID</option>
-          </select>
-          <input v-model="extBindForm.external_id" type="text" placeholder="输入对应平台 ID" style="flex: 1;" />
-          <button type="button" class="btn btn-primary btn-sm" @click="bindExternalId">保存绑定</button>
-        </div>
-
-        <div tabindex="0" role="region" aria-label="单季维护表" class="table-wrapper">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">季号</th>
-                <th scope="col">篇章名</th>
-                <th scope="col">正片总集数</th>
-                <th scope="col">播期状态</th>
-                <th scope="col">自动裁决来源</th>
-                <th scope="col">单季外部 ID</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="s in work.seasons || []" :key="s.season_number">
-                <td class="mono"><strong>S{{ s.season_number }}</strong></td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <input v-model="s.season_name" type="text" style="width: 150px;" />
-                    <button v-if="isSeasonFieldLocked(s, 'season_name')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_name')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <input v-model="s.total_episodes" type="number" min="0" style="width: 82px;" />
-                    <button v-if="isSeasonFieldLocked(s, 'total_episodes')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'total_episodes')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <select v-model="s.season_broadcast_status">
-                      <option value="finished">已完结</option>
-                      <option value="airing">连载中</option>
-                      <option value="upcoming">待开播</option>
-                      <option value="unknown">未知</option>
-                    </select>
-                    <button v-if="isSeasonFieldLocked(s, 'season_broadcast_status')" type="button" class="lock-inline-btn" @click="unlockSeasonField(s.season_number, 'season_broadcast_status')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td><span class="badge badge-muted">{{ adjudicationBadgeText(s.adjudication_source) }}</span></td>
-                <td class="mono muted">{{ JSON.stringify(s.external_ids || {}) }}</td>
-                <td><button type="button" class="btn btn-primary btn-sm" @click="saveSeason(s)">保存变更</button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- 3. 分集修正 -->
-      <div v-if="editTab === 'episodes'">
-        <div tabindex="0" role="region" aria-label="分集编辑表" class="table-wrapper">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">集号</th>
-                <th scope="col">标题</th>
-                <th scope="col">播出日期</th>
-                <th scope="col">分集类型</th>
-                <th scope="col">是否正片</th>
-                <th scope="col">保存</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="ep in currentSeasonEpisodes" :key="ep.episode_number">
-                <td class="mono"><strong>E{{ ep.episode_number }}</strong></td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <input v-model="ep.episode_title" type="text" style="width: 220px;" />
-                    <button v-if="isEpisodeFieldLocked(ep, 'episode_title')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_title')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <input v-model="ep.episode_air_date" type="text" placeholder="YYYY-MM-DD" style="width: 118px;" />
-                    <button v-if="isEpisodeFieldLocked(ep, 'episode_air_date')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_air_date')">🔒 解锁</button>
-                  </div>
-                  <div v-if="ep.episode_air_timestamp" style="margin-top: 4px; font-size: 11px;" class="muted">
-                    <span class="mono">{{ String(ep.episode_air_timestamp).slice(11, 16) }} CST</span>
-                    <label style="margin-left: 6px; cursor: pointer;">
-                      <input v-model="preserveTimeByEpisode[`${ep.season_number}:${ep.episode_number}`]" type="checkbox" />
-                      改期保留时分
-                    </label>
-                  </div>
-                </td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <select v-model="ep.episode_type" aria-label="分集类型" @change="onEpisodeTypeChange(ep)">
-                      <option value="standard">正片 (standard)</option>
-                      <option value="finale">季终集 (finale)</option>
-                      <option value="special">特典/番外 (special)</option>
-                      <option value="trailer">预告/花絮 (trailer)</option>
-                    </select>
-                    <button v-if="isEpisodeFieldLocked(ep, 'episode_type')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_type')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td>
-                  <div class="cell-lock-wrap">
-                    <label class="row" style="gap: 4px; cursor: pointer;">
-                      <input v-model="ep.is_regular" type="checkbox" @change="onEpisodeRegularChange(ep)" /> 正片
-                    </label>
-                    <button v-if="isEpisodeFieldLocked(ep, 'is_regular')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'is_regular')">🔒 解锁</button>
-                  </div>
-                </td>
-                <td><button type="button" class="btn btn-primary btn-sm" @click="saveEpisode(ep)">保存变更</button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- 4. 多源原始快照同屏对比（动漫含 Bangumi，非动漫仅展示 TMDB / 豆瓣 / NeoDB） -->
-      <div v-if="editTab === 'snapshots'">
-        <div v-if="loadingSnapshots" class="muted" style="margin-bottom: 10px;">正在加载多源原始快照...</div>
-        <div v-if="work.adjudication_summary" class="db-adjudication-note">
-          自动裁决记录：{{ work.adjudication_summary }}
-        </div>
-
-        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-          <span class="muted">单源快捷重抓：</span>
-          <div class="row">
-            <button
-              v-for="src in activeSources"
-              :key="src"
-              type="button"
-              class="btn btn-sm"
-              :disabled="refreshing"
-              @click="handleForceRefresh([src])"
-            >
-              重抓 {{ SOURCE_LABELS[src] || src }}
-            </button>
-          </div>
-        </div>
-
-        <div tabindex="0" role="region" aria-label="多源快照对比表" class="table-wrapper">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">对比字段</th>
-                <th scope="col">当前采纳值</th>
-                <th v-for="src in activeSources" :key="src" scope="col">{{ SOURCE_LABELS[src] || src }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>外部条目 ID</strong></td>
-                <td class="mono">TMDB {{ work.tmdb_id }}</td>
-                <td v-for="src in activeSources" :key="src" class="mono">
-                  {{ snapshotsCompareMap[src]?.external_id || '-' }}
-                </td>
-              </tr>
-              <tr>
-                <td><strong>标题 / 季名</strong></td>
-                <td>{{ work.title }}</td>
-                <td v-for="src in activeSources" :key="src">
-                  {{ snapshotsCompareMap[src]?.normalized_data?.title || snapshotsCompareMap[src]?.normalized_data?.season_name || '-' }}
-                </td>
-              </tr>
-              <tr>
-                <td><strong>正片总集数</strong></td>
-                <td class="mono"><strong>{{ currentSeason?.total_episodes ?? '-' }}</strong></td>
-                <td v-for="src in activeSources" :key="src" class="mono">
-                  {{ snapshotsCompareMap[src]?.normalized_data?.total_episodes ?? '-' }}
-                </td>
-              </tr>
-              <tr>
-                <td><strong>评分 / 评价人数</strong></td>
-                <td class="mono">★{{ work.community_rating ?? '-' }}</td>
-                <td v-for="src in activeSources" :key="src" class="mono">
-                  <span v-if="snapshotsCompareMap[src]?.normalized_data?.rating?.score">
-                    ★{{ snapshotsCompareMap[src].normalized_data.rating.score }} ({{ snapshotsCompareMap[src].normalized_data.rating.votes || 0 }})
-                  </span>
-                  <span v-else class="muted">-</span>
-                </td>
-              </tr>
-              <tr>
-                <td><strong>最近抓取时间</strong></td>
-                <td class="mono muted">{{ work.last_synced_at?.slice(0, 19) || '-' }}</td>
-                <td v-for="src in activeSources" :key="src" class="mono muted">
-                  {{ snapshotsCompareMap[src]?.fetched_at?.slice(0, 19) || '-' }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
   </div>
 </template>

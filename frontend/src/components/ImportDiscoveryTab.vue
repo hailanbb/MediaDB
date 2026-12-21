@@ -43,6 +43,21 @@ const syncingEmby = ref(false)
 const embyServerInfo = ref<any>(null)
 const embyLibraries = ref<any[]>([])
 const embyScanResult = ref<any>(null)
+const embySyncReceipt = ref<{ auto_sync?: any; manual_sync?: any }>({})
+
+// 批次异常/全部明细游标分页抽屉（支持 201+ 条稳定翻页与安全预览重试）
+const detailJob = ref<any>(null)
+const detailStatusFilter = ref<'issues' | 'failed' | 'partial' | 'all'>('issues')
+const detailItems = ref<any[]>([])
+const detailTotal = ref(0)
+const detailSnapshotAt = ref('')
+const detailNextAfterId = ref<number | null>(null)
+const detailHasMore = ref(false)
+const detailCursorStack = ref<number[]>([0])
+const detailLoading = ref(false)
+const retryPreview = ref<any>(null)
+const retryBusy = ref(false)
+const retryIdemKey = ref('')
 
 const embyConfigured = computed(() => {
   const c = runtimeCfg.value?.emby
@@ -52,6 +67,7 @@ const embyConfigured = computed(() => {
 const FORMAT_LABELS: Record<string, string> = {
   emby_api: 'Emby 手动同步',
   emby_auto: 'Emby 定时同步',
+  retry: '异常重试批次',
   xlsx: 'Excel (.xlsx)',
   csv: 'CSV 表格',
   json: 'JSON 清单',
@@ -61,11 +77,13 @@ const FORMAT_LABELS: Record<string, string> = {
 
 async function loadAll() {
   try {
-    const [j, settings] = await Promise.all([
+    const [j, settings, embySt] = await Promise.all([
       apiFetch('/api/admin/imports/jobs'),
       apiFetch('/api/admin/settings'),
+      apiFetch('/api/admin/imports/emby/status').catch(() => ({})),
     ])
     jobs.value = j
+    embySyncReceipt.value = embySt || {}
     const rt = settings.runtime_config
     if (rt?.emby?.api_key_configured) {
       rt.emby.api_key = ''
@@ -134,7 +152,7 @@ async function saveEmbySettings() {
   try {
     await apiFetch('/api/admin/settings/runtime', {
       method: 'PUT',
-      body: JSON.stringify(runtimeCfg.value),
+      body: JSON.stringify({ emby: runtimeCfg.value.emby }),
     })
     emit('notify', 'Emby 服务器连接与定时差量同步配置已保存（留空密钥已自动保留原值）', 'ok')
     await loadAll()
@@ -160,7 +178,7 @@ async function handleScanEmbyDelta() {
     runtimeCfg.value.emby.enabled = true
     await apiFetch('/api/admin/settings/runtime', {
       method: 'PUT',
-      body: JSON.stringify(runtimeCfg.value),
+      body: JSON.stringify({ emby: runtimeCfg.value.emby }),
     })
     const res = await apiFetch('/api/admin/imports/emby/scan', {
       method: 'POST',
@@ -170,11 +188,15 @@ async function handleScanEmbyDelta() {
     if (res.libraries?.length) {
       embyLibraries.value = res.libraries
     }
-    emit(
-      'notify',
-      `扫描完成：Emby 共识别 ${res.resolved_unique_total} 部有效作品，本地已收录 ${res.already_in_db_count} 部，队列处理中 ${res.already_queued_count || 0} 部，待新增 ${res.new_count} 部`,
-      'ok'
-    )
+    if (res.scope_status && res.scope_status !== 'ok') {
+      emit('notify', res.empty_scope_reason || 'Emby 媒体库范围无效或为空，已中止扫描', 'error')
+    } else {
+      emit(
+        'notify',
+        `扫描完成：有效 ${res.resolved_unique_total} 部，已在库 ${res.already_in_db_count}，在途 ${res.already_queued_count || 0}，失败隔离 ${res.quarantined_failed_count || 0}，待新增 ${res.new_count} 部`,
+        'ok'
+      )
+    }
   } catch (e: any) {
     emit('notify', e.message, 'error')
   } finally {
@@ -380,6 +402,134 @@ async function handleCancelJob(job: any) {
   }
 }
 
+async function openJobDetail(job: any, filter: 'issues' | 'failed' | 'partial' | 'all' = 'issues') {
+  detailJob.value = job
+  detailStatusFilter.value = filter
+  detailCursorStack.value = [0]
+  retryPreview.value = null
+  retryIdemKey.value = `retry-${job.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  await fetchJobDetailPage(0)
+}
+
+function closeJobDetail() {
+  detailJob.value = null
+  detailItems.value = []
+  retryPreview.value = null
+}
+
+async function fetchJobDetailPage(afterId: number) {
+  if (!detailJob.value) return
+  detailLoading.value = true
+  try {
+    const qs = new URLSearchParams({
+      status: detailStatusFilter.value,
+      after_id: String(afterId),
+      limit: '50',
+    })
+    const res = await apiFetch(`/api/admin/imports/jobs/${detailJob.value.id}/items?${qs.toString()}`)
+    detailItems.value = res.items || []
+    detailTotal.value = Number(res.total_matching || 0)
+    detailSnapshotAt.value = res.snapshot_at || ''
+    detailHasMore.value = Boolean(res.has_more)
+    detailNextAfterId.value = res.next_after_id ?? null
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+async function switchDetailFilter(nextFilter: 'issues' | 'failed' | 'partial' | 'all') {
+  detailStatusFilter.value = nextFilter
+  detailCursorStack.value = [0]
+  await fetchJobDetailPage(0)
+}
+
+async function detailNextPage() {
+  if (!detailHasMore.value || detailNextAfterId.value === null) return
+  detailCursorStack.value = [...detailCursorStack.value, detailNextAfterId.value]
+  await fetchJobDetailPage(detailNextAfterId.value)
+}
+
+async function detailPrevPage() {
+  if (detailCursorStack.value.length <= 1) return
+  const nextStack = detailCursorStack.value.slice(0, -1)
+  detailCursorStack.value = nextStack
+  await fetchJobDetailPage(nextStack[nextStack.length - 1])
+}
+
+async function handlePreviewRetryJob() {
+  if (!detailJob.value) return
+  retryBusy.value = true
+  try {
+    const res = await apiFetch(`/api/admin/imports/jobs/${detailJob.value.id}/retry-failed`, {
+      method: 'POST',
+      body: JSON.stringify({
+        statuses: ['failed', 'partial'],
+        apply: false,
+      }),
+    })
+    retryPreview.value = res.preview || null
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    retryBusy.value = false
+  }
+}
+
+async function handleConfirmRetryJob() {
+  if (!detailJob.value) return
+  retryBusy.value = true
+  try {
+    const res = await apiFetch(`/api/admin/imports/jobs/${detailJob.value.id}/retry-failed`, {
+      method: 'POST',
+      body: JSON.stringify({
+        statuses: ['failed', 'partial'],
+        apply: true,
+        idempotency_key: retryIdemKey.value || `retry-${detailJob.value.id}-${Date.now()}`,
+      }),
+    })
+    if (res.applied && res.new_job_id) {
+      emit('notify', `已创建关联重试批次 #${res.new_job_id}，投递 ${res.enqueued} 部作品`, 'ok')
+      retryPreview.value = null
+      retryIdemKey.value = `retry-${detailJob.value.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      await refreshJobsOnly()
+    } else {
+      emit('notify', '当前没有可重试的条目（已在途、已恢复或为已确认的 TMDB 404）', 'ok')
+    }
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    retryBusy.value = false
+  }
+}
+
+async function handleRetrySingleItem(item: any) {
+  if (!detailJob.value) return
+  retryBusy.value = true
+  try {
+    const res = await apiFetch(`/api/admin/imports/jobs/${detailJob.value.id}/retry-failed`, {
+      method: 'POST',
+      body: JSON.stringify({
+        item_ids: [item.id],
+        apply: true,
+        idempotency_key: `retry-item-${detailJob.value.id}-${item.id}-${Date.now()}`,
+        include_confirmed_404: true,
+      }),
+    })
+    if (res.applied && res.new_job_id) {
+      emit('notify', `已为 ${item.media_type}:${item.tmdb_id} 创建单项复核重试批次 #${res.new_job_id}`, 'ok')
+      await refreshJobsOnly()
+    } else {
+      emit('notify', '该条目当前已在排队执行中，无需重复投递', 'ok')
+    }
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    retryBusy.value = false
+  }
+}
+
 onMounted(() => {
   void loadAll()
   jobsPollTimer = window.setInterval(() => {
@@ -449,7 +599,37 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="muted" style="margin-bottom: 10px;">
-        仅扫描 Emby 顶层电影 (<code class="mono">Movie</code>) 与剧集 (<code class="mono">Series</code>)，不扫单集，万部存量数秒完成；自动跳过本库已有作品，批量期间若遇豆瓣限流冷却自动排入后台周期补齐。
+        仅扫描 Emby 顶层电影 (<code class="mono">Movie</code>) 与剧集 (<code class="mono">Series</code>)，不扫单集；自动跳过本库已有、在途排队及近期确认 404 隔离条目。
+      </div>
+
+      <!-- Emby 最近一次自动 / 手动同步持久化回执 -->
+      <div
+        v-if="embySyncReceipt.auto_sync?.last_sync_at || embySyncReceipt.auto_sync?.last_error || embySyncReceipt.manual_sync?.last_sync_at"
+        style="background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px;"
+      >
+        <div v-if="embySyncReceipt.auto_sync?.last_sync_at || embySyncReceipt.auto_sync?.last_error" class="row" style="gap: 10px; flex-wrap: wrap;">
+          <strong>最近定时同步回执：</strong>
+          <span :class="['badge', embySyncReceipt.auto_sync.last_status === 'ok' ? 'badge-ok' : 'badge-warn']">
+            {{ embySyncReceipt.auto_sync.last_status === 'ok' ? '扫描与落库完成' : (embySyncReceipt.auto_sync.last_status || '异常') }}
+          </span>
+          <span v-if="embySyncReceipt.auto_sync.last_sync_at" class="muted">
+            时间 {{ formatDateTimeCST(embySyncReceipt.auto_sync.last_sync_at) }}
+          </span>
+          <span v-if="embySyncReceipt.auto_sync.enqueued !== undefined" class="muted">
+            投递 {{ embySyncReceipt.auto_sync.enqueued }} 部
+            <template v-if="embySyncReceipt.auto_sync.job_id">（任务 #{{ embySyncReceipt.auto_sync.job_id }}）</template>
+            <template v-if="embySyncReceipt.auto_sync.quarantined_failed_count"> · 失败隔离 {{ embySyncReceipt.auto_sync.quarantined_failed_count }} 部</template>
+          </span>
+          <span v-if="embySyncReceipt.auto_sync.last_error" style="color: var(--danger);">
+            最近异常：{{ embySyncReceipt.auto_sync.last_error }}
+          </span>
+        </div>
+        <div v-if="embySyncReceipt.manual_sync?.last_sync_at" class="muted" style="margin-top: 4px;">
+          最近手动同步：{{ formatDateTimeCST(embySyncReceipt.manual_sync.last_sync_at) }} ·
+          投递 {{ embySyncReceipt.manual_sync.enqueued || 0 }} 部
+          <template v-if="embySyncReceipt.manual_sync.job_id">（任务 #{{ embySyncReceipt.manual_sync.job_id }}）</template>
+          <template v-if="embySyncReceipt.manual_sync.duration_ms"> · 耗时 {{ (embySyncReceipt.manual_sync.duration_ms / 1000).toFixed(1) }}s</template>
+        </div>
       </div>
 
       <!-- 内联 Emby 连接、媒体库勾选与定时自动差量同步配置面板 -->
@@ -530,6 +710,14 @@ onBeforeUnmount(() => {
 
       <!-- Emby 存量扫描差量报告看板 -->
       <div v-if="embyScanResult" style="background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;">
+        <div
+          v-if="embyScanResult.scope_status && embyScanResult.scope_status !== 'ok'"
+          class="form-error-banner"
+          style="margin-bottom: 10px;"
+        >
+          <strong>范围校验中止（{{ embyScanResult.scope_status }}）：</strong>
+          {{ embyScanResult.empty_scope_reason || '未获取到有效媒体库范围，已阻止扩大扫描。' }}
+        </div>
         <div class="grid-4" style="margin-bottom: 10px;">
           <div class="stat-card" style="padding: 10px 14px;">
             <div class="stat-label">Emby 有效作品总数</div>
@@ -541,7 +729,10 @@ onBeforeUnmount(() => {
             <div class="stat-value" style="font-size: 22px; color: var(--text-muted);">
               {{ embyScanResult.already_in_db_count }} / {{ embyScanResult.already_queued_count || 0 }}
             </div>
-            <div class="muted">已在库与在途排队均自动跳过</div>
+            <div class="muted">
+              已在库与在途排队均跳过
+              <template v-if="embyScanResult.quarantined_failed_count"> · 失败隔离 {{ embyScanResult.quarantined_failed_count }} 部</template>
+            </div>
           </div>
           <div class="stat-card" style="padding: 10px 14px;">
             <div class="stat-label">本次待新增入库</div>
@@ -549,13 +740,32 @@ onBeforeUnmount(() => {
             <div class="muted">新增电影 {{ embyScanResult.new_movie_count }} · 新增剧集 {{ embyScanResult.new_tv_count }}</div>
           </div>
           <div class="stat-card" style="padding: 10px 14px;">
-            <div class="stat-label">无 TMDB/IMDb 跳过</div>
+            <div class="stat-label">无 ID / 待核对跳过</div>
             <div class="stat-value" style="font-size: 22px;">{{ embyScanResult.skipped_no_id_count }}</div>
             <div class="muted">
               直取 {{ embyScanResult.extraction_stats?.via_provider_tmdb || 0 }}
               · 路径 {{ embyScanResult.extraction_stats?.via_path_regex || 0 }}
-              · IMDb换算 {{ embyScanResult.extraction_stats?.via_imdb_lookup || 0 }}
+              · IMDb {{ embyScanResult.extraction_stats?.via_imdb_lookup || 0 }}
+              <template v-if="embyScanResult.extraction_stats?.imdb_needs_review_count">
+                · 待核对 {{ embyScanResult.extraction_stats.imdb_needs_review_count }}
+              </template>
             </div>
+          </div>
+        </div>
+
+        <div v-if="embyScanResult.quarantined_samples?.length" style="margin-bottom: 8px; font-size: 12px;">
+          <div class="muted" style="margin-bottom: 4px;">
+            <strong>已隔离历史失败条目（自动跳过，防止每轮定时同步重复建批，最多示 10 条）：</strong>
+          </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap;">
+            <span
+              v-for="q in embyScanResult.quarantined_samples.slice(0, 10)"
+              :key="`q-${q.media_type}:${q.tmdb_id}`"
+              class="badge badge-warn"
+              :title="`原因：${q.error_category || q.reason} · 隔离至 ${formatDateTimeCST(q.quarantine_until)}`"
+            >
+              {{ q.media_type === 'movie' ? '影' : '剧' }}:{{ q.tmdb_id }} {{ q.title || '' }} ({{ q.error_category }})
+            </span>
           </div>
         </div>
 
@@ -694,12 +904,26 @@ onBeforeUnmount(() => {
                 <span class="badge badge-muted">{{ FORMAT_LABELS[j.source_format] || j.source_format || '文本' }}</span>
               </td>
               <td><span class="badge badge-info mono">{{ j.media_type }}</span></td>
-              <td class="mono" style="min-width: 240px;">
-                <div class="row" style="justify-content: space-between; gap: 8px; margin-bottom: 4px;">
-                  <span>
-                    {{ j.processed_count }} / {{ j.total_count }}
-                    （✓ {{ j.success_count }}<template v-if="j.partial_count"> · ⚠ {{ j.partial_count }}</template> · ✗ {{ j.failed_count }}）
-                  </span>
+              <td class="mono" style="min-width: 280px;">
+                <div class="row" style="justify-content: space-between; gap: 6px; margin-bottom: 4px; flex-wrap: wrap;">
+                  <div class="row" style="gap: 5px; flex-wrap: wrap;">
+                    <span>{{ j.processed_count }} / {{ j.total_count }}</span>
+                    <span class="badge badge-ok" title="本轮各启用源采集融合均无报错">本次成功 {{ j.success_count }}</span>
+                    <span
+                      v-if="j.partial_count"
+                      class="badge badge-warn"
+                      title="TMDB 核心资料通常已入库可用，但部分辅助源（如豆瓣冷却或个别分季）暂未补齐"
+                    >
+                      部分完成 {{ j.partial_count }}
+                    </span>
+                    <span
+                      v-if="j.failed_count"
+                      class="badge badge-danger"
+                      title="本轮采集失败（如 TMDB 404 或重试耗尽），点击右侧「查看明细」分页排查"
+                    >
+                      本次失败 {{ j.failed_count }}
+                    </span>
+                  </div>
                   <strong v-if="j.total_count > 0">{{ jobProgressPercent(j) }}%</strong>
                 </div>
                 <div v-if="j.total_count > 0" class="job-progress-track">
@@ -709,7 +933,7 @@ onBeforeUnmount(() => {
                   <span v-if="j.running_count">抓取中 {{ j.running_count }} · </span>
                   <span v-if="j.pending_count">排队中 {{ j.pending_count }}</span>
                   <span v-if="j.duplicate_count"> · 去重跳过 {{ j.duplicate_count }}</span>
-                  <span v-if="j.skipped_count"> · 取消/跳过 {{ j.skipped_count }}</span>
+                  <span v-if="j.skipped_count"> · 拒收/取消 {{ j.skipped_count }}</span>
                 </div>
               </td>
               <td>
@@ -719,16 +943,24 @@ onBeforeUnmount(() => {
               </td>
               <td class="mono muted">{{ formatDateTimeCST(j.created_at) }}</td>
               <td>
-                <button
-                  v-if="(j.status === 'running' || j.status === 'queued') && (j.pending_count || 0) > 0"
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="cancellingJobId === j.id"
-                  @click="handleCancelJob(j)"
-                >
-                  {{ cancellingJobId === j.id ? '取消中...' : '取消剩余排队' }}
-                </button>
-                <span v-else class="muted">-</span>
+                <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    @click="openJobDetail(j, (j.failed_count || j.partial_count) ? 'issues' : 'all')"
+                  >
+                    查看明细
+                  </button>
+                  <button
+                    v-if="(j.status === 'running' || j.status === 'queued') && (j.pending_count || 0) > 0"
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="cancellingJobId === j.id"
+                    @click="handleCancelJob(j)"
+                  >
+                    {{ cancellingJobId === j.id ? '取消中...' : '取消剩余排队' }}
+                  </button>
+                </div>
               </td>
             </tr>
             <tr v-if="jobs.length === 0">
@@ -736,6 +968,165 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- 批次明细游标分页查阅与幂等重试面板（支持第 201+ 条异常翻页，批次结束后长期可查） -->
+      <div v-if="detailJob" class="job-detail-panel" role="region" :aria-label="`任务 #${detailJob.id} 明细`">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <strong>任务 #{{ detailJob.id }} 明细：{{ detailJob.job_name }}</strong>
+            <span class="muted" style="margin-left: 8px;">
+              匹配 {{ detailTotal }} 条 · 快照 {{ formatDateTimeCST(detailSnapshotAt) }}
+            </span>
+          </div>
+          <div class="row" style="gap: 6px; flex-wrap: wrap;">
+            <button
+              type="button"
+              :class="['btn btn-sm', { 'btn-primary': detailStatusFilter === 'issues' }]"
+              @click="switchDetailFilter('issues')"
+            >
+              异常与部分完成
+            </button>
+            <button
+              type="button"
+              :class="['btn btn-sm', { 'btn-primary': detailStatusFilter === 'failed' }]"
+              @click="switchDetailFilter('failed')"
+            >
+              仅本次失败
+            </button>
+            <button
+              type="button"
+              :class="['btn btn-sm', { 'btn-primary': detailStatusFilter === 'partial' }]"
+              @click="switchDetailFilter('partial')"
+            >
+              仅部分完成
+            </button>
+            <button
+              type="button"
+              :class="['btn btn-sm', { 'btn-primary': detailStatusFilter === 'all' }]"
+              @click="switchDetailFilter('all')"
+            >
+              全部明细
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="retryBusy"
+              @click="handlePreviewRetryJob"
+            >
+              预览批量重试
+            </button>
+            <button type="button" class="btn btn-sm" @click="fetchJobDetailPage(detailCursorStack[detailCursorStack.length - 1])">
+              刷新本页
+            </button>
+            <button type="button" class="btn btn-sm" @click="closeJobDetail">关闭明细</button>
+          </div>
+        </div>
+
+        <div
+          v-if="retryPreview"
+          style="padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);"
+        >
+          <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+            <div style="font-size: 13px;">
+              <strong>重试预览：</strong>
+              可重试 <strong>{{ retryPreview.retryable_count }}</strong> 条 ·
+              已在途跳过 {{ retryPreview.already_active_count }} ·
+              已恢复就绪 {{ retryPreview.already_recovered_count }} ·
+              已确认 TMDB 404 默认跳过 {{ retryPreview.confirmed_404_skipped_count }}
+            </div>
+            <div class="row" style="gap: 6px;">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="retryBusy || !retryPreview.retryable_count"
+                @click="handleConfirmRetryJob"
+              >
+                {{ retryBusy ? '提交中...' : `确认新建重试批次 (${retryPreview.retryable_count} 条)` }}
+              </button>
+              <button type="button" class="btn btn-sm" @click="retryPreview = null">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <div tabindex="0" role="region" aria-label="批次明细列表" class="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">明细 ID</th>
+                <th scope="col">目标 (TMDB)</th>
+                <th scope="col">任务结果</th>
+                <th scope="col">本地资料库状态</th>
+                <th scope="col">尝试次数</th>
+                <th scope="col">分类与原因摘要</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="it in detailItems" :key="it.id">
+                <td class="mono muted">#{{ it.id }}</td>
+                <td class="mono">
+                  <span class="badge badge-info">{{ it.media_type }}</span>
+                  {{ it.tmdb_id }}
+                  <span v-if="it.local_work?.title" class="muted" style="margin-left: 4px;">{{ it.local_work.title }}</span>
+                </td>
+                <td>
+                  <span :class="['badge', it.status === 'succeeded' ? 'badge-ok' : it.status === 'partial' ? 'badge-warn' : it.status === 'failed' ? 'badge-danger' : 'badge-muted']">
+                    {{ it.status === 'succeeded' ? '本次成功' : it.status === 'partial' ? '部分完成' : it.status === 'failed' ? '本次失败' : it.status }}
+                  </span>
+                </td>
+                <td>
+                  <span v-if="it.has_local_work" class="badge badge-ok">
+                    已入库 ({{ it.local_work?.sync_status }})
+                  </span>
+                  <span v-else class="muted">未入库</span>
+                </td>
+                <td class="mono">{{ it.attempt_count }} / {{ it.max_attempts }}</td>
+                <td class="muted" style="max-width: 340px;">
+                  <span v-if="it.error_category" class="badge badge-muted mono" style="margin-right: 4px;">{{ it.error_category }}</span>
+                  {{ it.error_message || '-' }}
+                </td>
+                <td>
+                  <button
+                    v-if="it.status === 'failed' || it.status === 'partial'"
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="retryBusy"
+                    @click="handleRetrySingleItem(it)"
+                  >
+                    单项重试
+                  </button>
+                  <span v-else class="muted">-</span>
+                </td>
+              </tr>
+              <tr v-if="!detailLoading && detailItems.length === 0">
+                <td colspan="7" class="muted" style="text-align: center; padding: 18px;">当前筛选条件下无明细记录</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="row" style="justify-content: space-between; margin-top: 8px;">
+          <span class="muted">第 {{ detailCursorStack.length }} 页（每页 50 条，支持跨 200+ 条稳定游标翻页）</span>
+          <div class="row" style="gap: 6px;">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="detailLoading || detailCursorStack.length <= 1"
+              @click="detailPrevPage"
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="detailLoading || !detailHasMore"
+              @click="detailNextPage"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
