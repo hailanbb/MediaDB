@@ -663,6 +663,7 @@ button.card-link::after {
   font-weight: 400;
   font-size: 0.75rem;
 }
+.sr-only,
 .sr-only-input {
   position: absolute;
   inline-size: 1px;
@@ -1724,4 +1725,130 @@ tbody tr:hover {
   background: var(--surface-muted);
   border: 1px solid #cbd5e1;
   border-radius: 8px;
+}
+
+.wd-credits-editor {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.wd-credits-table-wrap {
+  max-height: 320px;
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.wd-credits-table-wrap input,
+.wd-credits-table-wrap select {
+  width: 100%;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.wd-disclosure-card {
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.wd-disclosure-card > summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  user-select: none;
+}
+.wd-disclosure-card[open] > summary {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+.wd-disclosure-body {
+  padding: 10px 12px;
+  font-size: 12px;
+}
+.wd-json-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 280px;
+  overflow: auto;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.wd-json-pre code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.api-guide-dialog {
+  width: min(920px, 94vw);
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.24);
+}
+.api-guide-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+}
+.api-guide-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: 88vh;
+}
+.api-guide-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+.api-guide-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+}
+.api-guide-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.api-guide-banner.is-open {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+.api-guide-section {
+  margin-bottom: 18px;
+}
+.api-guide-section h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.api-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px 16px;
+  padding: 10px 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+.api-snippet-block {
+  margin-bottom: 12px;
+  font-size: 12.5px;
 }

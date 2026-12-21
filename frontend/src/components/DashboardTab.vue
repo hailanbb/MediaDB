@@ -20,7 +20,99 @@ const emit = defineEmits<{
 const data = ref<any>(null)
 const loading = ref(false)
 const busyAction = ref('')
+const apiGuideDialogRef = ref<HTMLDialogElement | null>(null)
+const copiedSnippetKey = ref('')
 let pollTimer: number | undefined
+
+const apiBaseUrl = computed(() => {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin}/api/v1`
+  }
+  return 'http://127.0.0.1:5217/api/v1'
+})
+
+const siteOrigin = computed(() => {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin
+  }
+  return 'http://127.0.0.1:5217'
+})
+
+const API_V1_ENDPOINTS = [
+  {
+    method: 'GET',
+    path: '/api/v1/works/{media_type}/{tmdb_id}',
+    params: 'media_type=tv|movie；include=seasons,episodes,cast,episode_groups；regular_only=false；auto_fetch=true',
+    desc: '获取单部作品完整权威资料（含多源融合标题、分级、本地持久化海报、演职员、单季播期裁决与逐集时间表）；本地未收录且 auto_fetch=true 时实时拉取 TMDB 秒级建档并异步补齐豆瓣/Bangumi/NeoDB。',
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/works/tv/{tmdb_id}/seasons/{season_number}',
+    params: 'regular_only=true|false；auto_fetch=true|false',
+    desc: '获取指定剧集单季的总集数裁决结论（双源一致 / MediaFlow PT 印证 / 分歧暂定）、已播正片数、下集精确播出时间（东八区）与分集明细。',
+  },
+  {
+    method: 'POST',
+    path: '/api/v1/works/batch-summary',
+    params: 'JSON: { "media_type": "tv", "tmdb_ids": [1399, ...], "compact": true }（单次 ≤500 部）',
+    desc: 'MediaFlow 高频批量播期巡检专用：纯列投影读取物化统计列，免 JOIN 分集表毫秒级返回在册作品状态、各季总集数与缺失 ID 清单。',
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/changes',
+    params: 'since_seq=0；limit=200（1~1000）',
+    desc: '严格单调递增游标增量变更流（含 upsert / deleted 事件、next_seq、latest_seq 及 cursor_expired 过期检测），下游定时轮询即可零漏单同步。',
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/search',
+    params: 'q=关键词；media_type；category_group；sub_category；year；country；sort_by；page；page_size',
+    desc: '本地多语种检索：支持简繁体、原语种名、英文译名、别名、全拼/拼音首字母、导演/演员/角色名、外部 ID 或精确 tmdb_id。',
+  },
+  {
+    method: 'GET',
+    path: '/api/v1/lookup/external',
+    params: 'source=douban|imdb|neodb|bangumi；external_id=平台条目ID',
+    desc: '按外部权威平台 ID 反查本地对应的 TMDB 作品 ID、媒体类型、匹配季号与置信度。',
+  },
+  {
+    method: 'POST / GET',
+    path: '/api/v1/ingest/batch · /api/v1/ingest/jobs/{job_id}',
+    params: 'POST JSON: { "media_type": "tv", "tmdb_ids": [...], "priority": "high" }（单次 ≤2000 部）',
+    desc: '批量异步预入库投递（供网盘/媒体库扫描批量建档）及任务实时进度、成功/部分完成/失败明细查询。',
+  },
+]
+
+function openApiGuideDialog() {
+  apiGuideDialogRef.value?.showModal()
+}
+
+function closeApiGuideDialog() {
+  apiGuideDialogRef.value?.close()
+}
+
+function onApiGuideBackdropClick(ev: MouseEvent) {
+  if (ev.target === apiGuideDialogRef.value) {
+    closeApiGuideDialog()
+  }
+}
+
+function goApiKeySettings() {
+  closeApiGuideDialog()
+  emit('navigate', 'settings')
+}
+
+async function copyCurlSnippet(key: string, text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedSnippetKey.value = key
+    window.setTimeout(() => {
+      if (copiedSnippetKey.value === key) copiedSnippetKey.value = ''
+    }, 2000)
+  } catch {
+    emit('notify', '浏览器未授予剪贴板权限，请手动选中代码块复制', 'error')
+  }
+}
 
 const effectiveDocsEnabled = computed<boolean | null>(() => {
   if (typeof data.value?.docs_enabled === 'boolean') return data.value.docs_enabled
@@ -35,14 +127,6 @@ function formatDurationZh(seconds: number): string {
   const h = Math.floor(s / 3600)
   const m = Math.floor((s % 3600) / 60)
   return m > 0 ? `${h}小时${m}分` : `${h}小时`
-}
-
-function showDocsDisabledHint() {
-  emit(
-    'notify',
-    '生产环境默认关闭 /docs、/redoc 与 /openapi.json；如需临时启用，请在服务器运行 ./mediadb.sh 菜单 3 将 MEDIADB_ENABLE_DOCS 设为 true（注意公网访问安全）',
-    'ok'
-  )
 }
 
 function goWorks(categoryGroup = '', subCategory = '', recheckFilter = '') {
@@ -163,23 +247,29 @@ onBeforeUnmount(() => {
         >
           清除 {{ data.counts.demo_count }} 部演示样本
         </button>
-        <a v-if="effectiveDocsEnabled === true" class="btn" href="/docs" target="_blank" rel="noopener">REST API 文档</a>
         <button
-          v-else-if="effectiveDocsEnabled === false"
           type="button"
           class="btn"
-          title="生产默认关闭文档接口；可在 ./mediadb.sh 菜单 3 中按需调整 MEDIADB_ENABLE_DOCS"
-          @click="showDocsDisabledHint"
+          @click="openApiGuideDialog"
         >
-          API 文档已关闭
+          API 文档说明
         </button>
+        <a
+          v-if="effectiveDocsEnabled === true"
+          class="btn"
+          href="/docs"
+          target="_blank"
+          rel="noopener"
+        >
+          在线调试 (/docs) ↗
+        </a>
         <button
           v-else-if="props.healthLoadFailed"
           type="button"
           class="btn"
           @click="emit('retry-health')"
         >
-          重试检测文档状态
+          重试检测状态
         </button>
         <button type="button" class="btn" :disabled="loading" @click="loadDashboard()">刷新数据</button>
       </div>
@@ -485,5 +575,173 @@ onBeforeUnmount(() => {
         </table>
       </div>
     </div>
+
+    <!-- REST API 文档说明原生模态框（内置完整中文接入指南，免开启公网 Swagger 即可查阅全部接口） -->
+    <dialog
+      ref="apiGuideDialogRef"
+      v-bind="{ closedby: 'any' }"
+      class="api-guide-dialog"
+      aria-labelledby="api-guide-title"
+      @click="onApiGuideBackdropClick"
+    >
+      <div class="api-guide-inner">
+        <div class="api-guide-header">
+          <div>
+            <h3 id="api-guide-title" style="margin: 0;">MediaDB 对外 REST API 接入指南 (v1)</h3>
+            <div class="muted" style="font-size: 12px; margin-top: 4px;">
+              面向 MediaFlow、MoviePilot、Emby 插件及自动化脚本的高并发只读聚合与增量同步契约
+            </div>
+          </div>
+          <div class="row" style="gap: 8px;">
+            <button type="button" class="btn btn-sm" @click="goApiKeySettings">管理 API Key</button>
+            <a
+              v-if="effectiveDocsEnabled === true"
+              class="btn btn-primary btn-sm"
+              href="/docs"
+              target="_blank"
+              rel="noopener"
+            >
+              打开 Swagger /docs ↗
+            </a>
+            <button type="button" class="btn btn-sm" @click="closeApiGuideDialog">关闭</button>
+          </div>
+        </div>
+
+        <div class="api-guide-body">
+          <!-- 在线 Swagger 开关状态提示 -->
+          <div class="api-guide-banner" :class="{ 'is-open': effectiveDocsEnabled === true }">
+            <template v-if="effectiveDocsEnabled === true">
+              <strong>当前交互式 OpenAPI 调试页（<code>/docs</code> · <code>/openapi.json</code>）处于开启状态。</strong>
+              <span>可直接点击右上角「打开 Swagger /docs」在线发起测试请求；若部署在公网环境，调试完毕后建议关闭以收敛暴露面。</span>
+            </template>
+            <template v-else>
+              <strong>安全默认：公开 Swagger 页面（<code>/docs</code> · <code>/redoc</code> · <code>/openapi.json</code>）当前已关闭，不影响任何 <code>/api/v1/*</code> 接口正常调用。</strong>
+              <span>
+                本弹窗已内置完整接口定义与示例；若内网联调确需临时打开交互式 Swagger，可在 Ubuntu 服务器执行
+                <code class="mono">./mediadb.sh</code> → 菜单 <code class="mono">3</code> 将
+                <code class="mono">MEDIADB_ENABLE_DOCS</code> 改为 <code class="mono">true</code>。
+              </span>
+            </template>
+          </div>
+
+          <!-- 1. 鉴权与全局规范 -->
+          <section class="api-guide-section">
+            <h4>一、接口地址、鉴权方式与时间/海报约定</h4>
+            <div class="api-kv-grid">
+              <div>
+                <span class="muted">基础前缀：</span>
+                <code class="mono">{{ apiBaseUrl }}</code>
+              </div>
+              <div>
+                <span class="muted">时区口径：</span>
+                <span>所有日期与精确播出时刻统一返回东八区（<code>+08:00</code> / <code>Asia/Shanghai</code>）</span>
+              </div>
+              <div style="grid-column: 1 / -1;">
+                <span class="muted">API Key 传递（三选一，推荐请求头）：</span>
+                <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 4px;">
+                  <code class="mono">X-API-Key: &lt;YOUR_API_KEY&gt;</code>
+                  <code class="mono">Authorization: Bearer &lt;YOUR_API_KEY&gt;</code>
+                  <code class="mono">?api_key=&lt;YOUR_API_KEY&gt;</code>
+                </div>
+              </div>
+              <div style="grid-column: 1 / -1;">
+                <span class="muted">海报直连：</span>
+                <span>
+                  <code>/api/v1/*</code> 返回的 <code>poster_url</code> 与演职员 <code>avatar_url</code> 均为拼接了
+                  <code>MEDIADB_PUBLIC_BASE_URL</code> 的本地持久化绝对 URL，下游可直接缓存或渲染，零外链防盗链风险。
+                </span>
+              </div>
+            </div>
+          </section>
+
+          <!-- 2. 核心接口速查表 -->
+          <section class="api-guide-section">
+            <h4>二、<code>/api/v1</code> 核心业务接口一览</h4>
+            <div tabindex="0" role="region" aria-label="REST API v1 接口列表" class="table-wrapper">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col" style="width: 96px;">方法</th>
+                    <th scope="col" style="width: 260px;">路径</th>
+                    <th scope="col" style="width: 240px;">主要参数 / 请求体</th>
+                    <th scope="col">功能与返回说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="ep in API_V1_ENDPOINTS" :key="ep.path">
+                    <td><span class="badge badge-info mono">{{ ep.method }}</span></td>
+                    <td class="mono" style="font-size: 12px; word-break: break-all;"><strong>{{ ep.path }}</strong></td>
+                    <td class="mono muted" style="font-size: 11px;">{{ ep.params }}</td>
+                    <td style="font-size: 12px;">{{ ep.desc }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- 3. 实战调用示例 -->
+          <section class="api-guide-section">
+            <h4>三、常用 curl 调用示例</h4>
+
+            <div class="api-snippet-block">
+              <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
+                <strong>1. 查询单部剧集完整资料（含单季裁决、分集与演职员，未入库自动实时建档）</strong>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="copyCurlSnippet('detail', `curl -sS -H &quot;X-API-Key: YOUR_API_KEY&quot; &quot;${apiBaseUrl}/works/tv/1399?include=seasons,episodes,cast&amp;regular_only=true&quot;`)"
+                >
+                  {{ copiedSnippetKey === 'detail' ? '已复制' : '复制命令' }}
+                </button>
+              </div>
+              <pre class="wd-json-pre" role="region" aria-label="单作详情查询示例" tabindex="0"><code>curl -sS -H "X-API-Key: YOUR_API_KEY" \
+  "{{ apiBaseUrl }}/works/tv/1399?include=seasons,episodes,cast&amp;regular_only=true"</code></pre>
+            </div>
+
+            <div class="api-snippet-block">
+              <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
+                <strong>2. MediaFlow 批量查询作品播期与总集数裁决摘要（单次最多 500 部）</strong>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="copyCurlSnippet('batch', `curl -sS -X POST &quot;${apiBaseUrl}/works/batch-summary&quot; -H &quot;X-API-Key: YOUR_API_KEY&quot; -H &quot;Content-Type: application/json&quot; -d '{&quot;media_type&quot;:&quot;tv&quot;,&quot;tmdb_ids&quot;:[1399,94997],&quot;compact&quot;:true}'`)"
+                >
+                  {{ copiedSnippetKey === 'batch' ? '已复制' : '复制命令' }}
+                </button>
+              </div>
+              <pre class="wd-json-pre" role="region" aria-label="批量播期摘要查询示例" tabindex="0"><code>curl -sS -X POST "{{ apiBaseUrl }}/works/batch-summary" \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"media_type":"tv","tmdb_ids":[1399,94997],"compact":true}'</code></pre>
+            </div>
+
+            <div class="api-snippet-block">
+              <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
+                <strong>3. 按游标增量拉取变更事件流（记录返回的 next_seq 作为下次 since_seq）</strong>
+                <button
+                  type="button"
+                  @click="copyCurlSnippet('changes', `curl -sS -H &quot;X-API-Key: YOUR_API_KEY&quot; &quot;${apiBaseUrl}/changes?since_seq=0&amp;limit=200&quot;`)"
+                  class="btn btn-sm"
+                >
+                  {{ copiedSnippetKey === 'changes' ? '已复制' : '复制命令' }}
+                </button>
+              </div>
+              <pre class="wd-json-pre" role="region" aria-label="增量变更流查询示例" tabindex="0"><code>curl -sS -H "X-API-Key: YOUR_API_KEY" \
+  "{{ apiBaseUrl }}/changes?since_seq=0&amp;limit=200"</code></pre>
+            </div>
+          </section>
+
+          <!-- 4. 运维探针 -->
+          <section class="api-guide-section" style="margin-bottom: 0;">
+            <h4>四、免鉴权系统健康探针</h4>
+            <div class="muted" style="font-size: 12px; line-height: 1.7;">
+              <div><code class="mono">GET {{ siteOrigin }}/health</code> — 进程存活、当前版本号、部署槽位与数据库模式。</div>
+              <div><code class="mono">GET {{ siteOrigin }}/readyz</code> — 数据库连通性、Schema 迁移版本、Redis 缓存与队列就绪校验（正常返回 200，未就绪返回 503）。</div>
+              <div><code class="mono">GET {{ siteOrigin }}/cluster-health</code> — 多角色容器（API / Worker / Scheduler）脱敏在线心跳状态。</div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </dialog>
   </div>
 </template>

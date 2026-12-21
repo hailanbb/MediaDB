@@ -52,6 +52,7 @@ from app.db.models import (
     Season,
     SourceSnapshot,
     Work,
+    WorkCredit,
     utcnow,
 )
 from app.db.session import get_db
@@ -553,21 +554,175 @@ async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
-async def _serialize_work_snapshots(session: AsyncSession, work: Work) -> list[dict[str, Any]]:
+async def _serialize_work_snapshots(
+    session: AsyncSession,
+    work: Work,
+    *,
+    include_raw: bool = False,
+) -> list[dict[str, Any]]:
     anime_flag = bool(work.is_anime or work.category_group == "anime")
-    snaps = list((await session.scalars(select(SourceSnapshot).where(SourceSnapshot.work_id == work.id))).all())
-    return [
-        {
+    snaps = list(
+        (
+            await session.scalars(
+                select(SourceSnapshot)
+                .where(SourceSnapshot.work_id == work.id)
+                .order_by(SourceSnapshot.season_number.asc(), SourceSnapshot.source.asc())
+            )
+        ).all()
+    )
+    out: list[dict[str, Any]] = []
+    for s in snaps:
+        if not anime_flag and s.source == "bangumi":
+            continue
+        item: dict[str, Any] = {
             "season_number": s.season_number,
             "source": s.source,
             "external_id": s.external_id,
-            "normalized_data": s.normalized_data,
+            "payload_sha256": s.payload_sha256 or "",
+            "normalized_data": s.normalized_data or {},
+            "has_raw_payload": bool(s.raw_payload),
             "fetched_at": s.fetched_at.isoformat(),
             "last_checked_at": s.last_checked_at.isoformat(),
         }
-        for s in snaps
-        if anime_flag or s.source != "bangumi"
+        if include_raw:
+            item["raw_payload"] = s.raw_payload or {}
+        out.append(item)
+    return out
+
+
+async def _apply_manual_work_credits(
+    session: AsyncSession,
+    work: Work,
+    cleaned_credits: list[dict[str, Any]],
+) -> bool:
+    """
+    安全更新单部作品的演职员与声优关联表（导演 / 编剧 / 主演与配音角色）：
+    - 仅在该人物被本作品独占（或原名一致的中文译名修正）时原地更新 Person，
+      若该 Person 被其他作品共享且管理员改成了不同姓名，则自动匹配或新建独立 Person，绝不污染其他作品演职员；
+    - 无实际差异时返回 False，避免空转递增 data_version。
+    """
+    cur_rows = (
+        await session.execute(
+            select(WorkCredit, Person)
+            .join(Person, Person.id == WorkCredit.person_id)
+            .where(WorkCredit.work_id == work.id)
+            .order_by(WorkCredit.display_order.asc(), WorkCredit.id.asc())
+        )
+    ).all()
+    before_sig = [
+        (wc.credit_type, p.name, p.original_name or "", wc.role_name or "")
+        for wc, p in cur_rows
     ]
+
+    desired_slots: dict[tuple[str, int], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, int]] = []
+
+    for idx, entry in enumerate(cleaned_credits):
+        ctype = entry["credit_type"]
+        name = entry["name"]
+        orig_name = entry["original_name"]
+        role_name = entry["role_name"]
+        pid = entry.get("person_id")
+
+        person: Person | None = None
+        if pid:
+            cand = await session.get(Person, int(pid))
+            if cand is not None:
+                other_cnt = int(
+                    await session.scalar(
+                        select(func.count(func.distinct(WorkCredit.work_id))).where(
+                            WorkCredit.person_id == cand.id,
+                            WorkCredit.work_id != work.id,
+                        )
+                    )
+                    or 0
+                )
+                if cand.name == name:
+                    person = cand
+                    if orig_name != (cand.original_name or "") and (other_cnt == 0 or not cand.original_name):
+                        cand.original_name = orig_name
+                else:
+                    has_ext_pid = bool(cand.tmdb_person_id or cand.bangumi_person_id or cand.douban_person_id)
+                    same_orig = bool(orig_name and orig_name == (cand.original_name or ""))
+                    if other_cnt == 0 and (not has_ext_pid or same_orig):
+                        cand.name = name
+                        cand.original_name = orig_name
+                        person = cand
+
+        if person is None:
+            matches = list((await session.scalars(select(Person).where(Person.name == name).limit(5))).all())
+            if orig_name:
+                person = (
+                    next((m for m in matches if (m.original_name or "") == orig_name), None)
+                    or next((m for m in matches if not m.original_name), None)
+                )
+            else:
+                person = matches[0] if matches else None
+            if person is None:
+                person = Person(name=name, original_name=orig_name)
+                session.add(person)
+                await session.flush()
+            elif orig_name and not person.original_name:
+                person.original_name = orig_name
+
+        slot_key = (ctype, int(person.id))
+        if slot_key in desired_slots:
+            prev_role = desired_slots[slot_key]["role_name"]
+            if role_name and role_name not in prev_role.split(" / ") and ctype == "cast":
+                desired_slots[slot_key]["role_name"] = f"{prev_role} / {role_name}" if prev_role else role_name
+            continue
+        desired_slots[slot_key] = {
+            "person": person,
+            "person_id": int(person.id),
+            "credit_type": ctype,
+            "role_name": role_name,
+            "display_order": len(ordered_keys),
+        }
+        ordered_keys.append(slot_key)
+
+    after_sig = [
+        (
+            desired_slots[k]["credit_type"],
+            desired_slots[k]["person"].name,
+            desired_slots[k]["person"].original_name or "",
+            desired_slots[k]["role_name"],
+        )
+        for k in ordered_keys
+    ]
+    if after_sig == before_sig:
+        return False
+
+    existing_map: dict[tuple[str, int], WorkCredit] = {}
+    to_delete_ids: list[int] = []
+    for wc, _p in cur_rows:
+        key = (wc.credit_type, int(wc.person_id))
+        if key in existing_map or key not in desired_slots:
+            to_delete_ids.append(int(wc.id))
+        else:
+            existing_map[key] = wc
+
+    if to_delete_ids:
+        await session.execute(delete(WorkCredit).where(WorkCredit.id.in_(to_delete_ids)))
+
+    for key in ordered_keys:
+        target = desired_slots[key]
+        wc = existing_map.get(key)
+        if wc is None:
+            session.add(
+                WorkCredit(
+                    work_id=work.id,
+                    person_id=target["person_id"],
+                    credit_type=target["credit_type"],
+                    role_name=target["role_name"],
+                    display_order=target["display_order"],
+                )
+            )
+        else:
+            wc.role_name = target["role_name"]
+            wc.display_order = target["display_order"]
+
+    await session.flush()
+    return True
 
 
 @router.get("/works/{work_id}")
@@ -666,6 +821,7 @@ async def admin_get_season_episodes(
 @router.get("/works/{work_id}/snapshots")
 async def admin_get_work_snapshots(
     work_id: int,
+    include_raw: bool = Query(default=False, description="是否一并返回各源原始响应 raw_payload"),
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -674,7 +830,8 @@ async def admin_get_work_snapshots(
         raise HTTPException(status_code=404, detail="作品不存在")
     return {
         "work_id": work_id,
-        "source_snapshots": await _serialize_work_snapshots(session, work),
+        "include_raw": include_raw,
+        "source_snapshots": await _serialize_work_snapshots(session, work, include_raw=include_raw),
     }
 
 
@@ -697,12 +854,13 @@ async def admin_patch_work(
     editable = {
         "title", "original_title", "en_title", "aliases", "sort_title", "is_anime",
         "category_group", "sub_category",
-        "first_air_date", "work_status", "end_date", "overview", "tagline",
+        "first_air_date", "release_year", "work_status", "end_date", "overview", "tagline",
         "genres", "tags", "origin_country", "original_language", "episode_run_time",
         "community_rating", "content_rating", "studios", "seasons_present",
-        "theatrical_date", "digital_date", "physical_date",
+        "theatrical_date", "digital_date", "physical_date", "credits",
     }
     valid_statuses = {"ended", "returning", "upcoming", "unknown"}
+    valid_credit_types = {"director", "writer", "cast"}
     date_fields = {"first_air_date", "end_date", "theatrical_date", "digital_date", "physical_date"}
     str_fields = {"original_title", "en_title", "sort_title", "overview", "tagline", "original_language", "content_rating"}
     str_list_fields = {"aliases", "genres", "tags", "origin_country", "studios"}
@@ -784,6 +942,44 @@ async def admin_patch_work(
             if not isinstance(v, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in v):
                 raise HTTPException(status_code=422, detail="seasons_present 必须为非负整数数组")
             normalized[k] = sorted(set(v))
+        elif k == "release_year":
+            if v is None or v == "":
+                normalized[k] = None
+            elif isinstance(v, bool) or not isinstance(v, int) or v < 1870 or v > 2100:
+                raise HTTPException(status_code=422, detail="年份 release_year 必须为 1870~2100 的整数或留空")
+            else:
+                normalized[k] = v
+        elif k == "credits":
+            if not isinstance(v, list) or len(v) > 80:
+                raise HTTPException(status_code=422, detail="演职员列表 credits 必须为不超过 80 项的数组")
+            cleaned_credits: list[dict[str, Any]] = []
+            for idx, item in enumerate(v):
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=422, detail=f"演职员第 {idx + 1} 项格式无效")
+                ctype = str(item.get("credit_type") or "cast").strip()
+                if ctype not in valid_credit_types:
+                    raise HTTPException(status_code=422, detail=f"演职员第 {idx + 1} 项职务无效: {ctype!r}")
+                cname = str(item.get("name") or "").strip()
+                if not cname or len(cname) > 120:
+                    raise HTTPException(status_code=422, detail=f"演职员第 {idx + 1} 项姓名不能为空且不超过 120 字")
+                corig = str(item.get("original_name") or "").strip()[:160]
+                crole = str(item.get("role_name") or "").strip()[:160]
+                raw_pid = item.get("person_id")
+                pid_val: int | None = None
+                if raw_pid not in (None, ""):
+                    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                        raise HTTPException(status_code=422, detail=f"演职员第 {idx + 1} 项 person_id 无效")
+                    pid_val = raw_pid
+                cleaned_credits.append(
+                    {
+                        "person_id": pid_val,
+                        "credit_type": ctype,
+                        "name": cname,
+                        "original_name": corig,
+                        "role_name": crole,
+                    }
+                )
+            normalized[k] = cleaned_credits
 
     target_cg = normalized.get("category_group", work.category_group)
     target_sub = normalized.get("sub_category", work.sub_category)
@@ -806,13 +1002,24 @@ async def admin_patch_work(
 
     changed_fields: list[str] = []
     for k, val in normalized.items():
+        if k == "credits":
+            continue
         if getattr(work, k) != val:
             setattr(work, k, val)
             changed_fields.append(k)
-            if k == "first_air_date":
-                work.release_year = val.year if val else None
+            if k == "first_air_date" and "release_year" not in normalized and not effective_locks.get("release_year"):
+                derived_year = val.year if val else None
+                if work.release_year != derived_year:
+                    work.release_year = derived_year
         if body.lock_updated_fields:
             locks[k] = True
+
+    if "credits" in normalized:
+        credits_changed = await _apply_manual_work_credits(session, work, normalized["credits"])
+        if credits_changed:
+            changed_fields.append("credits")
+        if body.lock_updated_fields:
+            locks["credits"] = True
 
     for uf in body.unlock_fields:
         locks.pop(uf, None)

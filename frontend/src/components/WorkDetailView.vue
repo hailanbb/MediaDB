@@ -37,6 +37,7 @@ const baseForm = reactive<any>({
   is_anime: false,
   aliases_text: '',
   first_air_date: '',
+  release_year: '',
   end_date: '',
   theatrical_date: '',
   digital_date: '',
@@ -51,6 +52,14 @@ const baseForm = reactive<any>({
   tags_text: '',
   studios_text: '',
   overview: '',
+  credits: [] as Array<{
+    _uid: number
+    person_id: number | null
+    credit_type: 'director' | 'writer' | 'cast'
+    name: string
+    original_name: string
+    role_name: string
+  }>,
 })
 
 const workExtBindForm = reactive({
@@ -69,7 +78,10 @@ const formError = ref('')
 const loadedEpisodeSeasons = ref<Set<number>>(new Set())
 const loadingSeasonEpisodes = ref(false)
 const snapshotsLoaded = ref(false)
+const rawSnapshotsLoaded = ref(false)
 const loadingSnapshots = ref(false)
+const loadingRawSnapshots = ref(false)
+let creditRowSeq = 0
 
 const initialBaseSnapshot = ref<Record<string, any>>({})
 const initialSeasonSnapshots = ref<Record<number, Record<string, any>>>({})
@@ -91,6 +103,7 @@ const WORK_FIELD_LABELS: Record<string, string> = {
   is_anime: '动漫标识',
   aliases: '别名',
   first_air_date: '首播/上映日期',
+  release_year: '首播/上映年份',
   end_date: '完结日期',
   theatrical_date: '院线上映日',
   digital_date: '流媒体发行日',
@@ -105,7 +118,18 @@ const WORK_FIELD_LABELS: Record<string, string> = {
   tags: '标签',
   studios: '出品公司/平台',
   overview: '剧情简介',
+  credits: '演职员表',
+  episode_groups: '替代剧集分组',
   poster_source_url: '主海报',
+}
+
+const EPISODE_GROUP_TYPE_LABELS: Record<string, string> = {
+  digital: '流媒体数字顺序',
+  dvd: 'DVD 发行顺序',
+  absolute: '绝对集数顺序',
+  air_date: '首播日期顺序',
+  production: '制作顺序',
+  tv: '电视播出顺序',
 }
 
 function splitCleanList(raw: string, uppercase = false): string[] {
@@ -123,6 +147,24 @@ function normalizeOptionalNumber(raw: any): number | null {
   return Number.isNaN(num) ? null : num
 }
 
+function buildNormalizedCredits(): Array<Record<string, any>> {
+  const out: Array<Record<string, any>> = []
+  for (const row of baseForm.credits || []) {
+    const name = String(row.name || '').trim()
+    const orig = String(row.original_name || '').trim()
+    const role = String(row.role_name || '').trim()
+    if (!name && !orig && !role) continue
+    out.push({
+      person_id: row.person_id ? Number(row.person_id) : null,
+      credit_type: row.credit_type || 'cast',
+      name,
+      original_name: orig,
+      role_name: role,
+    })
+  }
+  return out
+}
+
 function buildNormalizedBaseForm(): Record<string, any> {
   const payload: Record<string, any> = {
     title: String(baseForm.title || '').trim(),
@@ -135,6 +177,7 @@ function buildNormalizedBaseForm(): Record<string, any> {
     is_anime: Boolean(baseForm.is_anime),
     aliases: splitCleanList(baseForm.aliases_text),
     first_air_date: String(baseForm.first_air_date || '').trim() || null,
+    release_year: normalizeOptionalNumber(baseForm.release_year),
     end_date: String(baseForm.end_date || '').trim() || null,
     work_status: baseForm.work_status,
     episode_run_time: normalizeOptionalNumber(baseForm.episode_run_time),
@@ -146,6 +189,7 @@ function buildNormalizedBaseForm(): Record<string, any> {
     tags: splitCleanList(baseForm.tags_text),
     studios: splitCleanList(baseForm.studios_text),
     overview: String(baseForm.overview || '').trim(),
+    credits: buildNormalizedCredits(),
   }
   if (work.value?.media_type === 'movie') {
     payload.theatrical_date = String(baseForm.theatrical_date || '').trim() || null
@@ -166,6 +210,7 @@ function syncBaseForm(w: any) {
   baseForm.is_anime = Boolean(w.is_anime || w.category_group === 'anime')
   baseForm.aliases_text = (w.aliases || []).join(' / ')
   baseForm.first_air_date = w.first_air_date || ''
+  baseForm.release_year = w.release_year ?? ''
   baseForm.end_date = w.end_date || ''
   baseForm.theatrical_date = w.theatrical_date || ''
   baseForm.digital_date = w.digital_date || ''
@@ -180,8 +225,66 @@ function syncBaseForm(w: any) {
   baseForm.tags_text = (w.tags || []).join(', ')
   baseForm.studios_text = (w.studios || []).join(', ')
   baseForm.overview = w.overview || ''
+  baseForm.credits = (w.credits || []).map((c: any) => ({
+    _uid: ++creditRowSeq,
+    person_id: c.person_id ? Number(c.person_id) : null,
+    credit_type: (c.credit_type === 'director' || c.credit_type === 'writer' ? c.credit_type : 'cast') as
+      | 'director'
+      | 'writer'
+      | 'cast',
+    name: c.name || '',
+    original_name: c.original_name || '',
+    role_name: c.role || c.role_name || '',
+  }))
   initialBaseSnapshot.value = buildNormalizedBaseForm()
   formError.value = ''
+}
+
+function onFirstAirDateChange() {
+  const m = /^(\d{4})-\d{2}-\d{2}$/.exec(String(baseForm.first_air_date || '').trim())
+  if (m && !isWorkFieldLocked('release_year')) {
+    const yr = Number(m[1])
+    if (yr >= 1870 && yr <= 2100) {
+      const prevDateYr = /^(\d{4})/.exec(String(initialBaseSnapshot.value.first_air_date || ''))?.[1]
+      if (baseForm.release_year === '' || String(baseForm.release_year) === String(prevDateYr || '')) {
+        baseForm.release_year = yr
+      }
+    }
+  }
+}
+
+function addCreditRow(creditType: 'director' | 'writer' | 'cast') {
+  const defaultRole = creditType === 'director' ? '导演' : creditType === 'writer' ? '编剧' : ''
+  baseForm.credits.push({
+    _uid: ++creditRowSeq,
+    person_id: null,
+    credit_type: creditType,
+    name: '',
+    original_name: '',
+    role_name: defaultRole,
+  })
+}
+
+function removeCreditRow(idx: number) {
+  baseForm.credits.splice(idx, 1)
+}
+
+function moveCreditRow(idx: number, delta: -1 | 1) {
+  const target = idx + delta
+  if (target < 0 || target >= baseForm.credits.length) return
+  const tmp = baseForm.credits[idx]
+  baseForm.credits[idx] = baseForm.credits[target]
+  baseForm.credits[target] = tmp
+}
+
+function extractCstTimeHHMM(ts: any): string {
+  const m = /T(\d{2}:\d{2})/.exec(String(ts || ''))
+  return m ? m[1] : ''
+}
+
+function hydrateEpisodeEditableFields(ep: any) {
+  if (!ep || typeof ep !== 'object') return
+  ep._air_time_cst = extractCstTimeHHMM(ep.episode_air_timestamp)
 }
 
 function buildSeasonSnapshot(s: any): Record<string, any> {
@@ -200,6 +303,7 @@ function buildEpisodeSnapshot(ep: any): Record<string, any> {
     episode_title: String(ep.episode_title || '').trim(),
     episode_en_title: String(ep.episode_en_title || '').trim(),
     episode_air_date: String(ep.episode_air_date || '').trim() || null,
+    _air_time_cst: String(ep._air_time_cst ?? extractCstTimeHHMM(ep.episode_air_timestamp)).trim(),
     episode_runtime: normalizeOptionalNumber(ep.episode_runtime),
     is_regular: Boolean(ep.is_regular),
     episode_type: ep.episode_type || (ep.is_regular ? 'standard' : 'trailer'),
@@ -213,6 +317,7 @@ function captureSeasonAndEpisodeSnapshots(detail: any) {
   for (const s of detail.seasons || []) {
     sMap[s.season_number] = buildSeasonSnapshot(s)
     for (const ep of s.episodes || []) {
+      hydrateEpisodeEditableFields(ep)
       eMap[`${ep.season_number}:${ep.episode_number}`] = buildEpisodeSnapshot(ep)
     }
   }
@@ -224,6 +329,7 @@ function mergeLoadedEpisodeSnapshots(episodes: any[]) {
   // 仅登记本次新加载且尚未记录（避免覆盖跨季未保存草稿）的分集初始基线，绝不重建季级基线
   const nextMap = { ...initialEpisodeSnapshots.value }
   for (const ep of episodes || []) {
+    hydrateEpisodeEditableFields(ep)
     const key = `${ep.season_number}:${ep.episode_number}`
     if (!(key in nextMap)) {
       nextMap[key] = buildEpisodeSnapshot(ep)
@@ -347,19 +453,39 @@ async function ensureSeasonEpisodesLoaded(seasonNum: number) {
   }
 }
 
-async function ensureSnapshotsLoaded(force = false) {
+async function ensureSnapshotsLoaded(force = false, includeRaw = false) {
   if (!work.value) return
-  if (snapshotsLoaded.value && !force) return
-  loadingSnapshots.value = true
+  if (snapshotsLoaded.value && (!includeRaw || rawSnapshotsLoaded.value) && !force) return
+  if (includeRaw) {
+    loadingRawSnapshots.value = true
+  } else {
+    loadingSnapshots.value = true
+  }
   try {
-    const res = await apiFetch(`/api/admin/works/${work.value.id}/snapshots`)
+    const qs = includeRaw ? '?include_raw=true' : ''
+    const res = await apiFetch(`/api/admin/works/${work.value.id}/snapshots${qs}`)
     work.value.source_snapshots = res.source_snapshots || []
     snapshotsLoaded.value = true
+    if (includeRaw) rawSnapshotsLoaded.value = true
   } catch (e: any) {
     emit('notify', e.message, 'error')
   } finally {
     loadingSnapshots.value = false
+    loadingRawSnapshots.value = false
   }
+}
+
+function summarizeSnapshotCredits(norm: any): string {
+  const list = Array.isArray(norm?.credits) ? norm.credits : []
+  if (!list.length) return '-'
+  const dirs = list.filter((c: any) => c.credit_type === 'director').map((c: any) => c.name).filter(Boolean)
+  const wris = list.filter((c: any) => c.credit_type === 'writer').map((c: any) => c.name).filter(Boolean)
+  const casts = list.filter((c: any) => !c.credit_type || c.credit_type === 'cast').map((c: any) => c.name).filter(Boolean)
+  const parts: string[] = []
+  if (dirs.length) parts.push(`导: ${dirs.slice(0, 2).join('/')}`)
+  if (wris.length) parts.push(`编: ${wris.slice(0, 2).join('/')}`)
+  if (casts.length) parts.push(`演: ${casts.slice(0, 4).join('/')}${casts.length > 4 ? ` 等${casts.length}人` : ''}`)
+  return parts.join(' · ') || `${list.length} 人`
 }
 
 watch(
@@ -371,6 +497,7 @@ watch(
     focusedEpisodeNum.value = null
     loadedEpisodeSeasons.value = new Set()
     snapshotsLoaded.value = false
+    rawSnapshotsLoaded.value = false
     loadDetail()
   },
   { immediate: true }
@@ -901,6 +1028,12 @@ async function saveBaseFields() {
     emit('notify', formError.value, 'error')
     return
   }
+  const hasBlankCreditName = (current.credits || []).some((c: any) => !c.name)
+  if (hasBlankCreditName) {
+    formError.value = '演职员列表中存在姓名为空的行，请补全姓名或移除空行后再保存'
+    emit('notify', formError.value, 'error')
+    return
+  }
 
   const updates: Record<string, any> = {}
   for (const [k, val] of Object.entries(current)) {
@@ -1080,12 +1213,40 @@ async function saveEpisode(ep: any) {
   const key = `${ep.season_number}:${ep.episode_number}`
   const init = initialEpisodeSnapshots.value[key] || {}
   const current = buildEpisodeSnapshot(ep)
+  const rawTime = String(current._air_time_cst || '').trim()
+  const rawDate = String(current.episode_air_date || '').trim()
+
+  if (rawTime) {
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(rawTime)) {
+      emit('notify', `S${ep.season_number}E${ep.episode_number} 播出时刻格式须为 HH:mm（如 20:00）`, 'error')
+      return
+    }
+    if (!rawDate) {
+      emit('notify', `S${ep.season_number}E${ep.episode_number} 填写精确播出时刻前请先填写播出日期 YYYY-MM-DD`, 'error')
+      return
+    }
+  }
+
   const updates: Record<string, any> = {}
   for (const [k, val] of Object.entries(current)) {
+    if (k === '_air_time_cst') continue
     if (JSON.stringify(val) !== JSON.stringify(init[k])) {
       updates[k] = val
     }
   }
+
+  const timeChanged = rawTime !== String(init._air_time_cst || '')
+  const dateChanged = 'episode_air_date' in updates
+  if (timeChanged) {
+    if (rawTime && rawDate) {
+      updates.episode_air_timestamp = `${rawDate}T${rawTime}:00+08:00`
+    } else {
+      updates.episode_air_timestamp = null
+    }
+  } else if (dateChanged && rawTime && rawDate && Boolean(preserveTimeByEpisode[key])) {
+    updates.episode_air_timestamp = `${rawDate}T${rawTime}:00+08:00`
+  }
+
   if (Object.keys(updates).length === 0) {
     emit('notify', `S${ep.season_number}E${ep.episode_number} 未发生变更`, 'ok')
     return
@@ -1101,6 +1262,7 @@ async function saveEpisode(ep: any) {
     })
     if (res.episode) {
       Object.assign(ep, res.episode)
+      hydrateEpisodeEditableFields(ep)
     } else if (res.field_locks) {
       ep.field_locks = res.field_locks
     }
@@ -1221,7 +1383,7 @@ async function saveEpisode(ep: any) {
             <div>
               <strong>作品级外部平台 ID（电影与剧集通用）</strong>
               <span class="badge badge-info mono" style="margin-left: 8px;">TMDB {{ work.media_type }}:{{ work.tmdb_id }}（只读主标识）</span>
-              <span v-if="work.release_year" class="badge badge-muted mono" style="margin-left: 6px;">年份 {{ work.release_year }}（随首播日派生）</span>
+              <span v-if="work.release_year" class="badge badge-muted mono" style="margin-left: 6px;">年份 {{ work.release_year }}</span>
               <span v-if="work.media_type === 'tv' && work.seasons_present?.length" class="badge badge-muted mono" style="margin-left: 6px;">
                 在册季号 S{{ work.seasons_present.join(', S') }}
               </span>
@@ -1338,10 +1500,16 @@ async function saveEpisode(ep: any) {
             </div>
             <div class="field">
               <div class="field-label-row">
-                <label for="wd-first-air">首播 / 上映日期</label>
-                <button v-if="isWorkFieldLocked('first_air_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('first_air_date')">🔒 解锁</button>
+                <label for="wd-first-air">首播 / 上映日期 & 年份</label>
+                <div class="row" style="gap: 4px;">
+                  <button v-if="isWorkFieldLocked('first_air_date')" type="button" class="lock-inline-btn" @click="unlockWorkField('first_air_date')">🔒 日期</button>
+                  <button v-if="isWorkFieldLocked('release_year')" type="button" class="lock-inline-btn" @click="unlockWorkField('release_year')">🔒 年份</button>
+                </div>
               </div>
-              <input id="wd-first-air" v-model="baseForm.first_air_date" name="first_air_date" type="text" placeholder="YYYY-MM-DD" />
+              <div class="row" style="gap: 6px;">
+                <input id="wd-first-air" v-model="baseForm.first_air_date" name="first_air_date" type="text" placeholder="YYYY-MM-DD" style="flex: 1;" @change="onFirstAirDateChange" />
+                <input id="wd-release-year" v-model="baseForm.release_year" name="release_year" type="number" min="1870" max="2100" aria-label="首播或上映年份" placeholder="年份(如2026)" style="width: 112px;" />
+              </div>
             </div>
             <div class="field">
               <div class="field-label-row">
@@ -1450,7 +1618,68 @@ async function saveEpisode(ep: any) {
             </div>
           </div>
 
-          <!-- 只读参考信息条：多源评分明细与本地海报资产状态（安全上传替换在海报区或右侧按钮） -->
+          <!-- 演职员与声优编目编辑区（导演 / 编剧·原作 / 主演·声优 + 原名 + 饰演/配音角色 + 顺序调整） -->
+          <fieldset class="wd-credits-editor">
+            <legend class="sr-only">演职员与声优编目</legend>
+            <div class="row" style="justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+              <div class="row" style="gap: 8px; flex-wrap: wrap;">
+                <strong>演职员与声优编目（共 {{ baseForm.credits.length }} 项）</strong>
+                <span class="muted" style="font-size: 12px;">覆盖导演、编剧/原作、主演/声优及饰演角色；保存后自动开启演职员锁防重抓覆盖（头像可在下方写真墙点「更换头像」替换）</span>
+                <button v-if="isWorkFieldLocked('credits')" type="button" class="lock-inline-btn" @click="unlockWorkField('credits')">🔒 解锁演职员表</button>
+              </div>
+              <div class="row" style="gap: 6px; flex-wrap: wrap;">
+                <button type="button" class="btn btn-sm" @click="addCreditRow('director')">+ 添加导演</button>
+                <button type="button" class="btn btn-sm" @click="addCreditRow('writer')">+ 添加编剧/原作</button>
+                <button type="button" class="btn btn-sm" @click="addCreditRow('cast')">+ 添加主演/声优</button>
+              </div>
+            </div>
+
+            <div v-if="baseForm.credits.length > 0" tabindex="0" role="region" aria-label="演职员编目编辑表" class="table-wrapper wd-credits-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col" style="width: 112px;">职务类型</th>
+                    <th scope="col" style="width: 170px;">中文 / 主显示名</th>
+                    <th scope="col" style="width: 170px;">外文 / 原语种名</th>
+                    <th scope="col">饰演角色 / 配音角色 / 职务说明</th>
+                    <th scope="col" style="width: 118px;">顺序 / 移除</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(cr, cIdx) in baseForm.credits" :key="cr._uid">
+                    <td>
+                      <select v-model="cr.credit_type" aria-label="演职员职务类型">
+                        <option value="director">导演</option>
+                        <option value="writer">编剧 / 原作</option>
+                        <option value="cast">主演 / 声优</option>
+                      </select>
+                    </td>
+                    <td>
+                      <input v-model="cr.name" type="text" placeholder="必填：演职员姓名" aria-label="演职员姓名" />
+                    </td>
+                    <td>
+                      <input v-model="cr.original_name" type="text" placeholder="可选：外文原名" aria-label="外文原名" />
+                    </td>
+                    <td>
+                      <input v-model="cr.role_name" type="text" placeholder="如：饰 宝总 / 配 芙莉莲 / 导演" aria-label="饰演角色或职务" />
+                    </td>
+                    <td>
+                      <div class="row" style="gap: 4px; flex-wrap: nowrap;">
+                        <button type="button" class="btn btn-sm" :disabled="cIdx === 0" aria-label="上移" @click="moveCreditRow(cIdx, -1)">↑</button>
+                        <button type="button" class="btn btn-sm" :disabled="cIdx === baseForm.credits.length - 1" aria-label="下移" @click="moveCreditRow(cIdx, 1)">↓</button>
+                        <button type="button" class="btn btn-sm" style="color: var(--danger);" @click="removeCreditRow(cIdx)">移除</button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-else class="muted" style="font-size: 12px;">
+              当前暂无演职员记录，可点击右上方按钮手动添加，或解锁后重新抓取多源演职员。
+            </div>
+          </fieldset>
+
+          <!-- 只读参考信息条：多源评分明细、本地海报资产状态与 TMDB 替代剧集分组顺序 -->
           <div class="wd-readonly-strip">
             <div class="row" style="gap: 8px; flex-wrap: wrap;">
               <span class="muted"><strong>各源抓取评分（只读）：</strong></span>
@@ -1471,6 +1700,38 @@ async function saveEpisode(ep: any) {
                 上传替换主海报
                 <input type="file" accept="image/*" class="sr-only-input" @change="handleUploadWorkPoster" />
               </label>
+            </div>
+            <div v-if="work.media_type === 'tv'" style="margin-top: 8px;">
+              <template v-if="work.episode_groups?.length">
+                <div class="muted" style="margin-bottom: 4px;">
+                  <strong>TMDB 替代剧集分组顺序（共 {{ work.episode_groups.length }} 组）：</strong>
+                </div>
+                <details
+                  v-for="eg in work.episode_groups"
+                  :key="eg.group_id"
+                  class="wd-disclosure-card"
+                >
+                  <summary>
+                    <strong>{{ eg.group_name || eg.group_id }}</strong>
+                    <span class="badge badge-muted" style="margin-left: 6px;">{{ EPISODE_GROUP_TYPE_LABELS[eg.group_type] || eg.group_type }}</span>
+                    <span class="muted mono" style="margin-left: 6px;">{{ eg.group_count }} 个子分组 · {{ eg.episode_count }} 集 (ID: {{ eg.group_id }})</span>
+                  </summary>
+                  <div class="wd-disclosure-body">
+                    <div v-if="eg.groups?.length">
+                      <div v-for="(sg, sgIdx) in eg.groups" :key="sgIdx" style="margin-bottom: 6px;">
+                        <div><strong>{{ sg.name || `分组 ${Number(sgIdx) + 1}` }}</strong> <span class="muted">({{ (sg.episodes || []).length }} 集)</span></div>
+                        <div class="mono muted" style="font-size: 11px; line-height: 1.6;">
+                          {{ (sg.episodes || []).map((x: any) => `#${(x.order ?? 0) + 1}→S${String(x.season_number ?? 0).padStart(2, '0')}E${String(x.episode_number ?? 0).padStart(2, '0')}`).join(' · ') || '无分集映射明细' }}
+                        </div>
+                      </div>
+                    </div>
+                    <div v-else class="muted">该分组未附带子集映射明细。</div>
+                  </div>
+                </details>
+              </template>
+              <div v-else class="muted">
+                <strong>TMDB 替代剧集分组顺序：</strong>该剧上游暂无替代分组记录（仅采用标准分季顺序）。
+              </div>
             </div>
           </div>
 
@@ -1597,14 +1858,30 @@ async function saveEpisode(ep: any) {
                 </td>
                 <td>
                   <div class="cell-lock-wrap">
-                    <input v-model="ep.episode_air_date" type="text" placeholder="YYYY-MM-DD" style="width: 110px;" />
+                    <input v-model="ep.episode_air_date" type="text" placeholder="YYYY-MM-DD" style="width: 108px;" />
                     <button v-if="isEpisodeFieldLocked(ep, 'episode_air_date')" type="button" class="lock-inline-btn" @click="unlockEpisodeField(ep, 'episode_air_date')">🔒</button>
                   </div>
-                  <div v-if="ep.episode_air_timestamp" style="margin-top: 4px; font-size: 11px;" class="muted">
-                    <span class="mono">{{ String(ep.episode_air_timestamp).slice(11, 16) }} CST</span>
-                    <label style="margin-left: 6px; cursor: pointer;">
+                  <div class="cell-lock-wrap" style="margin-top: 4px;">
+                    <input
+                      v-model="ep._air_time_cst"
+                      type="text"
+                      placeholder="HH:mm(东八区)"
+                      aria-label="分集精确播出时刻(东八区 HH:mm)"
+                      style="width: 108px; font-size: 12px;"
+                    />
+                    <button
+                      v-if="isEpisodeFieldLocked(ep, 'episode_air_timestamp')"
+                      type="button"
+                      class="lock-inline-btn"
+                      @click="unlockEpisodeField(ep, 'episode_air_timestamp')"
+                    >
+                      🔒
+                    </button>
+                  </div>
+                  <div v-if="ep.episode_air_timestamp" style="margin-top: 3px; font-size: 11px;" class="muted">
+                    <label style="cursor: pointer;">
                       <input v-model="preserveTimeByEpisode[`${ep.season_number}:${ep.episode_number}`]" type="checkbox" />
-                      改期保留时分
+                      跨日改期保留时分
                     </label>
                   </div>
                 </td>
@@ -1692,10 +1969,72 @@ async function saveEpisode(ep: any) {
                 </td>
               </tr>
               <tr>
+                <td><strong>原名 / 英文译名</strong></td>
+                <td>{{ [work.original_title, work.en_title].filter(Boolean).join(' / ') || '-' }}</td>
+                <td v-for="src in activeSources" :key="src">
+                  {{ [snapshotsCompareMap[src]?.normalized_data?.original_title, snapshotsCompareMap[src]?.normalized_data?.en_title].filter(Boolean).join(' / ') || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>又名 / 别名</strong></td>
+                <td style="font-size: 12px;">{{ (work.aliases || []).slice(0, 4).join(' / ') || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" style="font-size: 12px;">
+                  {{ (snapshotsCompareMap[src]?.normalized_data?.aliases || []).slice(0, 4).join(' / ') || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>首播 / 完结日期</strong></td>
+                <td class="mono">{{ work.first_air_date || work.release_year || '-' }}<template v-if="work.end_date"> ~ {{ work.end_date }}</template></td>
+                <td v-for="src in activeSources" :key="src" class="mono">
+                  {{ snapshotsCompareMap[src]?.normalized_data?.season_air_date || snapshotsCompareMap[src]?.normalized_data?.first_air_date || snapshotsCompareMap[src]?.normalized_data?.year || '-' }}
+                </td>
+              </tr>
+              <tr>
                 <td><strong>正片总集数</strong></td>
                 <td class="mono"><strong>{{ currentSeason?.total_episodes ?? '-' }}</strong></td>
                 <td v-for="src in activeSources" :key="src" class="mono">
                   {{ snapshotsCompareMap[src]?.normalized_data?.total_episodes ?? '-' }}
+                  <span v-if="snapshotsCompareMap[src]?.normalized_data?.episodes?.length" class="muted">
+                    (明细 {{ snapshotsCompareMap[src].normalized_data.episodes.length }} 集)
+                  </span>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>片长 / 分级</strong></td>
+                <td class="mono">{{ work.episode_run_time ? `${work.episode_run_time}分` : '-' }} · {{ work.content_rating || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" class="mono">
+                  {{ snapshotsCompareMap[src]?.normalized_data?.episode_run_time ? `${snapshotsCompareMap[src].normalized_data.episode_run_time}分` : '-' }}
+                  <template v-if="snapshotsCompareMap[src]?.normalized_data?.content_rating">
+                    · {{ snapshotsCompareMap[src].normalized_data.content_rating }}
+                  </template>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>国家地区 / 语言</strong></td>
+                <td class="mono">{{ (work.origin_country || []).join(', ') || '-' }} / {{ work.original_language || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" class="mono" style="font-size: 12px;">
+                  {{ (snapshotsCompareMap[src]?.normalized_data?.origin_country || snapshotsCompareMap[src]?.normalized_data?.countries || snapshotsCompareMap[src]?.normalized_data?.area || []).join(', ') || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>类型 / 标签</strong></td>
+                <td style="font-size: 12px;">{{ [...(work.genres || []), ...(work.tags || []).slice(0, 4)].join(' / ') || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" style="font-size: 12px;">
+                  {{ [...(snapshotsCompareMap[src]?.normalized_data?.genres || []), ...(snapshotsCompareMap[src]?.normalized_data?.tags || []).slice(0, 4)].join(' / ') || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>出品 / 播出平台</strong></td>
+                <td style="font-size: 12px;">{{ (work.studios || []).slice(0, 4).join(' / ') || '-' }}</td>
+                <td v-for="src in activeSources" :key="src" style="font-size: 12px;">
+                  {{ (snapshotsCompareMap[src]?.normalized_data?.studios || []).slice(0, 4).join(' / ') || '-' }}
+                </td>
+              </tr>
+              <tr>
+                <td><strong>演职员抓取摘要</strong></td>
+                <td style="font-size: 12px;">{{ summarizeSnapshotCredits({ credits: work.credits }) }}</td>
+                <td v-for="src in activeSources" :key="src" style="font-size: 12px;">
+                  {{ summarizeSnapshotCredits(snapshotsCompareMap[src]?.normalized_data) }}
                 </td>
               </tr>
               <tr>
@@ -1717,6 +2056,47 @@ async function saveEpisode(ep: any) {
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <!-- 各源完整抓取快照 JSON 折叠查阅（含全部规范化字段与按需原始响应） -->
+        <div style="margin-top: 14px;">
+          <div class="row" style="justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
+            <div>
+              <strong>各源完整抓取快照 JSON 明细（共 {{ (work.source_snapshots || []).length }} 份）</strong>
+              <span class="muted" style="font-size: 12px; margin-left: 8px;">点击任意快照即可展开查阅上游抓取到的全部原始与规范化字段</span>
+            </div>
+            <button
+              v-if="!rawSnapshotsLoaded && (work.source_snapshots || []).length > 0"
+              type="button"
+              class="btn btn-sm"
+              :disabled="loadingRawSnapshots"
+              @click="ensureSnapshotsLoaded(true, true)"
+            >
+              {{ loadingRawSnapshots ? '加载原始响应中...' : '加载上游原始响应 (raw_payload)' }}
+            </button>
+          </div>
+
+          <details
+            v-for="sn in work.source_snapshots || []"
+            :key="`${sn.source}-${sn.season_number}`"
+            class="wd-disclosure-card"
+          >
+            <summary>
+              <strong>{{ SOURCE_LABELS[sn.source] || sn.source }}</strong>
+              <span class="badge badge-muted" style="margin-left: 6px;">
+                {{ sn.season_number === -1 ? '作品全局 (S-1)' : `第 ${sn.season_number} 季 (S${sn.season_number})` }}
+              </span>
+              <span class="mono muted" style="margin-left: 8px;">ID: {{ sn.external_id || '-' }} · 抓取于 {{ sn.fetched_at?.slice(0, 19) || '-' }}</span>
+            </summary>
+            <div class="wd-disclosure-body">
+              <div class="muted" style="margin-bottom: 4px; font-size: 12px;"><strong>规范化提取数据 (normalized_data)：</strong></div>
+              <pre class="wd-json-pre" role="region" :aria-label="`${sn.source} S${sn.season_number} 规范化快照 JSON`" tabindex="0"><code>{{ JSON.stringify(sn.normalized_data || {}, null, 2) }}</code></pre>
+              <template v-if="sn.raw_payload && Object.keys(sn.raw_payload).length > 0">
+                <div class="muted" style="margin: 8px 0 4px; font-size: 12px;"><strong>上游原始响应 (raw_payload)：</strong></div>
+                <pre class="wd-json-pre" role="region" :aria-label="`${sn.source} S${sn.season_number} 上游原始 JSON`" tabindex="0"><code>{{ JSON.stringify(sn.raw_payload, null, 2) }}</code></pre>
+              </template>
+            </div>
+          </details>
         </div>
       </div>
     </section>

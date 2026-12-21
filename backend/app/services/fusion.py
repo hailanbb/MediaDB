@@ -837,7 +837,7 @@ async def fuse_work_from_snapshots(
     if fused_credits and not _is_locked(locks, "credits"):
         await _replace_work_credits(session, work.id, fused_credits)
 
-    if tmdb_w.get("episode_groups_detailed"):
+    if tmdb_w.get("episode_groups_detailed") and not _is_locked(locks, "episode_groups"):
         await _sync_episode_groups(session, work.id, tmdb_w["episode_groups_detailed"])
 
     tmdb_seasons = tmdb_w.get("seasons") or []

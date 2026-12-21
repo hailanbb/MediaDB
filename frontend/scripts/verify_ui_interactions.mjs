@@ -110,4 +110,11 @@ assert.ok(importVue.includes('openJobDetail') && importVue.includes('/items?') &
 assert.ok(settingsVue.includes("saveRuntimeSection('scheduler')"), 'SettingsTab 必须支持分区独立保存定时调度策略')
 assert.ok(worksVue.includes('recheckFilter'), 'WorksTab 必须支持待周期自愈复核筛选')
 
+// 7. 验证 v1.2.5 全量抓取数据编辑与首页 API 文档说明弹窗契约
+assert.ok(dashVue.includes('API 文档说明') && dashVue.includes('openApiGuideDialog') && dashVue.includes('API_V1_ENDPOINTS'), 'DashboardTab 必须提供「API 文档说明」按钮及完整 REST API v1 介绍弹窗')
+assert.ok(!dashVue.includes('API 文档已关闭'), 'DashboardTab 必须移除旧「API 文档已关闭」文案')
+for (const field of ['release_year', 'wd-credits-editor', 'addCreditRow', 'episode_groups', '_air_time_cst', 'include_raw=true']) {
+  assert.ok(detailVue.includes(field), `WorkDetailView v1.2.5 必须覆盖全量抓取数据编辑/查看能力: ${field}`)
+}
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')
