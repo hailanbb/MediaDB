@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import APP_VERSION
 from app.api.deps import require_admin
 from app.core.cache import cache
+from app.core.cluster_state import build_aggregated_runtime_telemetry, record_circuit_reset_signal
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
 from app.core.queue import TaskPriority, task_queue
@@ -76,7 +77,12 @@ from app.services.ingest import (
     load_demo_samples,
     sync_trending_auto,
 )
-from app.services.ingest_jobs import create_and_enqueue_ingest_job, serialize_ingest_job
+from app.services.ingest_jobs import (
+    cancel_pending_ingest_job,
+    create_and_enqueue_ingest_job,
+    deduplicate_pending_user_jobs,
+    serialize_ingest_job,
+)
 from app.services.mediaflow_pt import test_mediaflow_connection
 from app.services.poster_storage import (
     build_local_poster_url,
@@ -270,8 +276,11 @@ async def get_dashboard(
     emby_configured = bool(emby_cfg.get("enabled") and emby_cfg.get("base_url") and emby_cfg.get("api_key"))
     emby_auto_sync = bool(emby_configured and emby_cfg.get("auto_sync_enabled"))
 
-    all_health = rate_circuit_manager.snapshot_status()
-    filtered_health = {k: all_health[k] for k in ALLOWED_SOURCES if k in all_health}
+    telemetry = await build_aggregated_runtime_telemetry(
+        session,
+        ALLOWED_SOURCES,
+        local_scheduler_status=patrol_scheduler.status(),
+    )
 
     return {
         "counts": {
@@ -290,9 +299,9 @@ async def get_dashboard(
         "mediaflow_enabled": mediaflow_enabled,
         "emby_configured": emby_configured,
         "emby_auto_sync": emby_auto_sync,
-        "sources_health": filtered_health,
-        "queue": task_queue.status(),
-        "scheduler": patrol_scheduler.status(),
+        "sources_health": telemetry["sources_health"],
+        "queue": telemetry["queue"],
+        "scheduler": telemetry["scheduler"],
         "cache": cache.stats(),
         "storage": get_storage_stats(),
     }
@@ -1449,6 +1458,28 @@ async def admin_get_import_job_detail(
     return await serialize_ingest_job(session, job, include_items=include_items)
 
 
+@router.post("/imports/jobs/deduplicate")
+async def admin_deduplicate_import_jobs(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """一键清理多个活跃导入任务之间的重复待处理项（保留最早入队的任务明细）"""
+    return await deduplicate_pending_user_jobs(session)
+
+
+@router.post("/imports/jobs/{job_id}/cancel")
+async def admin_cancel_import_job(
+    job_id: int,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """取消指定任务剩余未开始的 pending 明细"""
+    try:
+        return await cancel_pending_ingest_job(session, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/imports/sync-trending")
 async def admin_sync_trending_now(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
     res = await sync_trending_auto()
@@ -1518,7 +1549,7 @@ async def admin_get_settings(
     settings = get_settings()
     sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
     runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
-    all_health = rate_circuit_manager.snapshot_status()
+    telemetry = await build_aggregated_runtime_telemetry(session, ALLOWED_SOURCES)
     db_public_base = str((runtime_cfg or {}).get("public_base_url") or "").strip()
     env_public_base = str(settings.public_base_url or "").strip()
     return {
@@ -1537,7 +1568,7 @@ async def admin_get_settings(
             },
         },
         "security_warnings": settings.production_security_warnings(),
-        "sources_health": {k: all_health[k] for k in ALLOWED_SOURCES if k in all_health},
+        "sources_health": telemetry["sources_health"],
     }
 
 
@@ -1666,9 +1697,12 @@ async def admin_test_source(
 async def admin_reset_circuit(
     source: str,
     _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     rate_circuit_manager.reset_circuit(source)
-    return {"ok": True, "status": rate_circuit_manager.snapshot_status().get(source)}
+    await record_circuit_reset_signal(session, source)
+    telemetry = await build_aggregated_runtime_telemetry(session, ALLOWED_SOURCES)
+    return {"ok": True, "status": telemetry["sources_health"].get(source) or rate_circuit_manager.snapshot_status().get(source)}
 
 
 @router.post("/scheduler/run-now")

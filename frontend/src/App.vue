@@ -7,6 +7,7 @@ import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
+const appVersion = ref('1.2.2')
 const username = ref('admin')
 const password = ref('')
 const loginErr = ref('')
@@ -72,7 +73,24 @@ function logout() {
   loggedIn.value = false
 }
 
-onMounted(checkAuth)
+async function loadAppVersion() {
+  try {
+    const resp = await fetch('/health')
+    if (resp.ok) {
+      const h = await resp.json()
+      if (h?.version) {
+        appVersion.value = String(h.version).replace(/^v/i, '')
+      }
+    }
+  } catch {
+    // 离线或预热期使用内置版本号兜底
+  }
+}
+
+onMounted(() => {
+  void loadAppVersion()
+  void checkAuth()
+})
 </script>
 
 <template>
@@ -80,7 +98,10 @@ onMounted(checkAuth)
 
   <div v-if="!loggedIn" class="login-page">
     <form class="login-card" @submit.prevent="handleLogin">
-      <h1 style="margin: 0 0 4px; font-size: 22px;">MediaDB 媒体资料平台</h1>
+      <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
+        <h1 style="margin: 0; font-size: 22px;">MediaDB 媒体资料平台</h1>
+        <span class="badge badge-info mono">v{{ appVersion }}</span>
+      </div>
       <p class="muted" style="margin: 0 0 20px;">电影 · 电视剧 · 动漫剧 全自动权威数据中台</p>
 
       <div class="field" style="margin-bottom: 12px;">
@@ -118,7 +139,10 @@ onMounted(checkAuth)
   <div v-else class="layout">
     <aside class="sidebar">
       <div class="brand">
-        <h1>MediaDB</h1>
+        <div class="brand-title-row">
+          <h1>MediaDB</h1>
+          <span class="brand-version mono">v{{ appVersion }}</span>
+        </div>
         <small>全自动影视权威资料中台</small>
       </div>
 

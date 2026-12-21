@@ -9,7 +9,7 @@ import uuid
 import weakref
 
 import httpx
-from sqlalchemy import and_, case, exists, func, or_, select, text, update
+from sqlalchemy import and_, case, delete, exists, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -1373,3 +1373,140 @@ async def serialize_ingest_job(
             for it in item_rows
         ]
     return payload
+
+
+async def deduplicate_pending_user_jobs(session: AsyncSession) -> dict[str, Any]:
+    """
+    清理活跃用户导入批次（queued / running）之间的跨任务重复排队项：
+    - 按任务创建先后顺序（job_id ASC）保留每个 (media_type, tmdb_id) 最早的一条活跃记录；
+    - 后续任务中重复的 pending 记录安全移除并计入该任务的 duplicate_count，绝不触碰正在执行的 claimed 租约；
+    - 重新核算所有受影响任务的计数与状态（若某重复任务剩余待处理为 0 则立即归档为 completed）。
+    """
+    active_jobs = list(
+        (
+            await session.scalars(
+                select(IngestJob)
+                .where(
+                    IngestJob.job_kind == "user_batch",
+                    IngestJob.status.in_(("queued", "running")),
+                )
+                .order_by(IngestJob.id.asc())
+            )
+        ).all()
+    )
+    if len(active_jobs) <= 1:
+        return {"ok": True, "removed_pending_items": 0, "affected_jobs": []}
+
+    job_ids = [int(j.id) for j in active_jobs]
+    active_items = (
+        await session.execute(
+            select(
+                IngestJobItem.id,
+                IngestJobItem.job_id,
+                IngestJobItem.media_type,
+                IngestJobItem.tmdb_id,
+                IngestJobItem.status,
+            )
+            .where(
+                IngestJobItem.job_id.in_(job_ids),
+                IngestJobItem.status.in_(("pending", "claimed")),
+            )
+            .order_by(IngestJobItem.job_id.asc(), IngestJobItem.id.asc())
+        )
+    ).all()
+
+    seen_targets: set[tuple[str, int]] = set()
+    dup_item_ids: list[int] = []
+    removed_per_job: dict[int, int] = {}
+
+    # 第一遍先把所有正在执行的 claimed 目标占住，避免误留新任务删旧任务
+    for _iid, _jid, mt, tid, st in active_items:
+        if st == "claimed":
+            seen_targets.add((str(mt), int(tid)))
+
+    for iid, jid, mt, tid, st in active_items:
+        if st != "pending":
+            continue
+        key = (str(mt), int(tid))
+        if key in seen_targets:
+            dup_item_ids.append(int(iid))
+            removed_per_job[int(jid)] = removed_per_job.get(int(jid), 0) + 1
+        else:
+            seen_targets.add(key)
+
+    if not dup_item_ids:
+        return {"ok": True, "removed_pending_items": 0, "affected_jobs": []}
+
+    total_removed = 0
+    for i in range(0, len(dup_item_ids), 500):
+        chunk = dup_item_ids[i : i + 500]
+        res = await session.execute(
+            delete(IngestJobItem).where(
+                IngestJobItem.id.in_(chunk),
+                IngestJobItem.status == "pending",
+            )
+        )
+        total_removed += int(res.rowcount or 0)
+
+    now = utcnow()
+    job_map = {int(j.id): j for j in active_jobs}
+    for jid, rm_cnt in sorted(removed_per_job.items()):
+        job = job_map.get(jid)
+        if job is None:
+            continue
+        job.duplicate_count = int(job.duplicate_count or 0) + rm_cnt
+        remaining_total = int(
+            await session.scalar(select(func.count(IngestJobItem.id)).where(IngestJobItem.job_id == jid)) or 0
+        )
+        if remaining_total == 0:
+            job.total_count = 0
+            job.processed_count = 0
+            job.status = "completed"
+            job.finished_at = now
+            job.updated_at = now
+        else:
+            await recompute_ingest_job_summary(session, jid)
+
+    await session.commit()
+    return {
+        "ok": True,
+        "removed_pending_items": total_removed,
+        "affected_jobs": sorted(removed_per_job.keys()),
+    }
+
+
+async def cancel_pending_ingest_job(session: AsyncSession, job_id: int) -> dict[str, Any]:
+    """取消指定导入任务尚未开始的所有 pending 明细（保留已完成的成果与正在执行的活跃租约）"""
+    job = await session.get(IngestJob, job_id)
+    if job is None:
+        raise ValueError(f"导入任务 #{job_id} 不存在")
+
+    res = await session.execute(
+        delete(IngestJobItem).where(
+            IngestJobItem.job_id == job_id,
+            IngestJobItem.status == "pending",
+        )
+    )
+    cancelled_cnt = int(res.rowcount or 0)
+    job.skipped_count = int(job.skipped_count or 0) + cancelled_cnt
+
+    remaining_total = int(
+        await session.scalar(select(func.count(IngestJobItem.id)).where(IngestJobItem.job_id == job_id)) or 0
+    )
+    now = utcnow()
+    if remaining_total == 0:
+        job.total_count = 0
+        job.processed_count = 0
+        job.status = "completed"
+        job.finished_at = now
+        job.updated_at = now
+    else:
+        await recompute_ingest_job_summary(session, job_id)
+
+    await session.commit()
+    return {
+        "ok": True,
+        "job_id": int(job.id),
+        "cancelled_pending_items": cancelled_cnt,
+        "status": job.status,
+    }

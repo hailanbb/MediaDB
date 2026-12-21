@@ -7,6 +7,9 @@ const detailVue = fs.readFileSync(path.join(root, 'src/components/WorkDetailView
 const importVue = fs.readFileSync(path.join(root, 'src/components/ImportDiscoveryTab.vue'), 'utf8')
 const settingsVue = fs.readFileSync(path.join(root, 'src/components/SettingsTab.vue'), 'utf8')
 const worksVue = fs.readFileSync(path.join(root, 'src/components/WorksTab.vue'), 'utf8')
+const appVue = fs.readFileSync(path.join(root, 'src/App.vue'), 'utf8')
+const dashVue = fs.readFileSync(path.join(root, 'src/components/DashboardTab.vue'), 'utf8')
+const apiTs = fs.readFileSync(path.join(root, 'src/api.ts'), 'utf8')
 
 // 1. 验证 WorkDetailView.vue 跨季懒加载不覆盖第 1 季未保存草稿
 assert.ok(detailVue.includes('mergeLoadedEpisodeSnapshots'), 'WorkDetailView 必须使用 mergeLoadedEpisodeSnapshots 局部合并分集基线')
@@ -85,5 +88,11 @@ assert.ok(worksVue.includes('PAGE_SIZE_OPTIONS'), 'WorksTab 必须提供每页�
 assert.ok(worksVue.includes('onPageSizeChange'), 'WorksTab 必须支持切换每页条数')
 assert.ok(worksVue.includes('submitJumpPage'), 'WorksTab 必须支持手动输入页码跳转')
 assert.ok(worksVue.includes('visiblePages'), 'WorksTab 必须渲染可点击页码按钮')
+
+// 5. 验证左上角品牌版本号、东八区时间换算、跨进程队列进度与重复任务清理入口
+assert.ok(appVue.includes('brand-version') && appVue.includes('appVersion'), 'App.vue 左上角 MediaDB 必须展示当前版本号')
+assert.ok(apiTs.includes('formatDateTimeCST') && apiTs.includes('Asia/Shanghai'), 'api.ts 必须提供东八区时间格式化函数')
+assert.ok(dashVue.includes('db_pending_unique_works') && dashVue.includes('active_jobs_count'), 'DashboardTab 必须展示持久化队列去重待处理数与活跃批次进度')
+assert.ok(importVue.includes('handleDeduplicateJobs') && importVue.includes('handleCancelJob'), 'ImportDiscoveryTab 必须提供重复排队清理与取消排队按钮')
 
 console.log('UI_INTERACTION_REGRESSIONS_OK')

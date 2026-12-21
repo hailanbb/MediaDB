@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.queue import TaskPriority, task_queue
 from app.db.init_db import build_default_runtime_config, build_default_sources_config, get_setting_value, set_setting_value
-from app.db.models import IngestJob, Work, utcnow
+from app.db.models import IngestJob, IngestJobItem, Work, utcnow
 from app.sources.base import is_source_enabled
 from app.sources.tmdb import TMDBClient
 
@@ -211,6 +211,39 @@ async def _query_existing_pairs_batched(
             for tid in rows:
                 existing.add((mt, int(tid)))
     return existing
+
+
+async def _query_active_queued_pairs_batched(
+    session: AsyncSession,
+    keys: list[tuple[str, int]],
+    *,
+    chunk_size: int = 500,
+) -> set[tuple[str, int]]:
+    """按批查询已在持久化任务队列中等待或执行中（pending / claimed）的作品，防止定时/手动同步重复创建数万条重叠任务"""
+    queued: set[tuple[str, int]] = set()
+    by_type: dict[str, list[int]] = {"movie": [], "tv": []}
+    for mt, tid in keys:
+        if mt in by_type:
+            by_type[mt].append(int(tid))
+
+    for mt, id_list in by_type.items():
+        unique_ids = list(dict.fromkeys(id_list))
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            rows = (
+                await session.scalars(
+                    select(IngestJobItem.tmdb_id)
+                    .where(
+                        IngestJobItem.media_type == mt,
+                        IngestJobItem.tmdb_id.in_(chunk),
+                        IngestJobItem.status.in_(("pending", "claimed")),
+                    )
+                    .distinct()
+                )
+            ).all()
+            for tid in rows:
+                queued.add((mt, int(tid)))
+    return queued
 
 
 async def scan_emby_inventory_delta(
@@ -420,16 +453,21 @@ async def scan_emby_inventory_delta(
         for mt, _, meta in imdb_candidates:
             skipped_no_id.append({"media_type": mt, **meta})
 
-    # 按页/分批索引比对本地已收录作品（不再拉取整表 works）
-    existing_pairs = await _query_existing_pairs_batched(session, list(resolved_map.keys()))
+    # 按页/分批索引比对本地已收录作品与已在途排队作品（避免上一批未跑完时重复投递数万条相同任务）
+    all_keys = list(resolved_map.keys())
+    existing_pairs = await _query_existing_pairs_batched(session, all_keys)
+    queued_pairs = await _query_active_queued_pairs_batched(session, all_keys)
 
     all_valid_items = list(resolved_map.values())
     new_items: list[dict[str, Any]] = []
     already_in_db_count = 0
+    already_queued_count = 0
     for item in all_valid_items:
         pair = (item["media_type"], item["tmdb_id"])
         if pair in existing_pairs:
             already_in_db_count += 1
+        elif pair in queued_pairs:
+            already_queued_count += 1
         else:
             new_items.append(item)
 
@@ -456,6 +494,7 @@ async def scan_emby_inventory_delta(
         },
         "imdb_errors": imdb_errors[:30],
         "already_in_db_count": already_in_db_count,
+        "already_queued_count": already_queued_count,
         "new_count": len(new_items),
         "new_movie_count": new_movie_count,
         "new_tv_count": new_tv_count,
@@ -485,13 +524,28 @@ async def sync_from_emby_server(
     target_items: list[dict[str, Any]] = scan["_all_items"] if mode == "all" else scan["_new_items"]
 
     public_summary = {k: v for k, v in scan.items() if not k.startswith("_")}
+    now_iso = utcnow().isoformat()
+    if triggered_by == "scheduler":
+        await set_setting_value(
+            session,
+            "emby_auto_sync_state",
+            {"last_sync_at": now_iso, "enqueued": len(target_items)},
+        )
+        await session.commit()
+
     if not target_items:
+        queued_cnt = int(scan.get("already_queued_count") or 0)
+        msg = (
+            f"Emby 媒体库无新增待入队作品（另有 {queued_cnt} 部正在后台队列处理中）"
+            if queued_cnt > 0
+            else "Emby 媒体库与本地资料库已完全同步，本次无新增作品需入队"
+        )
         return {
             "ok": True,
             "job_id": None,
             "enqueued": 0,
             "mode": mode,
-            "message": "Emby 媒体库与本地资料库已完全同步，本次无新增作品需入队",
+            "message": msg,
             "scan": public_summary,
         }
 

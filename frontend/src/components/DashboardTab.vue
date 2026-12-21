@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { apiFetch } from '../api'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { apiFetch, formatDateTimeCST } from '../api'
 
 const emit = defineEmits<{
   (e: 'notify', msg: string, kind?: 'ok' | 'error'): void
@@ -10,6 +10,20 @@ const emit = defineEmits<{
 const data = ref<any>(null)
 const loading = ref(false)
 const busyAction = ref('')
+let pollTimer: number | undefined
+
+const activeBatchPercent = computed(() => {
+  const total = Number(data.value?.queue?.active_jobs_total || 0)
+  const done = Number(data.value?.queue?.active_jobs_processed || 0)
+  if (total <= 0) return 0
+  return Math.min(100, Math.round((done * 100) / total))
+})
+
+const hasActiveProcessing = computed(() => {
+  const q = data.value?.queue
+  if (!q) return false
+  return Number(q.db_pending_unique_works || 0) > 0 || Number(q.db_claimed_items || 0) > 0
+})
 
 const SOURCE_NAMES: Record<string, string> = {
   tmdb: 'TMDB',
@@ -18,14 +32,14 @@ const SOURCE_NAMES: Record<string, string> = {
   neodb: 'NeoDB',
 }
 
-async function loadDashboard() {
-  loading.value = true
+async function loadDashboard(silent = false) {
+  if (!silent) loading.value = true
   try {
     data.value = await apiFetch('/api/admin/dashboard')
   } catch (e: any) {
-    emit('notify', e.message, 'error')
+    if (!silent) emit('notify', e.message, 'error')
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -82,7 +96,21 @@ async function runPatrolNow() {
   }
 }
 
-onMounted(loadDashboard)
+onMounted(() => {
+  void loadDashboard()
+  pollTimer = window.setInterval(() => {
+    if (hasActiveProcessing.value && !loading.value) {
+      void loadDashboard(true)
+    }
+  }, 8000)
+})
+
+onBeforeUnmount(() => {
+  if (pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+})
 </script>
 
 <template>
@@ -103,7 +131,7 @@ onMounted(loadDashboard)
           清除 {{ data.counts.demo_count }} 部演示样本
         </button>
         <a class="btn" href="/docs" target="_blank" rel="noopener">REST API 文档</a>
-        <button type="button" class="btn" :disabled="loading" @click="loadDashboard">刷新数据</button>
+        <button type="button" class="btn" :disabled="loading" @click="loadDashboard()">刷新数据</button>
       </div>
     </div>
 
@@ -190,20 +218,51 @@ onMounted(loadDashboard)
 
     <div v-if="data" class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-        <h3 style="margin: 0;">异步采集队列、定时巡检与缓存引擎</h3>
-        <button type="button" class="btn btn-sm" :disabled="busyAction === 'patrol'" @click="runPatrolNow">
-          {{ busyAction === 'patrol' ? '巡检调度中...' : '立即触发到期追更 / 自愈巡检' }}
-        </button>
+        <h3 style="margin: 0;">数据处理进度、异步采集队列与定时巡检</h3>
+        <div class="row">
+          <button type="button" class="btn btn-sm" @click="emit('navigate', 'imports')">
+            查看导入与同步任务明细 →
+          </button>
+          <button type="button" class="btn btn-sm" :disabled="busyAction === 'patrol'" @click="runPatrolNow">
+            {{ busyAction === 'patrol' ? '巡检调度中...' : '立即触发到期追更 / 自愈巡检' }}
+          </button>
+        </div>
       </div>
-      <div class="row" style="gap: 18px; margin-bottom: 8px;">
-        <span>队列状态：<span class="badge badge-ok">{{ data.queue.running ? '运行中' : '已停止' }}</span></span>
+      <div class="row" style="gap: 18px; margin-bottom: 10px;">
+        <span>
+          Worker 状态：
+          <span :class="['badge', data.queue.running ? 'badge-ok' : 'badge-warn']">
+            {{ data.queue.running ? '运行中' : '未启动 / 离线' }}
+          </span>
+        </span>
         <span>Worker 协程：<strong>{{ data.queue.worker_count }}</strong></span>
-        <span>快 / 批队列待处理：<strong>{{ data.queue.fast_queue_size }} / {{ data.queue.bulk_queue_size }}</strong></span>
-        <span>已完成 / 失败：<strong>{{ data.queue.stats.completed }} / {{ data.queue.stats.failed }}</strong></span>
+        <span>正在抓取：<strong>{{ data.queue.db_claimed_items ?? data.queue.in_flight_count ?? 0 }}</strong> 部</span>
+        <span>待处理队列（去重）：<strong>{{ data.queue.db_pending_unique_works ?? 0 }}</strong> 部</span>
+        <span>累计完成 / 失败：<strong>{{ data.queue.stats.completed }} / {{ data.queue.stats.failed }}</strong></span>
       </div>
+
+      <div
+        v-if="(data.queue.active_jobs_count || 0) > 0"
+        style="background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px;"
+      >
+        <div class="row" style="justify-content: space-between; margin-bottom: 6px; font-size: 13px;">
+          <span>
+            <strong>活跃导入/同步批次（{{ data.queue.active_jobs_count }} 个）</strong>
+            <span class="muted">
+              · 已处理 {{ data.queue.active_jobs_processed }} / {{ data.queue.active_jobs_total }}
+              （✓ {{ data.queue.active_jobs_success || 0 }} · ⚠ {{ data.queue.active_jobs_partial || 0 }} · ✗ {{ data.queue.active_jobs_failed || 0 }}）
+            </span>
+          </span>
+          <strong class="mono">{{ activeBatchPercent }}%</strong>
+        </div>
+        <div class="job-progress-track">
+          <div class="job-progress-fill" :style="{ width: `${activeBatchPercent}%` }"></div>
+        </div>
+      </div>
+
       <div class="muted">
         缓存后端：{{ data.cache.backend }}（条目 {{ data.cache.entries }}，命中 {{ data.cache.hits }} / 未命中 {{ data.cache.misses }}）
-        · 上次自动巡检：{{ data.scheduler.last_patrol_at || '等待首次调度' }}
+        · 上次自动巡检：{{ formatDateTimeCST(data.scheduler.last_patrol_at) || '等待首次调度' }}
       </div>
     </div>
 
@@ -230,13 +289,19 @@ onMounted(loadDashboard)
                 </span>
               </td>
               <td class="mono">{{ st.rate_per_sec }} req/s (抖动 ≤{{ st.jitter_max_sec }}s)</td>
-              <td class="mono">{{ st.total_requests }} / {{ st.total_failures }}</td>
-              <td class="muted">{{ st.last_error || '-' }}</td>
+              <td class="mono">
+                {{ st.total_requests }} / {{ st.total_failures }}
+                <span v-if="st.today_requests" class="muted">（今日 {{ st.today_requests }}）</span>
+              </td>
+              <td class="muted">{{ st.last_error || '暂无异常' }}</td>
               <td>
                 <button v-if="st.status !== 'closed'" type="button" class="btn btn-sm" @click="resetCircuit(String(src))">
                   重置熔断
                 </button>
-                <span v-else class="muted">-</span>
+                <button v-else-if="st.last_error" type="button" class="btn btn-sm" @click="resetCircuit(String(src))">
+                  清除错误
+                </button>
+                <span v-else class="muted">运行正常</span>
               </td>
             </tr>
           </tbody>

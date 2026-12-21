@@ -7,8 +7,9 @@ from pathlib import Path
 import signal
 import time
 
-from app.core.cluster_state import upsert_service_heartbeat
+from app.core.cluster_state import apply_pending_circuit_resets, upsert_service_heartbeat
 from app.core.config import get_settings
+from app.core.limiter import rate_circuit_manager
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import init_database
@@ -56,6 +57,8 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         wake_queue=True,
         check_legacy_jobs=True,
     )
+    applied_resets: dict[str, float] = {}
+    await apply_pending_circuit_resets(applied_resets)
     _touch_heartbeat(hb_path)
     qst = task_queue.status()
     await upsert_service_heartbeat(
@@ -64,7 +67,12 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         status="ok",
         queue_backlog=int(init_rec.get("pending_targets", 0)),
         in_flight_count=int(qst.get("in_flight_count", 0)),
-        meta={"fast_workers": settings.fast_workers, "bulk_workers": settings.bulk_workers},
+        meta={
+            "fast_workers": settings.fast_workers,
+            "bulk_workers": settings.bulk_workers,
+            "queue_status": qst,
+            "sources_health": rate_circuit_manager.snapshot_status(),
+        },
         mark_success=True,
     )
     logger.info("MediaDB worker started (fast=%d, bulk=%d)", settings.fast_workers, settings.bulk_workers)
@@ -73,6 +81,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         while not stop_event.is_set():
             poll_err = ""
             pending_cnt = 0
+            await apply_pending_circuit_resets(applied_resets)
             try:
                 rec = await recover_pending_ingest_items(
                     reclaim_other_owners=False,
@@ -92,7 +101,11 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                 queue_backlog=pending_cnt + int(qst.get("fast_queue_size", 0)) + int(qst.get("bulk_queue_size", 0)),
                 in_flight_count=int(qst.get("in_flight_count", 0)),
                 last_error=poll_err,
-                meta={"stats": qst.get("stats", {})},
+                meta={
+                    "stats": qst.get("stats", {}),
+                    "queue_status": qst,
+                    "sources_health": rate_circuit_manager.snapshot_status(),
+                },
                 mark_success=not bool(poll_err),
             )
             try:
@@ -120,6 +133,7 @@ async def run_scheduler_role() -> None:
             except NotImplementedError:
                 pass
 
+    applied_resets: dict[str, float] = {}
     await init_database(auto_migrate=False)
     await patrol_scheduler.start()
     _touch_heartbeat(hb_path)
@@ -128,6 +142,7 @@ async def run_scheduler_role() -> None:
 
     try:
         while not stop_event.is_set():
+            await apply_pending_circuit_resets(applied_resets)
             _touch_heartbeat(hb_path)
             st = patrol_scheduler.status()
             await upsert_service_heartbeat(
@@ -138,6 +153,8 @@ async def run_scheduler_role() -> None:
                 meta={
                     "last_patrol_at": st.get("last_patrol_at"),
                     "oldest_overdue_seconds": st.get("oldest_overdue_seconds", 0),
+                    "scheduler_status": st,
+                    "sources_health": rate_circuit_manager.snapshot_status(),
                 },
                 mark_success=not bool(st.get("last_error")),
             )

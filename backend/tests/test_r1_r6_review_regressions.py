@@ -1065,3 +1065,145 @@ async def test_admin_poster_urls_are_same_origin_relative_while_v1_uses_public_b
     )
     assert r_v1.status_code == 200
     assert r_v1.json()["poster_url"].startswith("http://192.168.66.184:5217/posters/")
+
+
+@pytest.mark.asyncio
+async def test_cross_process_dashboard_telemetry_and_emby_queue_dedup(review_env, monkeypatch: pytest.MonkeyPatch):
+    """
+    回归：
+    1. 拆分部署下独立 worker 心跳上报的四大源请求/失败/熔断/错误与队列状态可在 /api/admin/dashboard 正常聚合展示，且跨进程重置熔断信号生效；
+    2. Emby 差量扫描自动排除已在持久化队列（pending/claimed）的作品，杜绝定时任务重复创建数万条重叠批次；
+    3. 已产生的跨任务重复排队项可通过 /api/admin/imports/jobs/deduplicate 一键安全去重归档。
+    """
+    from app.core.cluster_state import apply_pending_circuit_resets, increment_source_daily_usage, upsert_service_heartbeat
+    from app.core.limiter import rate_circuit_manager
+    from app.services import emby_sync as emby_mod
+    from app.services.ingest_jobs import create_and_enqueue_ingest_job
+
+    client, _, _, _ = review_env
+    headers = await _login_admin(client)
+
+    # 1. 模拟独立 worker 容器（不同 instance_id）上报请求、失败、最近错误与熔断态
+    await increment_source_daily_usage("tmdb", 1580)
+    await increment_source_daily_usage("douban", 210)
+    await upsert_service_heartbeat(
+        service_key="worker",
+        role="worker",
+        instance_id="worker-999999",
+        status="ok",
+        queue_backlog=120,
+        in_flight_count=4,
+        meta={
+            "queue_status": {
+                "running": True,
+                "worker_count": 5,
+                "fast_queue_size": 0,
+                "bulk_queue_size": 32,
+                "in_flight_count": 4,
+                "stats": {"completed": 380, "failed": 7},
+            },
+            "sources_health": {
+                "tmdb": {
+                    "status": "closed",
+                    "consecutive_failures": 0,
+                    "total_requests": 1580,
+                    "total_failures": 3,
+                    "cooldown_triggers": 0,
+                    "retry_after_seconds": 0,
+                    "last_error": "",
+                },
+                "douban": {
+                    "status": "open",
+                    "consecutive_failures": 2,
+                    "total_requests": 210,
+                    "total_failures": 12,
+                    "cooldown_triggers": 1,
+                    "retry_after_seconds": 750,
+                    "last_error": "触发豆瓣风控拦截 (418)",
+                },
+            },
+        },
+        mark_success=True,
+    )
+
+    r_dash = await client.get("/api/admin/dashboard", headers=headers)
+    assert r_dash.status_code == 200
+    d_body = r_dash.json()
+    assert d_body["sources_health"]["tmdb"]["total_requests"] >= 1580
+    assert d_body["sources_health"]["tmdb"]["total_failures"] >= 3
+    assert d_body["sources_health"]["douban"]["status"] == "open"
+    assert d_body["sources_health"]["douban"]["retry_after_seconds"] == 750
+    assert "418" in d_body["sources_health"]["douban"]["last_error"]
+
+    # 触发跨进程重置熔断：管理端立即显示恢复，独立进程轮询后消费重置信号
+    rate_circuit_manager.record_failure("douban", "local trip", immediate_trip=True)
+    r_rst = await client.post("/api/admin/sources/douban/reset-circuit", headers=headers)
+    assert r_rst.status_code == 200
+    assert r_rst.json()["status"]["status"] == "closed"
+    applied_map: dict[str, float] = {}
+    reset_list = await apply_pending_circuit_resets(applied_map)
+    assert "douban" in reset_list
+
+    # 2. 创建第一个 Emby 批次（3 部 pending），随后再次扫描同样 3 部 Emby 存量应识别为 already_queued_count=3, new_count=0
+    async with get_session_factory()() as db:
+        j1 = await create_and_enqueue_ingest_job(
+            db,
+            job_name="Emby 定时差量同步 #1",
+            source_format="emby_auto",
+            items=[("tv", 710001), ("tv", 710002), ("movie", 710003)],
+            wake_queue=False,
+        )
+        # 模拟旧版遗留的重复任务 #2（包含 2 部重叠 + 1 部新剧）与 #3（全部重叠）
+        j2 = await create_and_enqueue_ingest_job(
+            db,
+            job_name="Emby 定时差量同步 #2",
+            source_format="emby_auto",
+            items=[("tv", 710001), ("tv", 710002), ("tv", 710004)],
+            wake_queue=False,
+        )
+        j3 = await create_and_enqueue_ingest_job(
+            db,
+            job_name="Emby 定时差量同步 #3",
+            source_format="emby_auto",
+            items=[("tv", 710001), ("tv", 710002)],
+            wake_queue=False,
+        )
+
+    async def _fake_fetch_libs(self):
+        return [{"id": "lib1", "name": "剧集", "collection_type": "tvshows", "locations": [], "recommended": True}]
+
+    async def _fake_fetch_items(self, parent_ids=None, page_size=500):
+        return [
+            {"Id": "e1", "Type": "Series", "Name": "S1", "ProviderIds": {"Tmdb": "710001"}},
+            {"Id": "e2", "Type": "Series", "Name": "S2", "ProviderIds": {"Tmdb": "710002"}},
+            {"Id": "e3", "Type": "Movie", "Name": "M3", "ProviderIds": {"Tmdb": "710003"}},
+            {"Id": "e4", "Type": "Series", "Name": "S4", "ProviderIds": {"Tmdb": "710004"}},
+        ]
+
+    monkeypatch.setattr(emby_mod.EmbyClient, "fetch_libraries", _fake_fetch_libs)
+    monkeypatch.setattr(emby_mod.EmbyClient, "fetch_top_level_items", _fake_fetch_items)
+
+    async with get_session_factory()() as db:
+        scan = await emby_mod.scan_emby_inventory_delta(
+            db,
+            emby_cfg={"base_url": "http://127.0.0.1:8096", "api_key": "fake"},
+        )
+    assert scan["already_queued_count"] == 4
+    assert scan["new_count"] == 0
+
+    # 3. 执行跨任务重复排队清理：#2 移除 2 条重叠保留 1 条，#3 全部重叠直接归档为 completed
+    r_dedup = await client.post("/api/admin/imports/jobs/deduplicate", headers=headers)
+    assert r_dedup.status_code == 200
+    assert r_dedup.json()["removed_pending_items"] == 4
+
+    r_j1 = (await client.get(f"/api/admin/imports/jobs/{j1['job_id']}", headers=headers)).json()
+    r_j2 = (await client.get(f"/api/admin/imports/jobs/{j2['job_id']}", headers=headers)).json()
+    r_j3 = (await client.get(f"/api/admin/imports/jobs/{j3['job_id']}", headers=headers)).json()
+    assert r_j1["pending_count"] == 3
+    assert r_j2["pending_count"] == 1 and r_j2["duplicate_count"] == 2
+    assert r_j3["pending_count"] == 0 and r_j3["status"] == "completed"
+
+    # 4. 取消 #2 剩余排队项
+    r_cancel = await client.post(f"/api/admin/imports/jobs/{j2['job_id']}/cancel", headers=headers)
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["cancelled_pending_items"] == 1 and r_cancel.json()["status"] == "completed"

@@ -76,3 +76,27 @@ export async function apiDownloadFile(path: string, fallbackFilename: string): P
   a.remove()
   URL.revokeObjectURL(url)
 }
+
+const CST_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+})
+
+export function formatDateTimeCST(raw?: string | null): string {
+  if (!raw) return ''
+  const s = String(raw).trim()
+  if (!s) return ''
+  // 后端无偏移的 ISO 字符串统一按 UTC 解析后转换为东八区时间
+  const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s)
+  const dt = new Date(hasTz ? s : `${s}Z`)
+  if (Number.isNaN(dt.getTime())) {
+    return s.slice(0, 19).replace('T', ' ')
+  }
+  return CST_FORMATTER.format(dt).replace(/\//g, '-')
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.1)
+# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.2)
 # 适用系统：Ubuntu 22.04 / 24.04 LTS (Bash 5 + Docker Compose v2)
 # 特性：
 #   - 可单文件下载直接安装，安装后从任意工作目录运行均定位同一套服务与数据
@@ -12,9 +12,11 @@
 set -u
 set -o pipefail
 
-SCRIPT_VERSION="1.2.1"
+SCRIPT_VERSION="1.2.2"
 DEFAULT_REPO_URL="${MEDIADB_REPO_URL:-https://github.com/hailanbb/MediaDB.git}"
 DEFAULT_INSTALL_DIR="${MEDIADB_INSTALL_DIR:-/root/docker/MediaDB}"
+DEFAULT_DATA_DIR="${MEDIADB_DEFAULT_DATA_DIR:-/mnt/nasvideo/MediaDB/data}"
+DEFAULT_BACKUP_DIR="${MEDIADB_DEFAULT_BACKUP_DIR:-/mnt/nasvideo/MediaDB/backups}"
 DEFAULT_HOST_PORT=5217
 QUICK_INSTALL=0
 
@@ -936,7 +938,7 @@ action_install() {
   fi
 
   local target_dir="$INSTALL_DIR"
-  local repo_url="local" deploy_mode="sqlite" bind_host="0.0.0.0" port="$DEFAULT_HOST_PORT" public_url="" data_dir="./data" bkp_dir="./data/backups"
+  local repo_url="local" deploy_mode="sqlite" bind_host="0.0.0.0" port="$DEFAULT_HOST_PORT" public_url="" data_dir="$DEFAULT_DATA_DIR" bkp_dir="$DEFAULT_BACKUP_DIR"
 
   if (( resume_partial == 0 )); then
     # 2. 引导配置参数
@@ -982,8 +984,6 @@ action_install() {
         err "代码拉取失败，请核对仓库地址、网络/代理或分支名称。"
         return 1
       fi
-      data_dir="$target_dir/data"
-      bkp_dir="$target_dir/backups"
       target_dir="$FETCHED_APP_DIR"
     fi
     if [[ -e "$target_dir/.env" ]]; then
@@ -1579,6 +1579,101 @@ PYEOF
   printf "  原始探针   : %s | 升级总耗时: %s 秒\n" "$probe_archive" "$total_s"
 }
 
+migrate_storage_dirs_interactive() {
+  local old_data old_bkp mode active_svc port
+  old_data="$(data_root_dir)"
+  old_bkp="$(backup_root_dir)"
+  mode="$(env_get MEDIADB_DEPLOY_MODE sqlite)"
+  active_svc="$(active_app_service)"
+  port="$(env_get MEDIADB_PORT "$DEFAULT_HOST_PORT")"
+
+  printf "\n%s--- 专项迁移：数据、海报与备份目录 ---%s\n" "$C_BOLD" "$C_RESET"
+  printf "  当前数据与海报目录 : %s\n" "$old_data"
+  printf "  当前数据库备份目录 : %s\n" "$old_bkp"
+
+  local in_data="" in_bkp="" new_data="" new_bkp=""
+  read -rp "目标数据与海报目录 [${DEFAULT_DATA_DIR}]: " in_data || return 1
+  new_data="${in_data:-$DEFAULT_DATA_DIR}"
+  new_data="$(resolve_abs_path "$new_data")"
+
+  local suggested_bkp="$DEFAULT_BACKUP_DIR"
+  if [[ "$new_data" != "$DEFAULT_DATA_DIR" ]]; then
+    suggested_bkp="$(dirname "$new_data")/backups"
+  fi
+  read -rp "目标数据库备份目录 [${suggested_bkp}]: " in_bkp || return 1
+  new_bkp="${in_bkp:-$suggested_bkp}"
+  new_bkp="$(resolve_abs_path "$new_bkp")"
+
+  if [[ "$new_data" == "$old_data" && "$new_bkp" == "$old_bkp" ]]; then
+    info "目标目录与当前目录一致，无需迁移。"
+    return 0
+  fi
+
+  mkdir -p "$new_data" "$new_bkp" || {
+    err "无法创建目标目录 ${new_data} 或 ${new_bkp}，请检查挂载点与权限。"
+    return 1
+  }
+
+  local fs_type
+  fs_type="$(df -PT "$new_data" 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown")"
+  info "目标目录文件系统类型：${fs_type}"
+  if [[ "$mode" == "sqlite" && "$fs_type" =~ ^(nfs|nfs4|cifs|smb|smb2|smb3|fuse\.sshfs) ]]; then
+    warn "检测到目标目录位于网络挂载文件系统 (${fs_type})！"
+    warn "SQLite WAL 模式在 SMB/NFS 网络共享盘上容易出现共享内存文件锁 (-shm) 失效或 database is locked。"
+    warn "若该路径确实是远程 NAS 挂载，强烈建议改用 PostgreSQL 模式，或保持数据库在本机磁盘。"
+    confirm_yn "已知悉网络挂载风险，仍确认将 SQLite 数据目录迁移至 ${new_data}" "N" || return 1
+  fi
+
+  printf "\n即将执行安全停写迁移：\n"
+  printf "  数据目录 : %s  -->  %s\n" "$old_data" "$new_data"
+  printf "  备份目录 : %s  -->  %s\n" "$old_bkp" "$new_bkp"
+  printf "  安全策略 : 先优雅停止写入容器 → 完整同步数据库/海报/备份 → 切换 .env 并验证 /readyz（原目录保留不删）\n"
+  confirm_yn "确认开始迁移" "Y" || return 1
+
+  local -a prof_args=()
+  [[ "$(active_slot_name)" == "green" ]] && prof_args+=(--profile green)
+
+  info "[1/4] 正在优雅停止后台任务与应用容器以刷盘..."
+  compose_cmd "${prof_args[@]}" stop scheduler worker "$active_svc" || return 1
+
+  info "[2/4] 正在同步现有数据库、本地海报与备份文件（海报较多时请耐心等待）..."
+  if [[ -d "$old_data" && "$new_data" != "$old_data" ]]; then
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --exclude='backups' "${old_data}/" "${new_data}/" || { err "数据目录同步失败，未修改 .env。"; return 1; }
+    else
+      cp -a "${old_data}/." "${new_data}/" || { err "数据目录复制失败，未修改 .env。"; return 1; }
+    fi
+  fi
+  if [[ -d "$old_bkp" && "$new_bkp" != "$old_bkp" ]]; then
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a "${old_bkp}/" "${new_bkp}/" || { err "备份目录同步失败，未修改 .env。"; return 1; }
+    else
+      cp -a "${old_bkp}/." "${new_bkp}/" || { err "备份目录复制失败，未修改 .env。"; return 1; }
+    fi
+  fi
+
+  info "[3/4] 正在更新 .env 并拉起容器..."
+  local env_bak="${STATE_DIR}/env.dirmig.$(date +%Y%m%d_%H%M%S)"
+  cp "$ENV_FILE" "$env_bak"
+  chmod 600 "$env_bak"
+  env_set_in_file "$ENV_FILE" "MEDIADB_DATA_DIR" "$new_data"
+  env_set_in_file "$ENV_FILE" "MEDIADB_BACKUP_DIR" "$new_bkp"
+
+  info "[4/4] 正在验证新目录挂载与 /readyz 就绪状态..."
+  if ! compose_cmd "${prof_args[@]}" up -d --force-recreate "$active_svc" worker scheduler || ! wait_http_ready "http://127.0.0.1:${port}/readyz" 60; then
+    err "新目录启动后未通过 /readyz，正在自动回滚至原目录配置..."
+    cp "$env_bak" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    compose_cmd "${prof_args[@]}" up -d --force-recreate "$active_svc" worker scheduler >/dev/null 2>&1 || true
+    wait_http_ready "http://127.0.0.1:${port}/readyz" 45 || true
+    return 1
+  fi
+
+  ok "数据与备份目录已成功切换至 ${new_data}（备份：${new_bkp}）！"
+  info "为确保万无一失，原目录 ${old_data} 仍保留在磁盘未自动删除；确认运行无误后可自行清理。"
+  return 0
+}
+
 # ==================== 选项 3：交互式修改配置并逐项核验/双回滚（菜单 3 + 代理脱敏） ====================
 
 action_configure() {
@@ -1589,15 +1684,25 @@ action_configure() {
   local op_detail=""
   trap 'trap - RETURN; release_op_lock "$op_status" "$op_detail"' RETURN
 
-  printf "配置分类（提示：修改数据库类型或数据目录请走专项迁移流程，避免误接空库）：\n"
+  printf "配置分类：\n"
   printf "  1) 访问与网络（端口、监听地址、对外基址、CORS、接口文档开关）\n"
   printf "  2) 并发与存储（队列并发数、海报分桶深度、上传大小上限）\n"
   printf "  3) 四大核心数据源与代理（TMDB/豆瓣/Bangumi/NeoDB 及代理）\n"
   printf "  4) 外部联动（MediaFlow PT / Emby 连接参数）\n"
+  printf "  5) 迁移数据与备份目录（停写同步现有数据库与海报到新路径，默认 /mnt/nasvideo/MediaDB）\n"
   printf "  0) 返回主菜单\n"
   local cat_choice=""
-  read -rp "请选择分类 [0-4]: " cat_choice
+  read -rp "请选择分类 [0-5]: " cat_choice
   [[ "$cat_choice" == "0" || -z "$cat_choice" ]] && { op_status="cancelled"; return 0; }
+  if [[ "$cat_choice" == "5" ]]; then
+    if migrate_storage_dirs_interactive; then
+      op_status="done"
+      return 0
+    else
+      op_detail="dir_migration_failed"
+      return 1
+    fi
+  fi
 
   # 每项格式: KEY|显示名|脱敏模式(0普通/1全秘密/2代理隐藏账密)|默认值|校验类型
   local -a fields=()

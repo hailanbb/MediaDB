@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { apiDownloadFile, apiFetch } from '../api'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { apiDownloadFile, apiFetch, formatDateTimeCST } from '../api'
 
 const emit = defineEmits<{ (e: 'notify', msg: string, kind?: 'ok' | 'error'): void }>()
 
@@ -13,7 +13,14 @@ const uploading = ref(false)
 const pendingFile = ref<File | null>(null)
 const previewReport = ref<any>(null)
 const lastUploadReport = ref<any>(null)
+const deduplicating = ref(false)
+const cancellingJobId = ref<number | null>(null)
 let previewSeq = 0
+let jobsPollTimer: number | undefined
+
+const activeRunningJobsCount = computed(() => {
+  return jobs.value.filter((j) => j.status === 'running' || j.status === 'queued').length
+})
 
 const canConfirmUpload = computed(() => {
   return Boolean(
@@ -165,7 +172,7 @@ async function handleScanEmbyDelta() {
     }
     emit(
       'notify',
-      `扫描完成：Emby 共识别 ${res.resolved_unique_total} 部有效作品，本地已收录 ${res.already_in_db_count} 部，待新增 ${res.new_count} 部`,
+      `扫描完成：Emby 共识别 ${res.resolved_unique_total} 部有效作品，本地已收录 ${res.already_in_db_count} 部，队列处理中 ${res.already_queued_count || 0} 部，待新增 ${res.new_count} 部`,
       'ok'
     )
   } catch (e: any) {
@@ -324,7 +331,70 @@ async function syncTrending() {
   }
 }
 
-onMounted(loadAll)
+function jobProgressPercent(j: any): number {
+  const total = Number(j?.total_count || 0)
+  const done = Number(j?.processed_count || 0)
+  if (total <= 0) return j?.status === 'completed' ? 100 : 0
+  return Math.min(100, Math.round((done * 100) / total))
+}
+
+async function refreshJobsOnly(silent = false) {
+  try {
+    jobs.value = await apiFetch('/api/admin/imports/jobs')
+  } catch (e: any) {
+    if (!silent) emit('notify', e.message, 'error')
+  }
+}
+
+async function handleDeduplicateJobs() {
+  deduplicating.value = true
+  try {
+    const res = await apiFetch('/api/admin/imports/jobs/deduplicate', { method: 'POST' })
+    const removed = Number(res.removed_pending_items || 0)
+    if (removed > 0) {
+      emit('notify', `已清理 ${removed} 条跨任务重复排队记录，保留最早入队的有效队列`, 'ok')
+    } else {
+      emit('notify', '当前活跃任务中无重复排队项', 'ok')
+    }
+    await refreshJobsOnly()
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    deduplicating.value = false
+  }
+}
+
+async function handleCancelJob(job: any) {
+  if (!confirm(`确定要取消任务 #${job.id}「${job.job_name}」剩余未开始的 ${job.pending_count || 0} 部排队项吗？（已完成的作品会完整保留）`)) {
+    return
+  }
+  cancellingJobId.value = job.id
+  try {
+    const res = await apiFetch(`/api/admin/imports/jobs/${job.id}/cancel`, { method: 'POST' })
+    emit('notify', `任务 #${job.id} 已取消剩余 ${res.cancelled_pending_items || 0} 条待处理项`, 'ok')
+    await refreshJobsOnly()
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    cancellingJobId.value = null
+  }
+}
+
+onMounted(() => {
+  void loadAll()
+  jobsPollTimer = window.setInterval(() => {
+    if (activeRunningJobsCount.value > 0) {
+      void refreshJobsOnly(true)
+    }
+  }, 5000)
+})
+
+onBeforeUnmount(() => {
+  if (jobsPollTimer) {
+    window.clearInterval(jobsPollTimer)
+    jobsPollTimer = undefined
+  }
+})
 </script>
 
 <template>
@@ -467,9 +537,11 @@ onMounted(loadAll)
             <div class="muted">电影 {{ embyScanResult.total_movie_count }} · 剧集 {{ embyScanResult.total_tv_count }}</div>
           </div>
           <div class="stat-card" style="padding: 10px 14px;">
-            <div class="stat-label">本库已收录（自动跳过）</div>
-            <div class="stat-value" style="font-size: 22px; color: var(--text-muted);">{{ embyScanResult.already_in_db_count }}</div>
-            <div class="muted">免重复抓取，保护豆瓣配额</div>
+            <div class="stat-label">已收录 / 队列处理中</div>
+            <div class="stat-value" style="font-size: 22px; color: var(--text-muted);">
+              {{ embyScanResult.already_in_db_count }} / {{ embyScanResult.already_queued_count || 0 }}
+            </div>
+            <div class="muted">已在库与在途排队均自动跳过</div>
           </div>
           <div class="stat-card" style="padding: 10px 14px;">
             <div class="stat-label">本次待新增入库</div>
@@ -582,7 +654,24 @@ onMounted(loadAll)
 
     <!-- 批量导入与 Emby 同步任务实时进度表 -->
     <div class="card">
-      <h3>批量导入与 Emby 同步任务进度</h3>
+      <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+        <div>
+          <h3 style="margin: 0;">批量导入与 Emby 同步任务进度</h3>
+          <span class="muted">存在运行中任务时每 5 秒自动刷新进度 · 时间均按北京时间（UTC+8）展示</span>
+        </div>
+        <div class="row">
+          <button
+            v-if="activeRunningJobsCount > 1"
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="deduplicating"
+            @click="handleDeduplicateJobs"
+          >
+            {{ deduplicating ? '清理去重中...' : '清理跨任务重复排队项' }}
+          </button>
+          <button type="button" class="btn btn-sm" @click="refreshJobsOnly">刷新进度</button>
+        </div>
+      </div>
       <div tabindex="0" role="region" aria-label="批量导入任务进度表" class="table-wrapper">
         <table>
           <thead>
@@ -593,7 +682,8 @@ onMounted(loadAll)
               <th scope="col">类型</th>
               <th scope="col">执行进度（成功 / 失败）</th>
               <th scope="col">状态</th>
-              <th scope="col">创建时间</th>
+              <th scope="col">创建时间（北京时间）</th>
+              <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -604,20 +694,45 @@ onMounted(loadAll)
                 <span class="badge badge-muted">{{ FORMAT_LABELS[j.source_format] || j.source_format || '文本' }}</span>
               </td>
               <td><span class="badge badge-info mono">{{ j.media_type }}</span></td>
-              <td class="mono">
-                {{ j.processed_count }} / {{ j.total_count }}
-                （✓ {{ j.success_count }}<template v-if="j.partial_count"> · ⚠ {{ j.partial_count }}</template> · ✗ {{ j.failed_count }}）
-                <span v-if="j.duplicate_count" class="muted"> · 重复 {{ j.duplicate_count }}</span>
+              <td class="mono" style="min-width: 240px;">
+                <div class="row" style="justify-content: space-between; gap: 8px; margin-bottom: 4px;">
+                  <span>
+                    {{ j.processed_count }} / {{ j.total_count }}
+                    （✓ {{ j.success_count }}<template v-if="j.partial_count"> · ⚠ {{ j.partial_count }}</template> · ✗ {{ j.failed_count }}）
+                  </span>
+                  <strong v-if="j.total_count > 0">{{ jobProgressPercent(j) }}%</strong>
+                </div>
+                <div v-if="j.total_count > 0" class="job-progress-track">
+                  <div class="job-progress-fill" :style="{ width: `${jobProgressPercent(j)}%` }"></div>
+                </div>
+                <div class="muted" style="font-size: 11px; margin-top: 3px;">
+                  <span v-if="j.running_count">抓取中 {{ j.running_count }} · </span>
+                  <span v-if="j.pending_count">排队中 {{ j.pending_count }}</span>
+                  <span v-if="j.duplicate_count"> · 去重跳过 {{ j.duplicate_count }}</span>
+                  <span v-if="j.skipped_count"> · 取消/跳过 {{ j.skipped_count }}</span>
+                </div>
               </td>
               <td>
                 <span :class="['badge', j.status === 'completed' ? 'badge-ok' : j.status === 'running' ? 'badge-warn' : j.status === 'failed' || j.status === 'needs_reconciliation' ? 'badge-danger' : 'badge-info']">
                   {{ j.status === 'needs_reconciliation' ? '待对账' : j.status }}
                 </span>
               </td>
-              <td class="mono muted">{{ j.created_at?.slice(0, 19).replace('T', ' ') }}</td>
+              <td class="mono muted">{{ formatDateTimeCST(j.created_at) }}</td>
+              <td>
+                <button
+                  v-if="(j.status === 'running' || j.status === 'queued') && (j.pending_count || 0) > 0"
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="cancellingJobId === j.id"
+                  @click="handleCancelJob(j)"
+                >
+                  {{ cancellingJobId === j.id ? '取消中...' : '取消剩余排队' }}
+                </button>
+                <span v-else class="muted">-</span>
+              </td>
             </tr>
             <tr v-if="jobs.length === 0">
-              <td colspan="7" class="muted" style="text-align: center; padding: 24px;">暂无批量导入或同步任务</td>
+              <td colspan="8" class="muted" style="text-align: center; padding: 24px;">暂无批量导入或同步任务</td>
             </tr>
           </tbody>
         </table>

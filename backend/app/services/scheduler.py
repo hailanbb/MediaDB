@@ -471,6 +471,17 @@ class PatrolScheduler:
                 and emby_cfg.get("api_key")
             )
             emby_hours = max(1, int(emby_cfg.get("auto_sync_interval_hours", 12)))
+            if include_emby and emby_ready and self._last_emby_sync_at is None:
+                # 从数据库恢复上次 Emby 自动同步时间戳，避免 scheduler 容器重启或升级后立即重复触发扫描
+                persisted_emby = await get_setting_value(session, "emby_auto_sync_state")
+                if isinstance(persisted_emby, dict) and persisted_emby.get("last_sync_at"):
+                    try:
+                        parsed_dt = datetime.fromisoformat(str(persisted_emby["last_sync_at"]))
+                        if parsed_dt.tzinfo is None:
+                            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                        self._last_emby_sync_at = parsed_dt
+                    except ValueError:
+                        pass
             should_emby = include_emby and emby_ready and (
                 self._last_emby_sync_at is None or (now - self._last_emby_sync_at) >= timedelta(hours=emby_hours)
             )

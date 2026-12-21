@@ -2,6 +2,18 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.2] - 2026-12-21
+
+### Fixed
+- **Emby 差量同步防重复排队**：`scan_emby_inventory_delta` 新增在途持久化队列（`pending` / `claimed`）分批去重并持久化 `emby_auto_sync_state` 时间戳，彻底修复上一批任务未跑完或调度容器重启时重复创建数万部重叠同步任务的问题。
+- **跨容器风控与队列遥测聚合**：独立 `worker` 与 `scheduler` 心跳实时上报四大核心数据源限流/熔断/最近错误及队列状态，结合持久化 `SourceDailyUsage` 汇总并支持跨进程重置熔断信号，解决拆分部署下总览看板“累计请求 / 失败 / 最近错误”无数据的问题。
+- **东八区时间统一展示**：批量导入任务创建时间与自动巡检时间统一按北京时间（`Asia/Shanghai`）格式化展示。
+
+### Added
+- 左上角 `MediaDB` 品牌栏及登录卡片增加当前运行版本号徽标（动态同步 `/health` 版本）。
+- 「平台运行总览」增加实时数据处理总进度条、待处理去重作品数、正在抓取数及 8 秒自动轮询；「批量导入与同步」增加百分比进度条、5 秒自动轮询、**一键清理跨任务重复排队项**与单任务取消剩余排队按钮。
+- `mediadb.sh` 默认数据与备份目录更新为 `/mnt/nasvideo/MediaDB/data` 与 `/mnt/nasvideo/MediaDB/backups`，并在菜单 `3 -> 5` 新增一键安全停写迁移现有数据/海报/备份目录流程（含 SMB/NFS 网络文件系统风险预检与失败自动回滚）。
+
 ## [v1.2.1] - 2026-12-21
 
 ### Fixed
