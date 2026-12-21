@@ -46,15 +46,33 @@ class BangumiClient(BaseSourceClient):
         return headers
 
     async def health_check(self) -> dict[str, Any]:
-        data = await self.request_json("GET", f"{self.base_url}/calendar", headers=self._headers(), retries=1)
-        return {"ok": True, "weekdays": len(data) if isinstance(data, list) else 0}
+        data = await self.request_json(
+            "GET",
+            f"{self.base_url}/calendar",
+            headers=self._headers(),
+            retries=1,
+            operation="bangumi_health",
+        )
+        return {"ok": True, "operation": "bangumi_health", "weekdays": len(data) if isinstance(data, list) else 0}
 
-    async def fetch_subject(self, subject_id: int | str) -> dict[str, Any]:
-        data = await self.request_json("GET", f"{self.base_url}/v0/subjects/{subject_id}", headers=self._headers())
+    async def fetch_subject(self, subject_id: int | str, *, task_deadline: float | None = None) -> dict[str, Any]:
+        data = await self.request_json(
+            "GET",
+            f"{self.base_url}/v0/subjects/{subject_id}",
+            headers=self._headers(),
+            operation="bangumi_subject",
+            task_deadline=task_deadline,
+        )
         assert isinstance(data, dict)
         return data
 
-    async def fetch_episodes(self, subject_id: int | str, limit: int = 100) -> list[dict[str, Any]]:
+    async def fetch_episodes(
+        self,
+        subject_id: int | str,
+        limit: int = 100,
+        *,
+        task_deadline: float | None = None,
+    ) -> list[dict[str, Any]]:
         all_eps: list[dict[str, Any]] = []
         offset = 0
         for _ in range(25):  # 最多拉取 2500 集（覆盖海贼王/柯南等超长番）
@@ -63,6 +81,8 @@ class BangumiClient(BaseSourceClient):
                 f"{self.base_url}/v0/episodes",
                 params={"subject_id": subject_id, "limit": limit, "offset": offset},
                 headers=self._headers(),
+                operation="bangumi_episodes",
+                task_deadline=task_deadline,
             )
             if not isinstance(data, dict):
                 break
@@ -74,7 +94,7 @@ class BangumiClient(BaseSourceClient):
                 break
         return all_eps
 
-    async def fetch_characters(self, subject_id: int | str) -> list[dict[str, Any]]:
+    async def fetch_characters(self, subject_id: int | str, *, task_deadline: float | None = None) -> list[dict[str, Any]]:
         try:
             data = await self.request_json(
                 "GET",
@@ -82,16 +102,17 @@ class BangumiClient(BaseSourceClient):
                 headers=self._headers(),
                 retries=1,
                 operation="bangumi_characters",
+                task_deadline=task_deadline,
             )
             return list(data) if isinstance(data, list) else []
         except CircuitOpenError:
             raise
         except SourceFetchError as exc:
-            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked:
+            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked or exc.error_kind == "task_budget_exceeded":
                 raise
             return []
 
-    async def fetch_persons(self, subject_id: int | str) -> list[dict[str, Any]]:
+    async def fetch_persons(self, subject_id: int | str, *, task_deadline: float | None = None) -> list[dict[str, Any]]:
         try:
             data = await self.request_json(
                 "GET",
@@ -99,18 +120,25 @@ class BangumiClient(BaseSourceClient):
                 headers=self._headers(),
                 retries=1,
                 operation="bangumi_persons",
+                task_deadline=task_deadline,
             )
             return list(data) if isinstance(data, list) else []
         except CircuitOpenError:
             raise
         except SourceFetchError as exc:
-            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked:
+            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked or exc.error_kind == "task_budget_exceeded":
                 raise
             return []
 
     async def fetch_relations(self, subject_id: int | str) -> list[dict[str, Any]]:
         try:
-            data = await self.request_json("GET", f"{self.base_url}/v0/subjects/{subject_id}/subjects", headers=self._headers(), retries=1)
+            data = await self.request_json(
+                "GET",
+                f"{self.base_url}/v0/subjects/{subject_id}/subjects",
+                headers=self._headers(),
+                retries=1,
+                operation="bangumi_relations",
+            )
             return list(data) if isinstance(data, list) else []
         except Exception:
             return []

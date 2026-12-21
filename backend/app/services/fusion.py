@@ -342,7 +342,13 @@ async def upsert_source_snapshot(
         return True
 
     existing.last_checked_at = now
-    if existing.payload_sha256 == sha:
+    prev_raw = existing.raw_payload if isinstance(existing.raw_payload, dict) else {}
+    new_raw = raw_payload if isinstance(raw_payload, dict) else {}
+    sub_meta_changed = (
+        prev_raw.get("_subresource_gaps") != new_raw.get("_subresource_gaps")
+        or prev_raw.get("_subresource_status") != new_raw.get("_subresource_status")
+    )
+    if existing.payload_sha256 == sha and not sub_meta_changed:
         return False
 
     existing.external_id = str(external_id or existing.external_id)
@@ -1021,14 +1027,19 @@ async def fuse_work_from_snapshots(
                         }
                         break
 
-            # 合并保留或更新单季快照完整性与最后完整同步时间（不因单次空/异常响应清除历史完整性记录）
+            # 合并保留或更新单季快照完整性与最后完整同步时间（跳过稳定季绝不伪造 complete=true 或清除历史失败）
             comp_info = dict(prev_completeness) if isinstance(prev_completeness, dict) else {}
             if season_completeness and snum in season_completeness:
                 sc = season_completeness[snum]
-                comp_info["complete"] = bool(sc.get("complete", True))
-                comp_info["failed_sources"] = list(sc.get("failed_sources") or [])
-                if sc.get("last_complete_sync_at"):
-                    comp_info["last_complete_sync_at"] = sc["last_complete_sync_at"]
+                if not sc.get("skipped_stable"):
+                    if "complete" in sc:
+                        comp_info["complete"] = bool(sc["complete"])
+                    if "failed_sources" in sc:
+                        comp_info["failed_sources"] = list(sc.get("failed_sources") or [])
+                    if sc.get("last_complete_sync_at"):
+                        comp_info["last_complete_sync_at"] = sc["last_complete_sync_at"]
+                if sc.get("tmdb_overview_sig"):
+                    comp_info["tmdb_overview_sig"] = sc["tmdb_overview_sig"]
             if comp_info:
                 ev_copy = dict(season.pt_evidence or {})
                 ev_copy["_completeness"] = comp_info

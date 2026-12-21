@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import inspect
+import logging
 import os
 import random
 from typing import Any
@@ -27,6 +28,7 @@ from app.sources.base import CircuitOpenError, SourceFetchError
 PROCESS_LEASE_OWNER = f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 DEFAULT_LEASE_SECONDS = 300
 DEFAULT_MAX_ATTEMPTS = 3
+logger = logging.getLogger("mediadb.ingest_jobs")
 
 PRIORITY_STR_TO_ENUM: dict[str, TaskPriority] = {
     "fast": TaskPriority.REALTIME_FAST,
@@ -214,6 +216,90 @@ async def _acquire_target_xact_lock(session: AsyncSession, media_type: str, tmdb
         )
 
 
+def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
+    """规范化持久化任务范围：空或 mode!='targeted' 一律视为全量范围"""
+    if not isinstance(scope, dict) or not scope:
+        return {"mode": "full"}
+    mode = str(scope.get("mode") or "full").strip().lower()
+    if mode != "targeted":
+        out = {"mode": "full"}
+        if scope.get("trigger"):
+            out["trigger"] = str(scope["trigger"])[:32]
+        return out
+    sources = sorted({str(s).strip().lower() for s in (scope.get("sources") or []) if str(s).strip()})
+    if not sources:
+        return {"mode": "full"}
+    seasons = sorted({int(sn) for sn in (scope.get("seasons") or []) if isinstance(sn, int) and not isinstance(sn, bool)})
+    rkinds = sorted({str(r).strip().lower() for r in (scope.get("resource_kinds") or []) if str(r).strip()})
+    out_t: dict[str, Any] = {
+        "mode": "targeted",
+        "sources": sources,
+        "seasons": seasons,
+        "resource_kinds": rkinds,
+    }
+    if scope.get("trigger"):
+        out_t["trigger"] = str(scope["trigger"])[:32]
+    return out_t
+
+
+def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[str, Any] | None) -> bool:
+    """判定已执行范围 executed_scope 是否完全覆盖候选范围 candidate_scope（窄范围绝不得结算全量任务）"""
+    exec_s = normalize_target_scope(executed_scope)
+    cand_s = normalize_target_scope(candidate_scope)
+    if exec_s["mode"] == "full":
+        return True
+    if cand_s["mode"] == "full":
+        return False
+    exec_srcs = set(exec_s.get("sources") or [])
+    cand_srcs = set(cand_s.get("sources") or [])
+    if not cand_srcs.issubset(exec_srcs):
+        return False
+    exec_seasons = set(exec_s.get("seasons") or [])
+    cand_seasons = set(cand_s.get("seasons") or [])
+    if exec_seasons:
+        if not cand_seasons or not cand_seasons.issubset(exec_seasons):
+            return False
+    exec_rk = set(exec_s.get("resource_kinds") or [])
+    cand_rk = set(cand_s.get("resource_kinds") or [])
+    if exec_rk and cand_rk and not cand_rk.issubset(exec_rk):
+        return False
+    if exec_rk and not cand_rk:
+        return False
+    return True
+
+
+def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
+    """合并同一目标被同时领取的多条明细范围（取并集；任一条为全量则升级为全量）"""
+    if not scopes:
+        return {"mode": "full"}
+    normed = [normalize_target_scope(s) for s in scopes]
+    if any(s["mode"] == "full" for s in normed):
+        return {"mode": "full"}
+    sources: set[str] = set()
+    seasons: set[int] = set()
+    any_all_seasons = False
+    rkinds: set[str] = set()
+    any_all_rkinds = False
+    for s in normed:
+        sources.update(s.get("sources") or [])
+        s_seasons = s.get("seasons") or []
+        if not s_seasons:
+            any_all_seasons = True
+        else:
+            seasons.update(s_seasons)
+        s_rk = s.get("resource_kinds") or []
+        if not s_rk:
+            any_all_rkinds = True
+        else:
+            rkinds.update(s_rk)
+    return {
+        "mode": "targeted",
+        "sources": sorted(sources),
+        "seasons": [] if any_all_seasons else sorted(seasons),
+        "resource_kinds": [] if any_all_rkinds else sorted(rkinds),
+    }
+
+
 async def enqueue_system_enrich_in_tx(
     session: AsyncSession,
     *,
@@ -222,6 +308,7 @@ async def enqueue_system_enrich_in_tx(
     priority: str = "fast",
     job_name: str | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    item_scopes: dict[tuple[str, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     在调用方当前数据库事务内持久化系统自动补齐任务（实时骨架 / 追更巡检 / 热门榜单 / 孤儿对账共用）：
@@ -270,19 +357,35 @@ async def enqueue_system_enrich_in_tx(
 
     to_insert: list[tuple[str, int]] = []
     dedup_count = 0
+    scope_map = item_scopes or {}
     for tkey in unique_items:
+        req_scope = normalize_target_scope(scope_map.get(tkey))
         existing_list = active_by_target.get(tkey)
         if existing_list:
-            dedup_count += 1
+            covered_by_existing = False
+            pending_ex = [ex for ex in existing_list if ex.status == "pending"]
             for ex in existing_list:
-                if ex.status == "pending":
+                if scope_covers(ex.target_scope, req_scope):
+                    covered_by_existing = True
+                    break
+            if covered_by_existing:
+                dedup_count += 1
+                for ex in pending_ex:
                     if int(ex.priority) > int(prio_enum):
                         ex.priority = int(prio_enum)
                         ex.updated_at = now
                     if prio_enum == TaskPriority.REALTIME_FAST and ex.next_retry_at is not None:
                         ex.next_retry_at = None
                         ex.updated_at = now
-            continue
+                continue
+            if pending_ex:
+                dedup_count += 1
+                merged_sc = merge_claimed_scopes([pending_ex[0].target_scope, req_scope])
+                pending_ex[0].target_scope = merged_sc
+                if int(pending_ex[0].priority) > int(prio_enum):
+                    pending_ex[0].priority = int(prio_enum)
+                pending_ex[0].updated_at = now
+                continue
         to_insert.append(tkey)
 
     job_id: int | None = None
@@ -326,6 +429,7 @@ async def enqueue_system_enrich_in_tx(
                     max_attempts=max(1, int(max_attempts)),
                     lease_generation=0,
                     source_origin=origin_clean,
+                    target_scope=normalize_target_scope(scope_map.get((mt, tid))),
                     created_at=now,
                     updated_at=now,
                 )
@@ -352,6 +456,7 @@ async def enqueue_system_enrich_persistent(
     job_name: str | None = None,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     wake_queue: bool = True,
+    item_scopes: dict[tuple[str, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """独立事务持久化系统补齐任务并在当前进程为消费角色时唤醒有界本地队列"""
 
@@ -365,6 +470,7 @@ async def enqueue_system_enrich_persistent(
                 priority=priority,
                 job_name=job_name,
                 max_attempts=max_attempts,
+                item_scopes=item_scopes,
             )
             await session.commit()
             return res
@@ -759,6 +865,7 @@ async def _claim_items_tx(
                 "claimed_at": it.claimed_at or now,
                 "attempt_count": int(it.attempt_count),
                 "max_attempts": int(it.max_attempts),
+                "target_scope": normalize_target_scope(it.target_scope),
             }
             for it in claimed_rows
         ]
@@ -832,12 +939,14 @@ async def _settle_items_tx(
     outcome: str,
     lease_generations: dict[int, int] | None = None,
     claimed_at: datetime | None = None,
+    executed_scope: dict[str, Any] | None = None,
     error_category: str = "",
     error_message: str = "",
     failed_seasons_by_source: dict[str, list[int]] | None = None,
     result_summary: dict[str, Any] | None = None,
     retryable: bool = False,
     retry_delay_seconds: int = 60,
+    retry_after_at: datetime | None = None,
 ) -> dict[str, Any]:
     """
     严格带租约代次与有效期的原子结算：
@@ -931,8 +1040,16 @@ async def _settle_items_tx(
                     item.updated_at = now
                     if retryable and int(item.attempt_count) < int(item.max_attempts):
                         backoff = retry_delay_seconds * (2 ** max(0, int(item.attempt_count) - 1))
+                        next_retry = now + timedelta(seconds=backoff)
+                        if retry_after_at is not None:
+                            ra_utc = (
+                                retry_after_at.replace(tzinfo=timezone.utc)
+                                if retry_after_at.tzinfo is None
+                                else retry_after_at.astimezone(timezone.utc)
+                            )
+                            next_retry = max(next_retry, ra_utc)
                         item.status = "pending"
-                        item.next_retry_at = now + timedelta(seconds=backoff)
+                        item.next_retry_at = next_retry
                         item.error_category = error_category or "network"
                         item.error_message = error_message[:500]
                         item.failed_seasons_by_source = failed_seasons_by_source or {}
@@ -966,7 +1083,7 @@ async def _settle_items_tx(
         ).all()
         affected_jobs.update(int(j) for j in primary_jids)
 
-        # 第二步：仅当主租约有效结算成功/部分成功时，共享结算「本次领取后新到达的」同目标 pending 项
+        # 第二步：仅当主租约有效结算成功/部分成功时，共享结算「本次领取后新到达且范围已被本轮完全覆盖的」同目标 pending 项
         if outcome in ("succeeded", "partial"):
             extra_conds = [
                 IngestJobItem.media_type == media_type,
@@ -982,6 +1099,9 @@ async def _settle_items_tx(
 
             extra_rows = list((await session.scalars(select(IngestJobItem).where(*extra_conds))).all())
             for ep in extra_rows:
+                # 关键隔离：窄范围补抓绝不得顺带结算后来到达的全量任务或未覆盖来源/季的局部任务
+                if not scope_covers(executed_scope, ep.target_scope):
+                    continue
                 affected_jobs.add(int(ep.job_id))
                 ep.attempt_count = max(1, int(ep.attempt_count) + 1)
                 ep.lease_owner = None
@@ -1041,6 +1161,7 @@ async def process_ingest_target(
     lease_generations = {int(c["id"]): int(c["lease_generation"]) for c in claimed}
     claimed_tokens = [(int(c["id"]), int(c["lease_generation"])) for c in claimed]
     min_claimed_at = min((c["claimed_at"] for c in claimed if c.get("claimed_at") is not None), default=None)
+    executed_scope = merge_claimed_scopes([c.get("target_scope") for c in claimed])
 
     renew_stop = asyncio.Event()
     renew_interval = max(1.0, float(lease_seconds) / 3.0)
@@ -1069,25 +1190,25 @@ async def process_ingest_target(
 
     renew_task = asyncio.create_task(_lease_renewer())
     try:
-        # 显式检查目标函数签名，仅当测试 mock 确实未声明 lease_guard 时省略该参数；严禁捕获采集内部 TypeError 绕过租约守卫（修复 E14）
+        # 显式检查目标函数签名，仅当测试 mock 确实未声明 lease_guard/target_scope 时省略对应参数；严禁捕获采集内部 TypeError 绕过租约守卫（修复 E14）
         enrich_fn = ingest_mod.enrich_work_full
         accepts_lease_guard = True
+        accepts_target_scope = False
         try:
             sig = inspect.signature(enrich_fn)
-            accepts_lease_guard = "lease_guard" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            accepts_lease_guard = ("lease_guard" in sig.parameters) or has_var_kw
+            accepts_target_scope = ("target_scope" in sig.parameters) or has_var_kw
         except (TypeError, ValueError):
             accepts_lease_guard = True
+            accepts_target_scope = False
 
+        call_kwargs: dict[str, Any] = {"media_type": media_type, "tmdb_id": tmdb_id}
         if accepts_lease_guard:
-            res = await enrich_fn(
-                media_type=media_type,
-                tmdb_id=tmdb_id,
-                lease_guard=_lease_guard,
-            )
-        else:
-            res = await enrich_fn(media_type=media_type, tmdb_id=tmdb_id)
+            call_kwargs["lease_guard"] = _lease_guard
+        if accepts_target_scope and executed_scope.get("mode") == "targeted":
+            call_kwargs["target_scope"] = executed_scope
+        res = await enrich_fn(**call_kwargs)
         errors = res.get("errors") or {}
         failed_seasons = res.get("failed_seasons") or {}
         enrichment_complete = bool(res.get("enrichment_complete", not errors and not failed_seasons))
@@ -1097,6 +1218,7 @@ async def process_ingest_target(
             "data_version": res.get("data_version"),
             "enrichment_complete": enrichment_complete,
             "data_available": bool(res.get("data_available", True)),
+            "executed_scope": executed_scope,
         }
         if enrichment_complete:
             settle_res = await _run_db_write_with_retry(
@@ -1107,6 +1229,7 @@ async def process_ingest_target(
                 lease_owner=owner,
                 lease_generations=lease_generations,
                 claimed_at=min_claimed_at,
+                executed_scope=executed_scope,
                 outcome="succeeded",
                 result_summary=summary_data,
             )
@@ -1128,6 +1251,7 @@ async def process_ingest_target(
             lease_owner=owner,
             lease_generations=lease_generations,
             claimed_at=min_claimed_at,
+            executed_scope=executed_scope,
             outcome="partial",
             error_category=err_cat,
             error_message=err_msg,
@@ -1166,6 +1290,7 @@ async def process_ingest_target(
             "http_status": err_info["http_status"],
             "retryable": retryable,
         }
+        err_ra = getattr(exc, "retry_after_at", None)
         settle_res = await _run_db_write_with_retry(
             _settle_items_tx,
             claimed_ids,
@@ -1174,12 +1299,26 @@ async def process_ingest_target(
             lease_owner=owner,
             lease_generations=lease_generations,
             claimed_at=min_claimed_at,
+            executed_scope=executed_scope,
             outcome="failed",
             error_category=err_cat,
             error_message=err_msg,
             result_summary=err_summary,
             retryable=retryable,
+            retry_after_at=err_ra if isinstance(err_ra, datetime) else None,
         )
+        if not retryable or int(settle_res.get("settled_count") or 0) > 0:
+            logger.warning(
+                "采集任务失败结算: target=%s:%d category=%s source=%s op=%s status=%s retryable=%s err=%s",
+                media_type,
+                tmdb_id,
+                err_cat,
+                err_info.get("source") or "-",
+                err_info.get("operation") or "-",
+                err_info.get("http_status"),
+                retryable,
+                err_msg[:240],
+            )
         return {
             "ok": False,
             "media_type": media_type,

@@ -1,16 +1,20 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { apiFetch, setToken } from '../api'
 
 const emit = defineEmits<{ (e: 'notify', msg: string, kind?: 'ok' | 'error'): void }>()
 
 const adminUsername = ref('admin')
 const sourcesCfg = ref<any>(null)
+const savedSourcesBaseline = ref<any>(null)
+const sourcesRevision = ref<number>(1)
+const policySync = ref<any>(null)
 const runtimeCfg = ref<any>(null)
 const apiKeys = ref<any[]>([])
 const newKeyName = ref('')
 const newlyCreatedKey = ref<{ name: string; key_value: string } | null>(null)
 const testingSource = ref('')
+const savingSource = ref('')
 const testingMediaFlow = ref(false)
 const testingEmby = ref(false)
 const embyLibraries = ref<any[]>([])
@@ -29,11 +33,155 @@ const oldPwdInput = ref<HTMLInputElement | null>(null)
 const newPwdInput = ref<HTMLInputElement | null>(null)
 const confirmPwdInput = ref<HTMLInputElement | null>(null)
 
+const SOURCE_ORDER = ['tmdb', 'douban', 'bangumi', 'neodb'] as const
+
 const SOURCE_LABELS: Record<string, string> = {
   tmdb: 'TMDB API v3/v4（双核心权威源之一 · 必填）',
   douban: '豆瓣（双核心权威源之一 · 含评分星级占比）',
   bangumi: 'Bangumi 番组计划（仅动漫作品启用抓取与展示 · 中文集名/声优）',
   neodb: 'NeoDB (neodb.social · 跨站外部 ID 桥接源)',
+}
+
+const SOURCE_SHORT_NAMES: Record<string, string> = {
+  tmdb: 'TMDB',
+  douban: '豆瓣',
+  bangumi: 'Bangumi',
+  neodb: 'NeoDB',
+}
+
+const EXIT_MODE_LABELS: Record<string, string> = {
+  direct: '直连',
+  global_proxy: '全局代理',
+  custom_proxy: '源专属代理',
+}
+
+function cloneJson<T>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj))
+}
+
+function normalizeSourceForForm(s: any): any {
+  const out = cloneJson(s || {})
+  for (const k of ['api_key', 'access_token', 'cookie']) {
+    if (out[`${k}_configured`]) {
+      out[k] = ''
+    }
+  }
+  return out
+}
+
+function applySourcesConfigFromServer(srcCfgRaw: any, rev?: number) {
+  const srcCfg = cloneJson(srcCfgRaw || {})
+  if (srcCfg?.sources) {
+    for (const k of Object.keys(srcCfg.sources)) {
+      srcCfg.sources[k] = normalizeSourceForForm(srcCfg.sources[k])
+    }
+  }
+  sourcesCfg.value = srcCfg
+  savedSourcesBaseline.value = cloneJson(srcCfg)
+  if (typeof rev === 'number' && rev > 0) {
+    sourcesRevision.value = rev
+  }
+}
+
+function applySingleSourceFromServer(src: string, srcItemRaw: any, rev?: number) {
+  if (!sourcesCfg.value?.sources || !savedSourcesBaseline.value?.sources) return
+  const norm = normalizeSourceForForm(srcItemRaw)
+  sourcesCfg.value.sources[src] = norm
+  savedSourcesBaseline.value.sources[src] = cloneJson(norm)
+  if (typeof rev === 'number' && rev > 0) {
+    sourcesRevision.value = rev
+  }
+}
+
+function normalizeRuntimeSection(rtCfg: any) {
+  const out = cloneJson(rtCfg || {})
+  if (out?.mediaflow?.api_key_configured) out.mediaflow.api_key = ''
+  if (out?.emby?.api_key_configured) out.emby.api_key = ''
+  if (!out.mediaflow) {
+    out.mediaflow = {
+      enabled: false,
+      base_url: '',
+      api_key: '',
+      search_endpoint: '/api/open/v1/pt/search',
+      site_policy: 'mp_default',
+      timeout_seconds: 25,
+    }
+  }
+  if (!out.emby) {
+    out.emby = {
+      enabled: false,
+      base_url: '',
+      api_key: '',
+      selected_library_ids: [],
+      resolve_imdb_fallback: true,
+      auto_sync_enabled: false,
+      auto_sync_interval_hours: 12,
+    }
+  }
+  if (!out.scheduler) {
+    out.scheduler = {
+      enabled: true,
+      auto_trending_enabled: false,
+      airing_interval_hours: 6,
+      recheck_interval_hours: 12,
+      upcoming_interval_hours: 12,
+      trending_interval_hours: 12,
+      ended_refresh_days: 45,
+      patrol_batch_limit: 50,
+      targeted_ingest_mode: 'observe',
+    }
+  } else {
+    if (out.scheduler.patrol_batch_limit === undefined) out.scheduler.patrol_batch_limit = 50
+    if (!out.scheduler.targeted_ingest_mode) out.scheduler.targeted_ingest_mode = 'observe'
+  }
+  return out
+}
+
+const isGlobalProxyDirty = computed(() => {
+  if (!sourcesCfg.value || !savedSourcesBaseline.value) return false
+  return String(sourcesCfg.value.global_proxy || '').trim() !== String(savedSourcesBaseline.value.global_proxy || '').trim()
+})
+
+function isSourceDirty(src: string): boolean {
+  if (!sourcesCfg.value?.sources?.[src] || !savedSourcesBaseline.value?.sources?.[src]) return false
+  return JSON.stringify(sourcesCfg.value.sources[src]) !== JSON.stringify(savedSourcesBaseline.value.sources[src])
+}
+
+const dirtySourceNames = computed<string[]>(() => {
+  const list: string[] = []
+  if (isGlobalProxyDirty.value) list.push('全局代理')
+  for (const src of SOURCE_ORDER) {
+    if (isSourceDirty(src)) list.push(SOURCE_SHORT_NAMES[src] || src)
+  }
+  return list
+})
+
+const hasAnySourceDirty = computed(() => dirtySourceNames.value.length > 0)
+
+function formatRoleSyncText(role: 'worker' | 'scheduler'): { label: string; cls: string } {
+  const ps = policySync.value
+  if (!ps) return { label: '未知', cls: 'badge-muted' }
+  const savedRev = Number(ps.saved_sources_revision || sourcesRevision.value || 1)
+  const alive = role === 'worker' ? Boolean(ps.worker_alive) : Boolean(ps.scheduler_alive)
+  const appRev = role === 'worker' ? ps.worker_applied_revision : ps.scheduler_applied_revision
+  const syncErr = role === 'worker' ? ps.worker_sync_error : ps.scheduler_sync_error
+  if (syncErr) return { label: `同步异常(${syncErr.slice(0, 28)})`, cls: 'badge-danger' }
+  if (!alive) return { label: '离线/未拆分', cls: 'badge-muted' }
+  if (appRev === undefined || appRev === null) return { label: '等待心跳确认', cls: 'badge-warn' }
+  if (Number(appRev) >= savedRev) return { label: `已采用 #${appRev}`, cls: 'badge-ok' }
+  return { label: `待同步 (#${appRev} → #${savedRev})`, cls: 'badge-warn' }
+}
+
+async function refreshPolicySyncOnly() {
+  try {
+    const cfg = await apiFetch('/api/admin/settings')
+    if (cfg.policy_sync) policySync.value = cfg.policy_sync
+    if (typeof cfg.sources_config_revision === 'number') {
+      sourcesRevision.value = cfg.sources_config_revision
+    }
+  } catch {
+    // 忽略次要刷新异常，保留用户当前草稿
+  }
 }
 
 async function loadSettings() {
@@ -43,80 +191,62 @@ async function loadSettings() {
       apiFetch('/api/admin/api-keys'),
     ])
     adminUsername.value = cfg.admin_username || 'admin'
-    const srcCfg = cfg.sources_config
-    if (srcCfg?.sources) {
-      for (const s of Object.values<any>(srcCfg.sources)) {
-        if (!s || typeof s !== 'object') continue
-        for (const k of ['api_key', 'access_token', 'cookie']) {
-          if (s[`${k}_configured`]) {
-            s[k] = ''
-          }
-        }
-      }
-    }
-    sourcesCfg.value = srcCfg
-    const rtCfg = cfg.runtime_config
-    if (rtCfg?.mediaflow?.api_key_configured) {
-      rtCfg.mediaflow.api_key = ''
-    }
-    if (rtCfg?.emby?.api_key_configured) {
-      rtCfg.emby.api_key = ''
-    }
-    runtimeCfg.value = rtCfg
-    if (!runtimeCfg.value.mediaflow) {
-      runtimeCfg.value.mediaflow = {
-        enabled: false,
-        base_url: '',
-        api_key: '',
-        search_endpoint: '/api/open/v1/pt/search',
-        site_policy: 'mp_default',
-        timeout_seconds: 25,
-      }
-    }
-    if (!runtimeCfg.value.emby) {
-      runtimeCfg.value.emby = {
-        enabled: false,
-        base_url: '',
-        api_key: '',
-        selected_library_ids: [],
-        resolve_imdb_fallback: true,
-        auto_sync_enabled: false,
-        auto_sync_interval_hours: 12,
-      }
-    }
-    if (!runtimeCfg.value.scheduler) {
-      runtimeCfg.value.scheduler = {
-        enabled: true,
-        auto_trending_enabled: false,
-        airing_interval_hours: 6,
-        recheck_interval_hours: 12,
-        upcoming_interval_hours: 12,
-        trending_interval_hours: 12,
-        ended_refresh_days: 45,
-        patrol_batch_limit: 50,
-      }
-    } else if (runtimeCfg.value.scheduler.patrol_batch_limit === undefined) {
-      runtimeCfg.value.scheduler.patrol_batch_limit = 50
-    }
+    applySourcesConfigFromServer(cfg.sources_config, cfg.sources_config_revision)
+    policySync.value = cfg.policy_sync || null
+    runtimeCfg.value = normalizeRuntimeSection(cfg.runtime_config)
     apiKeys.value = keys
   } catch (e: any) {
     emit('notify', e.message, 'error')
   }
 }
 
-async function saveSources() {
+async function saveSources(): Promise<boolean> {
+  if (!sourcesCfg.value) return false
   saving.value = true
   try {
-    await apiFetch('/api/admin/settings/sources', {
+    const res = await apiFetch('/api/admin/settings/sources', {
       method: 'PUT',
-      body: JSON.stringify(sourcesCfg.value),
+      body: JSON.stringify({
+        ...sourcesCfg.value,
+        expected_revision: sourcesRevision.value,
+      }),
     })
-    emit('notify', '四大数据源凭据、代理分流与限流配置已保存（留空密钥已自动保留原值）', 'ok')
-    await loadSettings()
+    if (res?.sources_config) {
+      applySourcesConfigFromServer(res.sources_config, res.revision)
+    }
+    emit('notify', `四大数据源及全局代理配置已保存（修订 #${res.revision ?? sourcesRevision.value}，留空密钥自动保留原值）`, 'ok')
+    void refreshPolicySyncOnly()
+    return true
   } catch (e: any) {
     emit('notify', e.message, 'error')
+    return false
   } finally {
     saving.value = false
+  }
+}
+
+async function saveSingleSource(src: string): Promise<boolean> {
+  if (!sourcesCfg.value?.sources?.[src]) return false
+  savingSource.value = src
+  try {
+    const res = await apiFetch(`/api/admin/settings/sources/${src}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        expected_revision: sourcesRevision.value,
+        source_config: sourcesCfg.value.sources[src],
+      }),
+    })
+    if (res?.source_config) {
+      applySingleSourceFromServer(src, res.source_config, res.revision)
+    }
+    emit('notify', `[${SOURCE_SHORT_NAMES[src] || src}] 配置已独立保存（修订 #${res.revision ?? sourcesRevision.value}，其余草稿不受影响）`, 'ok')
+    void refreshPolicySyncOnly()
+    return true
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+    return false
+  } finally {
+    savingSource.value = ''
   }
 }
 
@@ -135,12 +265,15 @@ async function saveRuntimeSection(section: 'emby' | 'mediaflow' | 'scheduler') {
     scheduler: '定时追更与自愈复核调度策略',
   }
   try {
-    await apiFetch('/api/admin/settings/runtime', {
+    const res = await apiFetch('/api/admin/settings/runtime', {
       method: 'PUT',
       body: JSON.stringify({ [section]: runtimeCfg.value[section] }),
     })
-    emit('notify', `${labels[section]}已独立保存（其余分区配置与既有密钥自动保留）`, 'ok')
-    await loadSettings()
+    if (res?.runtime_config?.[section]) {
+      const normalized = normalizeRuntimeSection(res.runtime_config)
+      runtimeCfg.value[section] = normalized[section]
+    }
+    emit('notify', `${labels[section]}已独立保存（其余分区草稿与既有密钥均保留）`, 'ok')
   } catch (e: any) {
     emit('notify', e.message, 'error')
   } finally {
@@ -148,15 +281,24 @@ async function saveRuntimeSection(section: 'emby' | 'mediaflow' | 'scheduler') {
   }
 }
 
-async function testSource(src: string) {
+async function testSource(src: string, saveFirst = false) {
   testingSource.value = src
   try {
-    await saveSources()
+    if (saveFirst) {
+      const okSave = await saveSingleSource(src)
+      if (!okSave) {
+        // 保存失败立即停止，绝不继续测试旧配置
+        return
+      }
+    }
     const res = await apiFetch(`/api/admin/sources/${src}/test`, { method: 'POST' })
+    const exitLabel = EXIT_MODE_LABELS[res.exit_mode] || res.exit_mode || '未知'
+    const msText = res.elapsed_ms !== undefined ? `，耗时 ${res.elapsed_ms}ms` : ''
     if (res.ok) {
-      emit('notify', `[${src}] 连通性测试通过（出口: ${res.proxy}）`, 'ok')
+      emit('notify', `[${SOURCE_SHORT_NAMES[src] || src}] 已保存配置连通通过（出口: ${exitLabel}${msText}）`, 'ok')
     } else {
-      emit('notify', `[${src}] 连通失败（出口: ${res.proxy}）：${res.error}`, 'error')
+      const codeText = res.error_code ? ` [${res.error_code}]` : ''
+      emit('notify', `[${SOURCE_SHORT_NAMES[src] || src}] 连通失败（出口: ${exitLabel}${msText}）${codeText}：${res.error}`, 'error')
     }
   } catch (e: any) {
     emit('notify', e.message, 'error')
@@ -213,6 +355,14 @@ function toggleEmbyLib(libId: string) {
   runtimeCfg.value.emby.selected_library_ids = [...arr]
 }
 
+async function refreshApiKeysOnly() {
+  try {
+    apiKeys.value = await apiFetch('/api/admin/api-keys')
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  }
+}
+
 async function createKey() {
   if (!newKeyName.value.trim()) {
     emit('notify', '请输入应用名称（如 MediaFlow）', 'error')
@@ -228,7 +378,7 @@ async function createKey() {
     }
     emit('notify', '已签发新 API Key（请立即复制保存，后续列表仅展示掩码）', 'ok')
     newKeyName.value = ''
-    await loadSettings()
+    await refreshApiKeysOnly()
   } catch (e: any) {
     emit('notify', e.message, 'error')
   }
@@ -246,13 +396,13 @@ async function copyNewKey() {
 
 async function toggleKey(k: any) {
   await apiFetch(`/api/admin/api-keys/${k.id}?is_active=${!k.is_active}`, { method: 'PATCH' })
-  await loadSettings()
+  await refreshApiKeysOnly()
 }
 
 async function deleteKey(k: any) {
   if (!confirm(`确定删除 API Key「${k.name}」？`)) return
   await apiFetch(`/api/admin/api-keys/${k.id}`, { method: 'DELETE' })
-  await loadSettings()
+  await refreshApiKeysOnly()
 }
 
 function validatePasswordOnBlur() {
@@ -326,11 +476,40 @@ onMounted(loadSettings)
           Windows 本机测试：下方填本机代理（如 http://127.0.0.1:7890），海外源跟随全局、豆瓣直连；境外服务器生产：海外源直连、豆瓣配专属代理。
         </span>
       </div>
-      <button type="button" class="btn btn-primary" :disabled="saving" @click="saveSources">保存数据源配置</button>
+      <div class="row" style="gap: 8px; flex-wrap: wrap;">
+        <span v-if="hasAnySourceDirty" class="badge badge-warn">
+          未保存：{{ dirtySourceNames.join(' / ') }}
+        </span>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveSources">
+          {{ saving ? '保存中...' : '保存全部数据源设置' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 跨进程数据源策略生效状态栏 -->
+    <div class="card" style="padding: 10px 14px;">
+      <div class="row" style="justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 13px;">
+        <div class="row" style="gap: 10px; flex-wrap: wrap;">
+          <strong>数据源策略跨进程同步状态</strong>
+          <span class="badge badge-info mono">已保存修订 #{{ sourcesRevision }}</span>
+          <span>
+            Worker：
+            <span :class="['badge', formatRoleSyncText('worker').cls]">{{ formatRoleSyncText('worker').label }}</span>
+          </span>
+          <span>
+            Scheduler：
+            <span :class="['badge', formatRoleSyncText('scheduler').cls]">{{ formatRoleSyncText('scheduler').label }}</span>
+          </span>
+        </div>
+        <button type="button" class="btn btn-sm" @click="refreshPolicySyncOnly">刷新同步状态</button>
+      </div>
     </div>
 
     <div class="card">
-      <h3>全局默认网络代理</h3>
+      <div class="row" style="justify-content: space-between; margin-bottom: 8px;">
+        <h3 style="margin: 0;">全局默认网络代理</h3>
+        <span v-if="isGlobalProxyDirty" class="badge badge-warn">未保存</span>
+      </div>
       <div class="row">
         <input
           v-model="sourcesCfg.global_proxy"
@@ -342,18 +521,44 @@ onMounted(loadSettings)
       </div>
     </div>
 
-    <!-- 四大核心数据源配置 -->
+    <!-- 四大核心数据源配置（支持单源独立保存与安全连通性测试） -->
     <div class="grid-2">
-      <div v-for="src in ['tmdb', 'douban', 'bangumi', 'neodb']" :key="src" class="card">
+      <div v-for="src in SOURCE_ORDER" :key="src" class="card">
         <template v-if="sourcesCfg.sources[src]">
-          <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-            <strong>{{ SOURCE_LABELS[src] || src }}</strong>
-            <div class="row">
+          <div class="row" style="justify-content: space-between; margin-bottom: 10px; gap: 8px; flex-wrap: wrap;">
+            <div class="row" style="gap: 6px;">
+              <strong>{{ SOURCE_LABELS[src] || src }}</strong>
+              <span v-if="isSourceDirty(src)" class="badge badge-warn">未保存</span>
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap;">
               <label class="row muted" style="gap: 4px; cursor: pointer;">
                 <input v-model="sourcesCfg.sources[src].enabled" type="checkbox" /> 启用
               </label>
-              <button type="button" class="btn btn-sm" :disabled="testingSource === src" @click="testSource(src)">
-                {{ testingSource === src ? '测试中...' : '测试连通性' }}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="saving || savingSource === src"
+                @click="saveSingleSource(src)"
+              >
+                {{ savingSource === src ? '保存中...' : '保存此源' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="testingSource === src"
+                :title="isSourceDirty(src) ? '仅测试已保存配置；如需测新改动请先点击保存此源' : '测试当前已保存配置连通性'"
+                @click="testSource(src, false)"
+              >
+                {{ testingSource === src ? '测试中...' : '测已保存配置' }}
+              </button>
+              <button
+                v-if="isSourceDirty(src)"
+                type="button"
+                class="btn btn-sm"
+                :disabled="testingSource === src || savingSource === src"
+                @click="testSource(src, true)"
+              >
+                保存并测试
               </button>
             </div>
           </div>
@@ -407,8 +612,22 @@ onMounted(loadSettings)
             <div class="field">
               <label>令牌桶限流 (req/s) & 抖动(s)</label>
               <div class="row">
-                <input v-model.number="sourcesCfg.sources[src].rate_per_sec" type="number" step="0.1" style="width: 90px;" />
-                <input v-model.number="sourcesCfg.sources[src].jitter_max_sec" type="number" step="0.1" style="width: 90px;" />
+                <input
+                  v-model.number="sourcesCfg.sources[src].rate_per_sec"
+                  type="number"
+                  min="0.05"
+                  max="100"
+                  step="0.05"
+                  style="width: 96px;"
+                />
+                <input
+                  v-model.number="sourcesCfg.sources[src].jitter_max_sec"
+                  type="number"
+                  min="0"
+                  max="60"
+                  step="0.05"
+                  style="width: 96px;"
+                />
               </div>
             </div>
           </div>
@@ -418,6 +637,24 @@ onMounted(loadSettings)
             <label class="row muted" style="gap: 4px;"><input v-model="sourcesCfg.sources.douban.enable_web_fallback" type="checkbox" /> Cookie 网页端（含星级占比）</label>
           </div>
         </template>
+      </div>
+    </div>
+
+    <!-- 四源区底部就近全量保存操作栏（清晰标明受影响范围，保存仅局部刷新不丢失下方草稿） -->
+    <div class="card" style="margin-top: -4px;">
+      <div class="row" style="justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <div class="muted" style="font-size: 13px;">
+          <template v-if="hasAnySourceDirty">
+            <strong style="color: var(--warn, #d97706);">待保存数据源改动：</strong>{{ dirtySourceNames.join('、') }}
+            （点击右侧将一次性提交全局代理及全部四大数据源配置，不影响下方 Emby / MediaFlow / 调度草稿）
+          </template>
+          <template v-else>
+            全局代理与 TMDB / 豆瓣 / Bangumi / NeoDB 配置均已与服务端修订 #{{ sourcesRevision }} 同步；可单源点击「保存此源」或在此统一保存。
+          </template>
+        </div>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="saveSources">
+          {{ saving ? '保存中...' : '保存全部数据源设置（全局代理 + 四源）' }}
+        </button>
       </div>
     </div>
 
@@ -537,13 +774,13 @@ onMounted(loadSettings)
       </div>
     </div>
 
-    <!-- 独立的定时追更、自愈复核与巡检调度配置卡片（仅保存本分区，绝不影响 Emby / MediaFlow 配置） -->
+    <!-- 独立的定时追更、自愈复核与巡检调度配置卡片 -->
     <div v-if="runtimeCfg.scheduler" class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
         <div>
           <h3 style="margin: 0;">定时追更、自愈复核与后台巡检调度策略</h3>
           <span class="muted">
-            默认保持保守稳妥配置（在播 6 小时、分歧复核 12 小时、每 5 分钟单轮最多派发 50 部），避免缩短周期放大豆瓣等上游风控压力。
+            默认保持保守稳妥配置（在播 6 小时、分歧复核 12 小时、单轮最多 50 部），并保留在播追更名额防饥饿。
           </span>
         </div>
         <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeSection('scheduler')">
@@ -570,6 +807,13 @@ onMounted(loadSettings)
         <div class="field">
           <label>单轮巡检最大派发数（1~200 部）</label>
           <input v-model.number="runtimeCfg.scheduler.patrol_batch_limit" type="number" min="1" max="200" />
+        </div>
+        <div class="field">
+          <label>定向采集与稳定季跳过策略</label>
+          <select v-model="runtimeCfg.scheduler.targeted_ingest_mode">
+            <option value="observe">只读演练采样 (observe · 仅记录可跳过请求，保守拉取)</option>
+            <option value="active">正式启用定向采集 (active · 按缺口源/变更季精准补抓)</option>
+          </select>
         </div>
       </div>
     </div>

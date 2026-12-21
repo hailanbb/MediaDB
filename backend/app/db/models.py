@@ -410,6 +410,7 @@ class IngestJobItem(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     source_origin: Mapped[str] = mapped_column(String(32), nullable=False, default="batch_import")
+    target_scope: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
     error_category: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     error_message: Mapped[str] = mapped_column(Text, nullable=False, default="")
     failed_seasons_by_source: Mapped[dict[str, list[int]]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
@@ -499,3 +500,44 @@ class SourceDailyUsage(Base):
     source: Mapped[str] = mapped_column(String(32), nullable=False)
     request_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class SourceUsageFlushBatch(Base):
+    """按源每日用量批量冲刷幂等防重记录（按实例启动标识 + 单调批次号去重）"""
+
+    __tablename__ = "source_usage_flush_batches"
+
+    batch_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow, index=True)
+
+
+class WorkRecheckGap(Base):
+    """
+    结构化未解决复核缺口台账（按作品 + 来源 + 资源种类 + 季号非空联合唯一）：
+    - 精确追踪每部作品每个未解决事项，彻底取代仅凭摘要关键词推断复核原因；
+    - 禁用源或无资格源置为 paused，不占活跃复核预算且绝不被误销账；
+    - 仅当对应来源和资源项真实执行并验证成功后才标记 resolved（记录 resolved_at）。
+    """
+
+    __tablename__ = "work_recheck_gaps"
+    __table_args__ = (
+        UniqueConstraint("work_id", "source", "resource_kind", "season_number", name="uq_work_recheck_gap_key"),
+        Index("idx_recheck_gaps_status_allowed", "status", "next_allowed_at"),
+        Index("idx_recheck_gaps_work_status", "work_id", "status"),
+        Index("idx_recheck_gaps_source_status", "source", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    work_id: Mapped[int] = mapped_column(ForeignKey("works.id", ondelete="CASCADE"), nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")  # tmdb|douban|neodb|bangumi|unknown
+    resource_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="work_meta")  # work_meta|season|subresources|mapping|episode_dispute|accepted_pending|legacy_unclassified
+    season_number: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=-1)  # -1 表示作品级，非空
+    reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open")  # open | paused | resolved
+    last_verified_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    next_allowed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)

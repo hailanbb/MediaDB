@@ -22,9 +22,10 @@ from app.db.session import get_engine, get_session_factory
 
 ALLOWED_SOURCES = ("tmdb", "douban", "bangumi", "neodb")
 LEGACY_SCHEMA_VERSION_01 = "20261220_01_p0_changelog_and_job_items"
-CURRENT_SCHEMA_VERSION = "20261220_02_r1_r2_r4_leases_and_heartbeats"
+LEGACY_SCHEMA_VERSION_02 = "20261220_02_r1_r2_r4_leases_and_heartbeats"
+CURRENT_SCHEMA_VERSION = "20261222_03_v126_gaps_scope_and_usage_batches"
 CURRENT_SCHEMA_DESCRIPTION = (
-    "无损结构升级：跨进程持久化系统补齐任务、领取代次与原子租约、播期精度、共享角色心跳与按源日预算表"
+    "无损结构升级：结构化复核缺口台账(work_recheck_gaps)、任务定向范围(target_scope)与按源用量批冲刷幂等防重表"
 )
 
 
@@ -110,6 +111,9 @@ def build_default_runtime_config() -> dict[str, Any]:
             "upcoming_interval_hours": 12,
             "trending_interval_hours": 12,
             "ended_refresh_days": 45,
+            "patrol_batch_limit": 50,
+            "targeted_ingest_mode": "observe",
+            "targeted_ingest_sample_percent": 100,
         },
         "fusion": {
             "short_drama_max_minutes": 20,
@@ -133,10 +137,13 @@ async def set_setting_value(session: AsyncSession, key: str, value: Any) -> Syst
     return row
 
 
-async def apply_rate_policies_from_db(session: AsyncSession) -> None:
+async def apply_rate_policies_from_db(session: AsyncSession) -> int:
     cfg = await get_setting_value(session, "sources_config")
+    rev_raw = await get_setting_value(session, "sources_config_revision")
+    revision = int(rev_raw.get("revision", 1)) if isinstance(rev_raw, dict) else 1
     if not isinstance(cfg, dict):
-        return
+        rate_circuit_manager.set_applied_sources_revision(revision)
+        return revision
     sources = cfg.get("sources", {})
     for source_name, scfg in sources.items():
         if source_name in ALLOWED_SOURCES and isinstance(scfg, dict):
@@ -146,6 +153,8 @@ async def apply_rate_policies_from_db(session: AsyncSession) -> None:
                 jitter_max_sec=scfg.get("jitter_max_sec"),
                 cooldown_seconds=scfg.get("cooldown_seconds"),
             )
+    rate_circuit_manager.set_applied_sources_revision(revision)
+    return revision
 
 
 async def _has_applied_schema_version(conn: Any, is_sqlite: bool, version: str) -> bool:
@@ -283,6 +292,7 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
             ("lease_generation", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),
             ("claimed_at", "DATETIME", "TIMESTAMPTZ"),
             ("source_origin", "VARCHAR(32) NOT NULL DEFAULT 'batch_import'", "VARCHAR(32) NOT NULL DEFAULT 'batch_import'"),
+            ("target_scope", "JSON NOT NULL DEFAULT '{}'", "JSONB NOT NULL DEFAULT '{}'::jsonb"),
         ],
         "work_change_log": [
             ("action", "VARCHAR(20) NOT NULL DEFAULT 'upsert'", "VARCHAR(20) NOT NULL DEFAULT 'upsert'"),

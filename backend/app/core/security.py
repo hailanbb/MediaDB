@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import secrets
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -121,39 +122,144 @@ def merge_sources_config_secrets(
     incoming: dict[str, Any],
     existing: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """合并数据源配置：留空或保持掩码时自动保留数据库既有密钥，仅在显式声明 clear_secrets 时清空"""
-    out = deepcopy(incoming or {})
-    prev = existing if isinstance(existing, dict) else {}
-    clear_set = {str(x).strip() for x in (out.pop("clear_secrets", None) or []) if str(x).strip()}
+    """
+    安全深度合并数据源配置：
+    - 保留未提交源及同源内未提交字段（彻底修复局部提交丢源/丢开关问题）；
+    - 密钥留空或保持掩码时保留数据库既有密钥，仅在显式声明 clear_secrets 时清空；
+    - 代理掩码保持原值。
+    """
+    prev = deepcopy(existing) if isinstance(existing, dict) else {}
+    inc = deepcopy(incoming or {})
+    clear_set = {str(x).strip() for x in (inc.pop("clear_secrets", None) or []) if str(x).strip()}
+    inc.pop("expected_revision", None)
+    inc.pop("revision", None)
 
-    if is_masked_proxy_url(out.get("global_proxy")) and "global_proxy" not in clear_set:
-        out["global_proxy"] = prev.get("global_proxy", "")
+    out = deepcopy(prev)
+    if "global_proxy" in inc:
+        gp = inc["global_proxy"]
+        if is_masked_proxy_url(gp) and "global_proxy" not in clear_set:
+            out["global_proxy"] = prev.get("global_proxy", "")
+        else:
+            out["global_proxy"] = str(gp or "").strip()
+    elif "global_proxy" not in out:
+        out["global_proxy"] = ""
 
     prev_sources = prev.get("sources") if isinstance(prev.get("sources"), dict) else {}
-    sources = out.get("sources")
-    if isinstance(sources, dict):
-        for src_name, src_cfg in sources.items():
-            if not isinstance(src_cfg, dict):
+    out_sources = deepcopy(prev_sources)
+    inc_sources = inc.get("sources")
+    if isinstance(inc_sources, dict):
+        for src_name, inc_src in inc_sources.items():
+            if not isinstance(inc_src, dict):
                 continue
             prev_src = prev_sources.get(src_name) if isinstance(prev_sources.get(src_name), dict) else {}
+            merged_src = deepcopy(prev_src)
+            for k, v in inc_src.items():
+                merged_src[k] = v
             for secret_key in ("api_key", "access_token", "cookie"):
-                src_cfg.pop(f"{secret_key}_configured", None)
-                clear_flag = bool(src_cfg.pop(f"{secret_key}_clear", False)) or (
+                merged_src.pop(f"{secret_key}_configured", None)
+                clear_flag = bool(merged_src.pop(f"{secret_key}_clear", False)) or (
                     f"sources.{src_name}.{secret_key}" in clear_set
                 )
-                if secret_key not in src_cfg:
+                if secret_key not in inc_src and not clear_flag:
+                    if secret_key in prev_src:
+                        merged_src[secret_key] = str(prev_src.get(secret_key) or "")
                     continue
-                new_val = str(src_cfg.get(secret_key) or "").strip()
+                new_val = str(merged_src.get(secret_key) or "").strip()
                 if clear_flag:
-                    src_cfg[secret_key] = ""
+                    merged_src[secret_key] = ""
                 elif not new_val or is_masked_secret(new_val):
-                    src_cfg[secret_key] = str(prev_src.get(secret_key) or "")
+                    merged_src[secret_key] = str(prev_src.get(secret_key) or "")
                 else:
-                    src_cfg[secret_key] = new_val
-            if "custom_proxy" in src_cfg:
-                if is_masked_proxy_url(src_cfg.get("custom_proxy")) and f"sources.{src_name}.custom_proxy" not in clear_set:
-                    src_cfg["custom_proxy"] = prev_src.get("custom_proxy", "")
+                    merged_src[secret_key] = new_val
+            if "custom_proxy" in inc_src:
+                if is_masked_proxy_url(merged_src.get("custom_proxy")) and f"sources.{src_name}.custom_proxy" not in clear_set:
+                    merged_src["custom_proxy"] = prev_src.get("custom_proxy", "")
+                else:
+                    merged_src["custom_proxy"] = str(merged_src.get("custom_proxy") or "").strip()
+            out_sources[src_name] = merged_src
+    out["sources"] = out_sources
     return out
+
+
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_ALLOWED_PROXY_MODES = frozenset({"direct", "global", "custom"})
+
+
+def _validate_proxy_url_str(val: Any, label: str) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    parts = urlsplit(s)
+    if (parts.scheme or "").lower() not in _ALLOWED_PROXY_SCHEMES or not parts.hostname:
+        raise ValueError(f"{label} 格式无效，必须以 http://、https:// 或 socks5:// 开头且包含主机名")
+    return s
+
+
+def validate_sources_config_payload(cfg: dict[str, Any], allowed_sources: tuple[str, ...] | list[str]) -> dict[str, Any]:
+    """提交数据库前严格校验四大数据源配置（速率、抖动、冷却、代理模式与地址均需合法有限值）"""
+    if not isinstance(cfg, dict):
+        raise ValueError("数据源配置必须为对象")
+    cfg["global_proxy"] = _validate_proxy_url_str(cfg.get("global_proxy", ""), "全局代理 global_proxy")
+    sources = cfg.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("sources 字段必须为对象")
+    allowed_set = set(allowed_sources)
+    for src_name, scfg in list(sources.items()):
+        if src_name not in allowed_set:
+            continue
+        if not isinstance(scfg, dict):
+            raise ValueError(f"数据源 {src_name} 配置必须为对象")
+        if "enabled" in scfg:
+            scfg["enabled"] = bool(scfg["enabled"])
+        if "proxy_mode" in scfg:
+            pm = str(scfg.get("proxy_mode") or "").strip().lower()
+            if pm not in _ALLOWED_PROXY_MODES:
+                raise ValueError(f"{src_name}.proxy_mode 必须为 direct / global / custom")
+            scfg["proxy_mode"] = pm
+        if "custom_proxy" in scfg:
+            scfg["custom_proxy"] = _validate_proxy_url_str(scfg.get("custom_proxy", ""), f"{src_name}.custom_proxy")
+        if scfg.get("proxy_mode") == "custom" and not str(scfg.get("custom_proxy") or "").strip():
+            raise ValueError(f"{src_name} 选择专属代理模式 (custom) 时，custom_proxy 不能为空")
+        if "base_url" in scfg and str(scfg.get("base_url") or "").strip():
+            bu = str(scfg.get("base_url")).strip()
+            bparts = urlsplit(bu)
+            if (bparts.scheme or "").lower() not in ("http", "https") or not bparts.hostname:
+                raise ValueError(f"{src_name}.base_url 必须为合法 http(s) 地址")
+            scfg["base_url"] = bu.rstrip("/")
+        if "rate_per_sec" in scfg and scfg["rate_per_sec"] is not None:
+            raw_r = scfg["rate_per_sec"]
+            if isinstance(raw_r, bool):
+                raise ValueError(f"{src_name}.rate_per_sec 必须为正数")
+            try:
+                r = float(raw_r)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{src_name}.rate_per_sec 必须为有效数字") from exc
+            if not math.isfinite(r) or r < 0.05 or r > 100.0:
+                raise ValueError(f"{src_name}.rate_per_sec 必须在 0.05 ~ 100.0 之间")
+            scfg["rate_per_sec"] = round(r, 4)
+        if "jitter_max_sec" in scfg and scfg["jitter_max_sec"] is not None:
+            raw_j = scfg["jitter_max_sec"]
+            if isinstance(raw_j, bool):
+                raise ValueError(f"{src_name}.jitter_max_sec 必须为非负数")
+            try:
+                j = float(raw_j)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{src_name}.jitter_max_sec 必须为有效数字") from exc
+            if not math.isfinite(j) or j < 0.0 or j > 60.0:
+                raise ValueError(f"{src_name}.jitter_max_sec 必须在 0 ~ 60 秒之间")
+            scfg["jitter_max_sec"] = round(j, 4)
+        if "cooldown_seconds" in scfg and scfg["cooldown_seconds"] is not None:
+            raw_c = scfg["cooldown_seconds"]
+            if isinstance(raw_c, bool):
+                raise ValueError(f"{src_name}.cooldown_seconds 必须为整数")
+            try:
+                c = int(raw_c)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{src_name}.cooldown_seconds 必须为整数") from exc
+            if c < 10 or c > 86400:
+                raise ValueError(f"{src_name}.cooldown_seconds 必须在 10 ~ 86400 秒之间")
+            scfg["cooldown_seconds"] = c
+    return cfg
 
 
 def mask_runtime_config(cfg: dict[str, Any]) -> dict[str, Any]:

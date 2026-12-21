@@ -5,7 +5,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import IntEnum
+import logging
+import time
 from typing import Any, Awaitable, Callable
+
+from app.core.log_archiver import redact_sensitive_text, sanitize_exception_message
+
+logger = logging.getLogger("mediadb.queue")
 
 
 class TaskPriority(IntEnum):
@@ -41,6 +47,9 @@ class PriorityTaskQueue:
         self._running = False
         self._stats = {"enqueued": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0, "backpressure_skipped": 0}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=60)
+        self._partial_window_counts: dict[str, int] = {}
+        self._partial_window_samples: list[str] = []
+        self._last_partial_summary_at: float = time.monotonic()
 
     def register_handler(self, task_type: str, handler: TaskHandler) -> None:
         self._handlers[task_type] = handler
@@ -131,6 +140,7 @@ class PriorityTaskQueue:
                 result = await handler(task)
                 if isinstance(result, dict) and result.get("ok") is False:
                     self._stats["failed"] += 1
+                    err_clean = redact_sensitive_text(str(result.get("error") or "task returned ok=false"))[:400]
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
@@ -138,9 +148,16 @@ class PriorityTaskQueue:
                         "status": "failed",
                         "started_at": started_at,
                         "finished_at": datetime.now(timezone.utc).isoformat(),
-                        "error": str(result.get("error") or "task returned ok=false")[:400],
+                        "error": err_clean,
                         "detail": result,
                     })
+                    logger.warning(
+                        "Worker 任务失败: worker=%s key=%s category=%s err=%s",
+                        worker_name,
+                        task.dedup_key,
+                        result.get("error_category") or "-",
+                        err_clean[:240],
+                    )
                 elif isinstance(result, dict) and result.get("partial") is True:
                     self._stats["completed"] += 1
                     self._stats["partial"] += 1
@@ -153,6 +170,21 @@ class PriorityTaskQueue:
                         "finished_at": datetime.now(timezone.utc).isoformat(),
                         "detail": result,
                     })
+                    cat = str(result.get("error_category") or "partial_source")
+                    self._partial_window_counts[cat] = self._partial_window_counts.get(cat, 0) + 1
+                    if len(self._partial_window_samples) < 3:
+                        self._partial_window_samples.append(f"{task.dedup_key}({cat})")
+                    now_m = time.monotonic()
+                    total_p = sum(self._partial_window_counts.values())
+                    if total_p >= 25 or (total_p > 0 and (now_m - self._last_partial_summary_at) >= 300.0):
+                        logger.warning(
+                            "Worker 部分完成分组摘要: counts=%s samples=%s",
+                            dict(self._partial_window_counts),
+                            list(self._partial_window_samples),
+                        )
+                        self._partial_window_counts.clear()
+                        self._partial_window_samples.clear()
+                        self._last_partial_summary_at = now_m
                 else:
                     self._stats["completed"] += 1
                     self._recent_events.appendleft({
@@ -168,6 +200,7 @@ class PriorityTaskQueue:
                 break
             except Exception as exc:
                 self._stats["failed"] += 1
+                err_clean = sanitize_exception_message(exc, max_len=400)
                 self._recent_events.appendleft({
                     "worker": worker_name,
                     "task_type": task.task_type,
@@ -175,8 +208,9 @@ class PriorityTaskQueue:
                     "status": "failed",
                     "started_at": started_at,
                     "finished_at": datetime.now(timezone.utc).isoformat(),
-                    "error": str(exc)[:400],
+                    "error": err_clean,
                 })
+                logger.error("Worker 任务抛出未捕获异常: worker=%s key=%s err=%s", worker_name, task.dedup_key, err_clean)
             finally:
                 self._in_flight.discard(task.dedup_key)
                 queue.task_done()

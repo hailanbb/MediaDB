@@ -1,14 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
-import random
-import time
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import logging
+import random
+import secrets
+import time
 from typing import Any
 import weakref
 
-from app.core.log_archiver import redact_sensitive_text
+from app.core.cache import cache
+from app.core.config import get_settings
+from app.core.log_archiver import redact_sensitive_text, sanitize_exception_message
+from app.core.usage_buffer import usage_buffer
+
+logger = logging.getLogger("mediadb.limiter")
 
 
 @dataclass
@@ -18,6 +26,20 @@ class SourceRuntimePolicy:
     jitter_max_sec: float = 0.0
     failure_threshold: int = 5
     cooldown_seconds: int = 300
+    half_open_probe_timeout_sec: float = 45.0
+
+
+@dataclass
+class AcquireLease:
+    """受代次与探测令牌保护的请求放行租约：确保取消/异常路径绝不泄漏半开探测锁"""
+
+    source: str
+    operation: str
+    generation: int
+    is_probe: bool = False
+    probe_token: str = ""
+    token_wait_ms: float = 0.0
+    settled: bool = False
 
 
 @dataclass
@@ -38,16 +60,30 @@ class _BucketState:
         return lock
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 1)
+    idx = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = idx - lo
+    val = sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+    return round(val, 1)
+
+
 @dataclass
 class _WindowRing:
-    """固定 300 秒环形时间窗：记录每秒实际发送请求数、完成样本数与响应耗时累加"""
+    """固定 300 秒环形时间窗：记录发送量与仅成功业务样本的耗时总和及分位数"""
 
     size: int = 300
     _slots: list[list[float]] = field(init=False, repr=False)
+    _success_samples: deque[tuple[int, float]] = field(default_factory=lambda: deque(maxlen=500), repr=False)
 
     def __post_init__(self) -> None:
-        # 每槽格式: [epoch_sec, sent_count, completed_count, latency_sum_ms]
-        self._slots = [[0.0, 0.0, 0.0, 0.0] for _ in range(self.size)]
+        # 每槽格式: [epoch_sec, sent_count, completed_ok_count, latency_sum_ms, error_count]
+        self._slots = [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(self.size)]
 
     def _slot(self, now_sec: int) -> list[float]:
         slot = self._slots[now_sec % self.size]
@@ -56,25 +92,32 @@ class _WindowRing:
             slot[1] = 0.0
             slot[2] = 0.0
             slot[3] = 0.0
+            slot[4] = 0.0
         return slot
 
     def record_send(self, now_sec: int | None = None) -> None:
         sec = int(time.time()) if now_sec is None else int(now_sec)
         self._slot(sec)[1] += 1.0
 
-    def record_complete(self, latency_ms: float, now_sec: int | None = None) -> None:
+    def record_complete(self, latency_ms: float, *, ok: bool = True, now_sec: int | None = None) -> None:
         sec = int(time.time()) if now_sec is None else int(now_sec)
         slot = self._slot(sec)
-        slot[2] += 1.0
-        slot[3] += max(0.0, float(latency_ms))
+        val = max(0.0, float(latency_ms))
+        if ok:
+            slot[2] += 1.0
+            slot[3] += val
+            self._success_samples.append((sec, val))
+        else:
+            slot[4] += 1.0
 
     def summarize(self, now_sec: int | None = None) -> dict[str, Any]:
         sec = int(time.time()) if now_sec is None else int(now_sec)
         sent_1m = 0
         sent_5m = 0
         completed_5m = 0
+        errors_5m = 0
         latency_sum_5m = 0.0
-        for ts_f, s_cnt, c_cnt, lat_sum in self._slots:
+        for ts_f, s_cnt, c_cnt, lat_sum, err_cnt in self._slots:
             ts = int(ts_f)
             if ts <= 0:
                 continue
@@ -83,19 +126,29 @@ class _WindowRing:
                 sent_5m += int(s_cnt)
                 completed_5m += int(c_cnt)
                 latency_sum_5m += float(lat_sum)
+                errors_5m += int(err_cnt)
                 if age < 60:
                     sent_1m += int(s_cnt)
+        # 剔除超出 300s 的成功样本用于 P50/P95 计算
+        while self._success_samples and (sec - self._success_samples[0][0]) >= 300:
+            self._success_samples.popleft()
+        recent_lats = sorted(lat for ts, lat in self._success_samples if 0 <= (sec - ts) < 300)
         avg_lat = round(latency_sum_5m / completed_5m, 1) if completed_5m > 0 else None
+        p50_lat = _percentile(recent_lats, 50.0)
+        p95_lat = _percentile(recent_lats, 95.0)
         return {
             "sent_1m": sent_1m,
             "sent_5m": sent_5m,
             "completed_5m": completed_5m,
+            "errors_5m": errors_5m,
             "latency_sum_5m": round(latency_sum_5m, 2),
             "actual_rps_1m": round(sent_1m / 60.0, 3),
             "actual_rpm_1m": round(float(sent_1m), 1),
             "actual_rps_5m": round(sent_5m / 300.0, 3),
             "actual_rpm_5m": round(sent_5m / 5.0, 1),
             "avg_latency_ms": avg_lat,
+            "p50_latency_ms_5m": p50_lat,
+            "p95_latency_ms_5m": p95_lat,
         }
 
 
@@ -104,19 +157,35 @@ class _CircuitState:
     status: str = "closed"  # closed | open | half_open
     consecutive_failures: int = 0
     opened_at: float | None = None
+    opened_until_epoch: float = 0.0
+    operation_cooldowns: dict[str, float] = field(default_factory=dict)
     last_error: str = ""
+    # 全生命周期分离计数
+    queued_count: int = 0
+    admitted_count: int = 0
+    sent_count: int = 0
+    completed_count: int = 0
+    rejected_count: int = 0
+    redirect_hops_count: int = 0
+    retries_count: int = 0
+    # 历史兼容总计数
     total_requests: int = 0
     total_failures: int = 0
     cooldown_triggers: int = 0
     generation: int = 0
     half_open_probe_in_flight: bool = False
+    half_open_probe_started_at: float | None = None
+    half_open_probe_token: str = ""
     blocked_skips: int = 0
+    # 严格分离原始状态码与业务风控拦截
     http_403_418_count: int = 0
+    risk_block_count: int = 0
     http_429_count: int = 0
     timeout_count: int = 0
     last_risk_error: str = ""
     last_risk_at: str | None = None
     channel_stats: dict[str, int] = field(default_factory=dict)
+    operation_stats: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 DEFAULT_POLICIES: dict[str, SourceRuntimePolicy] = {
@@ -128,15 +197,35 @@ DEFAULT_POLICIES: dict[str, SourceRuntimePolicy] = {
 
 
 class CircuitOpenError(RuntimeError):
-    def __init__(self, source: str, retry_after: int, reason: str = "") -> None:
+    def __init__(
+        self,
+        source: str,
+        retry_after: int,
+        reason: str = "",
+        *,
+        operation: str = "",
+        retry_after_at: datetime | None = None,
+    ) -> None:
         self.source = source
-        self.retry_after = retry_after
-        self.reason = reason
-        super().__init__(f"数据源 {source} 处于熔断保护中（剩余 {retry_after}s）：{reason}")
+        self.retry_after = max(1, int(retry_after))
+        self.reason = redact_sensitive_text(reason or "")
+        self.operation = operation
+        self.retry_after_at = retry_after_at or datetime.fromtimestamp(
+            time.time() + self.retry_after, tz=timezone.utc
+        )
+        op_tag = f"/{operation}" if operation else ""
+        super().__init__(f"数据源 {source}{op_tag} 处于冷却/熔断保护中（剩余 {self.retry_after}s）：{self.reason}")
 
 
 class SourceRateAndCircuitManager:
-    """按数据源隔离的异步令牌桶限流器 + 风控熔断保护器"""
+    """
+    按数据源隔离的异步令牌桶限流器 + 风控熔断保护器：
+    - 受代次和令牌保护的半开单探测（支持取消自动释放与超时过期自动回收）；
+    - 支持 source + operation 级 Retry-After 截止时间，绝不早于上游允许时刻发送；
+    - 严格区分原始 403/418 状态码、业务风控拦截、429 与保护跳过数；
+    - 支持基于 Redis 的跨进程共享冷却截止时间与半开单探测协调；
+    - 独立统计图片 CDN 请求与占位图过滤。
+    """
 
     def __init__(self) -> None:
         self._policies: dict[str, SourceRuntimePolicy] = {k: SourceRuntimePolicy(**vars(v)) for k, v in DEFAULT_POLICIES.items()}
@@ -146,7 +235,23 @@ class SourceRateAndCircuitManager:
         }
         self._circuits: dict[str, _CircuitState] = {k: _CircuitState() for k in self._policies}
         self._windows: dict[str, _WindowRing] = {k: _WindowRing() for k in self._policies}
+        self._image_host_stats: dict[str, dict[str, int]] = {}
         self._policy_version: int = 1
+        self._applied_sources_revision: int = 1
+        self._policy_sync_error: str = ""
+        self._coordination_degraded: bool = False
+        self._shared_sync_cache: dict[str, float] = {}
+
+    def set_applied_sources_revision(self, revision: int, sync_error: str = "") -> None:
+        self._applied_sources_revision = max(1, int(revision or 1))
+        self._policy_sync_error = redact_sensitive_text(sync_error or "")[:240]
+
+    def get_applied_sources_revision(self) -> tuple[int, str]:
+        return self._applied_sources_revision, self._policy_sync_error
+
+    @property
+    def coordination_degraded(self) -> bool:
+        return self._coordination_degraded
 
     def update_policy(
         self,
@@ -176,36 +281,322 @@ class SourceRateAndCircuitManager:
         self._circuits.setdefault(source, _CircuitState())
         self._windows.setdefault(source, _WindowRing())
 
-    def check_circuit(self, source: str, *, count_skip: bool = True, claim_probe: bool = False) -> int:
+    def _expire_stale_probe(self, source: str, circuit: _CircuitState, policy: SourceRuntimePolicy) -> None:
+        if (
+            circuit.half_open_probe_in_flight
+            and circuit.half_open_probe_started_at is not None
+            and (time.monotonic() - circuit.half_open_probe_started_at) >= policy.half_open_probe_timeout_sec
+        ):
+            logger.warning(
+                "半开探测租约超时自动回收: source=%s gen=%d timeout=%.1fs",
+                source,
+                circuit.generation,
+                policy.half_open_probe_timeout_sec,
+            )
+            circuit.half_open_probe_in_flight = False
+            circuit.half_open_probe_started_at = None
+            circuit.half_open_probe_token = ""
+
+    def record_operation_cooldown(
+        self,
+        source: str,
+        operation: str,
+        retry_after_at: datetime,
+        *,
+        reason: str = "",
+        also_protect_source: bool = False,
+    ) -> None:
+        """记录 source + operation 级上游显式冷却截止时间（遵循 RFC 9110 Retry-After）"""
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        utc_dt = retry_after_at.replace(tzinfo=timezone.utc) if retry_after_at.tzinfo is None else retry_after_at.astimezone(timezone.utc)
+        until_epoch = utc_dt.timestamp()
+        op_key = (operation or "").strip()
+        if op_key:
+            prev = circuit.operation_cooldowns.get(op_key, 0.0)
+            if until_epoch > prev:
+                circuit.operation_cooldowns[op_key] = until_epoch
+        if also_protect_source and until_epoch > circuit.opened_until_epoch:
+            circuit.opened_until_epoch = until_epoch
+            if circuit.status != "open":
+                circuit.status = "open"
+                circuit.opened_at = time.monotonic()
+                circuit.cooldown_triggers += 1
+                circuit.generation += 1
+            if reason:
+                circuit.last_error = redact_sensitive_text(reason)[:300]
+        self._schedule_shared_cooldown_publish(source, circuit, op_key=op_key, until_epoch=until_epoch, reason=reason)
+
+    def get_source_cooldown_until(self, source: str, *, operation: str = "") -> datetime | None:
+        """返回指定源（及可选操作）当前冷却截止 UTC 时刻；未冷却返回 None"""
         policy = self._policies.setdefault(source, SourceRuntimePolicy())
         circuit = self._circuits.setdefault(source, _CircuitState())
-        if circuit.status == "open" and circuit.opened_at is not None:
-            elapsed = time.monotonic() - circuit.opened_at
-            if elapsed >= policy.cooldown_seconds:
+        now_epoch = time.time()
+        candidates: list[float] = []
+        if circuit.status == "open":
+            if circuit.opened_until_epoch > now_epoch:
+                candidates.append(circuit.opened_until_epoch)
+            elif circuit.opened_at is not None:
+                rem = policy.cooldown_seconds - (time.monotonic() - circuit.opened_at)
+                if rem > 0:
+                    candidates.append(now_epoch + rem)
+        op_key = (operation or "").strip()
+        if op_key:
+            op_until = circuit.operation_cooldowns.get(op_key, 0.0)
+            if op_until > now_epoch:
+                candidates.append(op_until)
+        if not candidates:
+            return None
+        return datetime.fromtimestamp(max(candidates), tz=timezone.utc)
+
+    def is_source_blocked_or_cooling(self, source: str, *, operation: str = "") -> bool:
+        return self.get_source_cooldown_until(source, operation=operation) is not None
+
+    def _schedule_shared_cooldown_publish(
+        self,
+        source: str,
+        circuit: _CircuitState,
+        *,
+        op_key: str = "",
+        until_epoch: float = 0.0,
+        reason: str = "",
+    ) -> None:
+        if not (get_settings().redis_url or "").strip():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                self._publish_shared_cooldown(
+                    source,
+                    source_until=circuit.opened_until_epoch,
+                    op_key=op_key,
+                    op_until=until_epoch,
+                    reason=reason or circuit.last_error,
+                )
+            )
+        except RuntimeError:
+            pass
+
+    async def _publish_shared_cooldown(
+        self,
+        source: str,
+        *,
+        source_until: float,
+        op_key: str = "",
+        op_until: float = 0.0,
+        reason: str = "",
+    ) -> None:
+        client = cache._get_redis_client()
+        if client is None:
+            return
+        now_epoch = time.time()
+        try:
+            if source_until > now_epoch:
+                ttl = max(5, int(source_until - now_epoch) + 5)
+                await client.set(f"mediadb:cooldown:src:{source}", f"{source_until:.3f}|{redact_sensitive_text(reason)[:200]}", ex=ttl)
+            if op_key and op_until > now_epoch:
+                ttl = max(5, int(op_until - now_epoch) + 5)
+                await client.set(f"mediadb:cooldown:op:{source}:{op_key}", f"{op_until:.3f}|{redact_sensitive_text(reason)[:200]}", ex=ttl)
+            self._coordination_degraded = False
+        except Exception:
+            self._coordination_degraded = True
+
+    async def sync_shared_cooldown(self, source: str, *, operation: str = "", force: bool = False) -> None:
+        """从 Redis 拉取跨进程共享冷却截止时间（按 1 秒短节流，避免频繁 RTT）"""
+        if not (get_settings().redis_url or "").strip():
+            return
+        cache_k = f"{source}:{operation}"
+        now_m = time.monotonic()
+        if not force and (now_m - self._shared_sync_cache.get(cache_k, 0.0)) < 1.0:
+            return
+        self._shared_sync_cache[cache_k] = now_m
+        client = cache._get_redis_client()
+        if client is None:
+            self._coordination_degraded = True
+            return
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        now_epoch = time.time()
+        try:
+            raw_src = await client.get(f"mediadb:cooldown:src:{source}")
+            if raw_src:
+                sval = raw_src.decode("utf-8", errors="ignore") if isinstance(raw_src, (bytes, bytearray)) else str(raw_src)
+                parts = sval.split("|", 1)
+                rem_until = float(parts[0])
+                if rem_until > now_epoch and rem_until > circuit.opened_until_epoch:
+                    circuit.opened_until_epoch = rem_until
+                    circuit.status = "open"
+                    circuit.opened_at = time.monotonic()
+                    if len(parts) > 1 and parts[1]:
+                        circuit.last_error = parts[1][:300]
+            if operation:
+                raw_op = await client.get(f"mediadb:cooldown:op:{source}:{operation}")
+                if raw_op:
+                    oval = raw_op.decode("utf-8", errors="ignore") if isinstance(raw_op, (bytes, bytearray)) else str(raw_op)
+                    op_parts = oval.split("|", 1)
+                    op_until = float(op_parts[0])
+                    if op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
+                        circuit.operation_cooldowns[operation] = op_until
+            self._coordination_degraded = False
+        except Exception:
+            self._coordination_degraded = True
+
+    async def _try_claim_shared_probe(self, source: str, token: str, ttl_sec: int) -> bool:
+        if not (get_settings().redis_url or "").strip():
+            return True
+        client = cache._get_redis_client()
+        if client is None:
+            self._coordination_degraded = True
+            return True
+        try:
+            got = bool(await client.set(f"mediadb:probe:{source}", token, nx=True, ex=max(10, int(ttl_sec))))
+            self._coordination_degraded = False
+            return got
+        except Exception:
+            self._coordination_degraded = True
+            return True
+
+    def _schedule_release_shared_probe(self, source: str, token: str) -> None:
+        if not token or not (get_settings().redis_url or "").strip():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._release_shared_probe(source, token))
+        except RuntimeError:
+            pass
+
+    async def _release_shared_probe(self, source: str, token: str) -> None:
+        client = cache._get_redis_client()
+        if client is None or not token:
+            return
+        try:
+            lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+            await client.eval(lua, 1, f"mediadb:probe:{source}", token)
+        except Exception:
+            pass
+
+    def _check_circuit_detail(
+        self,
+        source: str,
+        *,
+        operation: str = "",
+        count_skip: bool = True,
+        claim_probe: bool = False,
+    ) -> tuple[int, bool, str]:
+        """内部校验源级熔断、操作级 Retry-After 冷却与半开单探测占位，返回 (generation, is_probe, probe_token)"""
+        policy = self._policies.setdefault(source, SourceRuntimePolicy())
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        now_m = time.monotonic()
+        now_epoch = time.time()
+
+        # 1. 先检查源级熔断（兼顾本地 opened_at 与显式上游/跨进程 opened_until_epoch）
+        if circuit.status == "open":
+            rem_candidates: list[float] = []
+            if circuit.opened_at is not None:
+                rem_candidates.append(policy.cooldown_seconds - (now_m - circuit.opened_at))
+            if circuit.opened_until_epoch > 0:
+                rem_candidates.append(circuit.opened_until_epoch - now_epoch)
+            rem_sec = max(rem_candidates) if rem_candidates else 0.0
+            if rem_sec <= 0:
                 circuit.status = "half_open"
+                circuit.opened_until_epoch = 0.0
                 circuit.half_open_probe_in_flight = False
+                circuit.half_open_probe_started_at = None
+                circuit.half_open_probe_token = ""
             else:
                 if count_skip:
                     circuit.blocked_skips += 1
-                remaining = max(1, int(policy.cooldown_seconds - elapsed))
-                raise CircuitOpenError(source, remaining, circuit.last_error)
+                    circuit.rejected_count += 1
+                until_dt = datetime.fromtimestamp(now_epoch + rem_sec, tz=timezone.utc)
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(rem_sec + 0.999)),
+                    circuit.last_error,
+                    operation=operation,
+                    retry_after_at=until_dt,
+                )
+
+        # 2. 再检查 operation 级上游 Retry-After 冷却（不早于上游允许时刻发送）
+        op_key = (operation or "").strip()
+        if op_key:
+            op_until = circuit.operation_cooldowns.get(op_key, 0.0)
+            if op_until > now_epoch:
+                rem_op = op_until - now_epoch
+                if count_skip:
+                    circuit.blocked_skips += 1
+                    circuit.rejected_count += 1
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(rem_op + 0.999)),
+                    f"上游要求退避等待 (operation={op_key})",
+                    operation=op_key,
+                    retry_after_at=datetime.fromtimestamp(op_until, tz=timezone.utc),
+                )
+            elif op_key in circuit.operation_cooldowns:
+                circuit.operation_cooldowns.pop(op_key, None)
+
+        # 3. 半开单探测校验（含过期自动回收）
+        is_probe = False
+        probe_token = ""
         if circuit.status == "half_open":
+            self._expire_stale_probe(source, circuit, policy)
             if circuit.half_open_probe_in_flight:
                 if count_skip:
                     circuit.blocked_skips += 1
-                raise CircuitOpenError(source, 5, circuit.last_error or "半开探测进行中，暂缓并发放行")
+                    circuit.rejected_count += 1
+                raise CircuitOpenError(
+                    source,
+                    5,
+                    circuit.last_error or "半开探测进行中，暂缓并发放行",
+                    operation=op_key,
+                )
             if claim_probe:
+                probe_token = secrets.token_hex(8)
                 circuit.half_open_probe_in_flight = True
-        return circuit.generation
+                circuit.half_open_probe_started_at = now_m
+                circuit.half_open_probe_token = probe_token
+                is_probe = True
 
-    async def acquire(self, source: str) -> int:
-        # 发送前初检：已熔断时直接快速失败，不消耗令牌也不计入已发送请求
-        self.check_circuit(source, count_skip=True, claim_probe=False)
+        return circuit.generation, is_probe, probe_token
+
+    def check_circuit(
+        self,
+        source: str,
+        *,
+        operation: str = "",
+        count_skip: bool = True,
+        claim_probe: bool = False,
+    ) -> int:
+        """公共兼容入口：校验熔断与冷却并返回当前代次整数"""
+        gen, _, _ = self._check_circuit_detail(
+            source,
+            operation=operation,
+            count_skip=count_skip,
+            claim_probe=claim_probe,
+        )
+        return gen
+
+    async def acquire_lease(
+        self,
+        source: str,
+        *,
+        operation: str = "",
+        is_redirect_hop: bool = False,
+        is_retry: bool = False,
+    ) -> AcquireLease:
+        """
+        申请一次受代次与取消保护的放行租约：
+        - 任意 await 点发生 CancelledError 或异常均立即释放半开探测资格；
+        - 按事件发生时刻北京时间入桶 usage_buffer（无同步 DB 写锁阻塞）。
+        """
+        await self.sync_shared_cooldown(source, operation=operation)
+        self.check_circuit(source, operation=operation, count_skip=True, claim_probe=False)
+
         policy = self._policies.setdefault(source, SourceRuntimePolicy())
         bucket = self._buckets.setdefault(source, _BucketState(tokens=policy.burst, last_refill=time.monotonic()))
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
 
+        circuit.queued_count += 1
+        t_wait_start = time.perf_counter()
         wait_sec = 0.0
         async with bucket.get_lock():
             now = time.monotonic()
@@ -224,30 +615,110 @@ class SourceRateAndCircuitManager:
         if wait_sec > 0:
             await asyncio.sleep(wait_sec)
 
-        # 等待结束后、实际发送前二次复查熔断态与代次（半开仅放行单个受控探测）
-        gen = self.check_circuit(source, count_skip=True, claim_probe=True)
+        token_wait_ms = round((time.perf_counter() - t_wait_start) * 1000.0, 2)
 
-        circuit.total_requests += 1
-        window.record_send()
-        # 在实际放行请求处记录跨进程共享按源每日计数（用于多实例统一预算核算）
+        # 等待完成后再次同步共享冷却并原子占半开探测资格
+        await self.sync_shared_cooldown(source, operation=operation)
+        gen, is_probe, probe_token = self._check_circuit_detail(source, operation=operation, count_skip=True, claim_probe=True)
+        lease = AcquireLease(
+            source=source,
+            operation=operation,
+            generation=gen,
+            is_probe=is_probe,
+            probe_token=probe_token,
+            token_wait_ms=token_wait_ms,
+        )
         try:
-            from app.core.cluster_state import increment_source_daily_usage
+            if is_probe:
+                got_shared = await self._try_claim_shared_probe(
+                    source, probe_token, int(policy.half_open_probe_timeout_sec)
+                )
+                if not got_shared:
+                    self.release_probe(source, generation=gen, probe_token=probe_token)
+                    circuit.blocked_skips += 1
+                    circuit.rejected_count += 1
+                    raise CircuitOpenError(source, 5, "跨进程半开探测进行中，暂缓并发放行", operation=operation)
 
-            await increment_source_daily_usage(source, 1)
-        except Exception:
-            pass
-        return gen
+            circuit.admitted_count += 1
+            circuit.sent_count += 1
+            circuit.total_requests += 1
+            if is_redirect_hop:
+                circuit.redirect_hops_count += 1
+            if is_retry:
+                circuit.retries_count += 1
+            if operation:
+                op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+                op_st["sent"] += 1
+            window.record_send()
+            # 异步批量冲刷按源每日用量（按事件发生北京时间分桶，零同步 WAL 提交阻塞）
+            usage_buffer.record_source_request(source, 1)
+            return lease
+        except BaseException:
+            # 关键边界：任何异常或 CancelledError 都立刻按代次/令牌释放半开探测资格
+            if is_probe:
+                self.release_probe(source, generation=gen, probe_token=probe_token)
+            raise
 
-    def release_probe(self, source: str, generation: int | None = None) -> None:
+    async def acquire(self, source: str, *, operation: str = "") -> int:
+        """向后兼容入口：返回当前代次整数"""
+        lease = await self.acquire_lease(source, operation=operation)
+        return lease.generation
+
+    def release_probe(
+        self,
+        source: str,
+        generation: int | None = None,
+        *,
+        probe_token: str | None = None,
+        lease: AcquireLease | None = None,
+    ) -> None:
+        if lease is not None:
+            if lease.settled:
+                return
+            source = lease.source
+            generation = lease.generation
+            probe_token = lease.probe_token or probe_token
+            lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
-        if circuit.status == "half_open" and (generation is None or generation == circuit.generation):
+        token_matches = (not probe_token) or (not circuit.half_open_probe_token) or (circuit.half_open_probe_token == probe_token)
+        gen_matches = generation is None or generation == circuit.generation
+        if circuit.status == "half_open" and gen_matches and token_matches:
+            rel_tok = circuit.half_open_probe_token or (probe_token or "")
             circuit.half_open_probe_in_flight = False
+            circuit.half_open_probe_started_at = None
+            circuit.half_open_probe_token = ""
+            if rel_tok:
+                self._schedule_release_shared_probe(source, rel_tok)
 
     def record_channel_hit(self, source: str, channel: str) -> None:
         if not channel:
             return
         circuit = self._circuits.setdefault(source, _CircuitState())
         circuit.channel_stats[channel] = int(circuit.channel_stats.get(channel, 0)) + 1
+
+    def record_image_request(
+        self,
+        host: str,
+        *,
+        ok: bool = True,
+        status_code: int | None = None,
+        is_placeholder: bool = False,
+    ) -> None:
+        """独立登记图片 CDN 请求与占位图过滤统计（不与业务 API 通道混算）"""
+        h = (host or "unknown").strip().lower()[:64]
+        bucket = self._image_host_stats.setdefault(
+            h, {"requests": 0, "ok": 0, "failed": 0, "placeholder_skipped": 0, "http_429_or_403": 0}
+        )
+        if is_placeholder:
+            bucket["placeholder_skipped"] += 1
+            return
+        bucket["requests"] += 1
+        if ok:
+            bucket["ok"] += 1
+        else:
+            bucket["failed"] += 1
+            if status_code in (403, 418, 429):
+                bucket["http_429_or_403"] += 1
 
     def record_success(
         self,
@@ -257,28 +728,45 @@ class SourceRateAndCircuitManager:
         latency_ms: float | None = None,
         is_404: bool = False,
         channel: str | None = None,
+        operation: str = "",
+        lease: AcquireLease | None = None,
     ) -> None:
+        if lease is not None:
+            source = lease.source
+            generation = lease.generation if generation is None else generation
+            operation = operation or lease.operation
+            lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
+        circuit.completed_count += 1
         if latency_ms is not None:
-            window.record_complete(latency_ms)
+            window.record_complete(latency_ms, ok=True)
         if channel:
             circuit.channel_stats[channel] = int(circuit.channel_stats.get(channel, 0)) + 1
+        if operation:
+            op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+            op_st["ok"] += 1
 
-        # 熔断打开后，任何迟到成功响应或旧代次响应均不得直接关闭熔断
         if circuit.status == "open":
             return
         if generation is not None and generation != circuit.generation:
             return
 
         if circuit.status == "half_open":
+            rel_tok = circuit.half_open_probe_token
             circuit.consecutive_failures = 0
             circuit.status = "closed"
             circuit.opened_at = None
+            circuit.opened_until_epoch = 0.0
             circuit.half_open_probe_in_flight = False
+            circuit.half_open_probe_started_at = None
+            circuit.half_open_probe_token = ""
             circuit.generation += 1
             if not is_404:
                 circuit.last_error = ""
+            if rel_tok:
+                self._schedule_release_shared_probe(source, rel_tok)
+            logger.warning("熔断器半开探测成功并恢复正常: source=%s operation=%s", source, operation or "-")
             return
 
         circuit.consecutive_failures = 0
@@ -296,26 +784,50 @@ class SourceRateAndCircuitManager:
         is_risk_block: bool = False,
         is_timeout: bool = False,
         latency_ms: float | None = None,
+        operation: str = "",
+        retry_after_at: datetime | None = None,
+        lease: AcquireLease | None = None,
     ) -> None:
+        if lease is not None:
+            source = lease.source
+            generation = lease.generation if generation is None else generation
+            operation = operation or lease.operation
+            lease.settled = True
         policy = self._policies.setdefault(source, SourceRuntimePolicy())
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
         if latency_ms is not None:
-            window.record_complete(latency_ms)
+            # 异常/超时不混入成功延迟均值与 P50/P95
+            window.record_complete(latency_ms, ok=False)
 
         safe_err = redact_sensitive_text(str(error or ""))[:300]
         circuit.total_failures += 1
-        if is_risk_block or status_code in (403, 418):
+        # 严格分离：http_403_418_count 仅记真实 403/418 状态码；risk_block_count 记业务风控拦截（含 200 跳转校验页）
+        if status_code in (403, 418):
             circuit.http_403_418_count += 1
-        elif status_code == 429:
+        if is_risk_block:
+            circuit.risk_block_count += 1
+        if status_code == 429:
             circuit.http_429_count += 1
         if is_timeout:
             circuit.timeout_count += 1
+
+        if operation:
+            op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+            op_st["fail"] += 1
+            if status_code == 429:
+                op_st["http_429"] += 1
+            if is_timeout:
+                op_st["timeout"] += 1
+
+        if retry_after_at is not None and operation:
+            self.record_operation_cooldown(source, operation, retry_after_at, reason=safe_err, also_protect_source=False)
 
         # 旧代次迟到失败且熔断已打开时不重复增加熔断触发计数
         if generation is not None and generation < circuit.generation and circuit.status == "open":
             return
 
+        prev_429 = circuit.http_429_count
         circuit.consecutive_failures += 1
         circuit.last_error = safe_err
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -325,40 +837,99 @@ class SourceRateAndCircuitManager:
 
         was_half_open = circuit.status == "half_open"
         if immediate_trip or is_risk_block or was_half_open or circuit.consecutive_failures >= policy.failure_threshold:
-            if circuit.status != "open":
+            rel_tok = circuit.half_open_probe_token
+            was_open = circuit.status == "open"
+            if not was_open:
                 circuit.cooldown_triggers += 1
             circuit.status = "open"
             circuit.opened_at = time.monotonic()
+            local_cooldown_until = time.time() + policy.cooldown_seconds
+            explicit_until = 0.0
+            if retry_after_at is not None:
+                ra_epoch = (
+                    retry_after_at.replace(tzinfo=timezone.utc).timestamp()
+                    if retry_after_at.tzinfo is None
+                    else retry_after_at.astimezone(timezone.utc).timestamp()
+                )
+                if ra_epoch > local_cooldown_until:
+                    explicit_until = ra_epoch
+            circuit.opened_until_epoch = explicit_until
+            effective_until = max(local_cooldown_until, explicit_until)
             circuit.half_open_probe_in_flight = False
+            circuit.half_open_probe_started_at = None
+            circuit.half_open_probe_token = ""
             circuit.generation += 1
             circuit.last_risk_error = safe_err
             circuit.last_risk_at = now_iso
+            if rel_tok:
+                self._schedule_release_shared_probe(source, rel_tok)
+            self._schedule_shared_cooldown_publish(source, circuit, reason=safe_err)
+            if not was_open or was_half_open:
+                until_iso = datetime.fromtimestamp(effective_until, tz=timezone.utc).isoformat()
+                logger.warning(
+                    "数据源触发熔断保护: source=%s op=%s status=%s risk_block=%s consecutive=%d cooldown_until=%s err=%s",
+                    source,
+                    operation or "-",
+                    status_code,
+                    is_risk_block,
+                    circuit.consecutive_failures,
+                    until_iso,
+                    safe_err,
+                )
+        elif status_code == 429 and (prev_429 == 1 or circuit.consecutive_failures == 1):
+            logger.warning(
+                "数据源收到 429 频控: source=%s op=%s retry_after_at=%s err=%s",
+                source,
+                operation or "-",
+                retry_after_at.isoformat() if retry_after_at else "-",
+                safe_err,
+            )
 
     def reset_circuit(self, source: str) -> None:
         circuit = self._circuits.setdefault(source, _CircuitState())
+        rel_tok = circuit.half_open_probe_token
         circuit.status = "closed"
         circuit.consecutive_failures = 0
         circuit.opened_at = None
+        circuit.opened_until_epoch = 0.0
+        circuit.operation_cooldowns.clear()
         circuit.half_open_probe_in_flight = False
+        circuit.half_open_probe_started_at = None
+        circuit.half_open_probe_token = ""
         circuit.last_error = ""
         circuit.generation += 1
+        if rel_tok:
+            self._schedule_release_shared_probe(source, rel_tok)
 
     def snapshot_status(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         now_sec = int(time.time())
+        now_epoch = time.time()
         out: dict[str, dict[str, Any]] = {}
         for source, circuit in self._circuits.items():
             policy = self._policies[source]
             window = self._windows.setdefault(source, _WindowRing())
             win_stats = window.summarize(now_sec)
             retry_after = 0
+            cooldown_until_iso: str | None = None
             status = circuit.status
-            if status == "open" and circuit.opened_at is not None:
-                rem = policy.cooldown_seconds - (now - circuit.opened_at)
+            if status == "open":
+                rem_cands: list[float] = []
+                if circuit.opened_at is not None:
+                    rem_cands.append(policy.cooldown_seconds - (now - circuit.opened_at))
+                if circuit.opened_until_epoch > 0:
+                    rem_cands.append(circuit.opened_until_epoch - now_epoch)
+                rem = max(rem_cands) if rem_cands else 0.0
                 if rem <= 0:
                     status = "half_open"
                 else:
-                    retry_after = int(rem)
+                    retry_after = max(1, int(rem + 0.999))
+                    cooldown_until_iso = datetime.fromtimestamp(now_epoch + rem, tz=timezone.utc).isoformat()
+            active_op_cooldowns = {
+                op: datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                for op, ts in circuit.operation_cooldowns.items()
+                if ts > now_epoch
+            }
             out[source] = {
                 "status": status,
                 "rate_per_sec": policy.rate_per_sec,
@@ -367,20 +938,37 @@ class SourceRateAndCircuitManager:
                 "consecutive_failures": circuit.consecutive_failures,
                 "total_requests": circuit.total_requests,
                 "total_failures": circuit.total_failures,
+                "queued_count": circuit.queued_count,
+                "admitted_count": circuit.admitted_count,
+                "sent_count": circuit.sent_count,
+                "completed_count": circuit.completed_count,
+                "rejected_count": circuit.rejected_count,
+                "redirect_hops_count": circuit.redirect_hops_count,
+                "retries_count": circuit.retries_count,
                 "cooldown_triggers": circuit.cooldown_triggers,
                 "blocked_skips": circuit.blocked_skips,
                 "http_403_418_count": circuit.http_403_418_count,
+                "risk_block_count": circuit.risk_block_count,
                 "http_429_count": circuit.http_429_count,
                 "timeout_count": circuit.timeout_count,
                 "last_risk_error": circuit.last_risk_error,
                 "last_risk_at": circuit.last_risk_at,
                 "channel_stats": dict(circuit.channel_stats),
+                "operation_stats": {k: dict(v) for k, v in circuit.operation_stats.items()},
+                "operation_cooldowns": active_op_cooldowns,
                 "retry_after_seconds": retry_after,
+                "cooldown_until": cooldown_until_iso,
                 "last_error": circuit.last_error,
                 "policy_version": self._policy_version,
+                "applied_sources_revision": self._applied_sources_revision,
+                "policy_sync_error": self._policy_sync_error,
+                "coordination_degraded": self._coordination_degraded,
                 **win_stats,
             }
         return out
+
+    def snapshot_image_host_stats(self) -> dict[str, dict[str, int]]:
+        return {k: dict(v) for k, v in self._image_host_stats.items()}
 
 
 rate_circuit_manager = SourceRateAndCircuitManager()

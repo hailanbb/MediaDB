@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.core.text_utils import to_simplified
 from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
@@ -12,6 +14,32 @@ TMDB_TV_RE = re.compile(r"themoviedb\.org/tv/(\d+)")
 TMDB_MOVIE_RE = re.compile(r"themoviedb\.org/movie/(\d+)")
 IMDB_ID_RE = re.compile(r"imdb\.com/title/(tt\d+)")
 TVDB_ID_RE = re.compile(r"thetvdb\.com/(?:dereferrer/series/|series/)(\d+)")
+
+# 受控最终路由缓存：按 (base_url, media_type, is_season, uuid) -> (resolved_path, resource_kind)
+_NEODB_ROUTE_CACHE: OrderedDict[tuple[str, str, bool, str], tuple[str, str]] = OrderedDict()
+_NEODB_ROUTE_CACHE_MAX = 2048
+
+
+def _cache_route(key: tuple[str, str, bool, str], resolved_path: str, resource_kind: str) -> None:
+    _NEODB_ROUTE_CACHE[key] = (resolved_path, resource_kind)
+    _NEODB_ROUTE_CACHE.move_to_end(key)
+    while len(_NEODB_ROUTE_CACHE) > _NEODB_ROUTE_CACHE_MAX:
+        _NEODB_ROUTE_CACHE.popitem(last=False)
+
+
+def clear_neodb_route_cache() -> None:
+    _NEODB_ROUTE_CACHE.clear()
+
+
+def _infer_resource_kind(raw: dict[str, Any], final_url: str = "", default_media_type: str = "tv") -> str:
+    cat = str(raw.get("category") or raw.get("type") or "").strip().lower()
+    path = (urlsplit(final_url).path or "").lower() if final_url else ""
+    url_field = str(raw.get("url") or "").lower()
+    if "season" in cat or "/tv/season/" in path or "/tv/season/" in url_field or raw.get("season_number") is not None:
+        return "tv_season"
+    if cat == "movie" or "/movie/" in path or "/movie/" in url_field or default_media_type == "movie":
+        return "movie"
+    return "tv"
 
 
 class NeoDBClient(BaseSourceClient):
@@ -31,22 +59,64 @@ class NeoDBClient(BaseSourceClient):
         return headers
 
     async def health_check(self) -> dict[str, Any]:
-        data = await self.request_json("GET", f"{self.base_url}/api/catalog/search", params={"query": "鬼灭", "category": "tv"}, headers=self._headers(), retries=1)
+        data = await self.request_json(
+            "GET",
+            f"{self.base_url}/api/catalog/search",
+            params={"query": "鬼灭", "category": "tv"},
+            headers=self._headers(),
+            retries=0,
+            operation="neodb_health",
+        )
         count = len(data.get("data", [])) if isinstance(data, dict) else 0
-        return {"ok": True, "sample_hits": count}
+        return {"ok": True, "operation": "neodb_health", "sample_hits": count}
 
     async def fetch_by_external_url(self, external_url: str) -> dict[str, Any] | None:
-        """利用 NeoDB /api/catalog/fetch 凭 TMDB/豆瓣/Bangumi URL 直接反查词条与跨站 external_resources"""
+        """
+        利用 NeoDB /api/catalog/fetch 凭外部 URL 反查词条与跨站 external_resources：
+        - retries=0：遇到 429 本轮立即停止并登记 operation 级冷却，禁止无退避二次冲击或立即改道搜索；
+        - HTTP 202 Accepted 且无稳定 uuid：显式返回 {'_neodb_status': 'accepted_pending', ...}，
+          禁止将其误当 None 触发模糊搜索误绑；
+        - HTTP 404 返回 None；格式异常抛出 SourceFetchError。
+        """
         try:
-            data = await self.request_json(
+            res = await self.request_json_with_meta(
                 "GET",
                 f"{self.base_url}/api/catalog/fetch",
                 params={"url": external_url},
                 headers=self._headers(),
-                retries=1,
+                retries=0,
                 operation="neodb_fetch_external",
+                inline_retry_max_seconds=0.0,
             )
-            return data if isinstance(data, dict) and (data.get("uuid") or data.get("id")) else None
+            data = res.data
+            if res.status_code == 202:
+                if isinstance(data, dict) and (data.get("uuid") or data.get("id")):
+                    out = dict(data)
+                    out["_neodb_resource_kind"] = _infer_resource_kind(out, res.final_url)
+                    out["_neodb_final_path"] = urlsplit(res.final_url).path
+                    return out
+                msg = str(data.get("message") or "NeoDB 已受理外部链接抓取，处理中") if isinstance(data, dict) else "NeoDB 202 处理中"
+                return {
+                    "_neodb_status": "accepted_pending",
+                    "external_url": external_url,
+                    "message": msg[:200],
+                    "status_code": 202,
+                }
+            if isinstance(data, dict) and (data.get("uuid") or data.get("id")):
+                out = dict(data)
+                out["_neodb_resource_kind"] = _infer_resource_kind(out, res.final_url)
+                out["_neodb_final_path"] = urlsplit(res.final_url).path
+                return out
+            if data in (None, {}, []):
+                return None
+            raise SourceFetchError(
+                self.source_name,
+                "NeoDB /api/catalog/fetch 返回非预期结构",
+                status_code=res.status_code,
+                operation="neodb_fetch_external",
+                retryable=False,
+                error_kind="parse_error",
+            )
         except SourceFetchError as exc:
             if exc.status_code == 404:
                 return None
@@ -55,19 +125,63 @@ class NeoDBClient(BaseSourceClient):
             raise
 
     async def fetch_by_uuid(self, uuid: str, media_type: str = "tv", is_season: bool = False) -> dict[str, Any] | None:
-        if media_type == "movie":
-            endpoint = f"{self.base_url}/api/movie/{uuid}"
-        else:
-            endpoint = f"{self.base_url}/api/tv/season/{uuid}" if is_season else f"{self.base_url}/api/tv/{uuid}"
-        try:
-            data = await self.request_json("GET", endpoint, headers=self._headers(), retries=1, operation="neodb_fetch_uuid")
-            return data if isinstance(data, dict) else None
-        except SourceFetchError as exc:
-            if exc.status_code == 404:
-                return None
-            raise
-        except CircuitOpenError:
-            raise
+        """
+        按 UUID 拉取 NeoDB 条目：
+        - 使用受控重定向（每跳独立计入限流器）；
+        - 按 (base_url, media_type, is_season, uuid) 缓存已验证的最终路由，减少重复 302 跳转；
+        - 遇 404 或路由冲突自动失效缓存并回退标准端点验证一次。
+        """
+        cache_key = (self.base_url, media_type, bool(is_season), str(uuid))
+        default_path = (
+            f"/api/movie/{uuid}"
+            if media_type == "movie"
+            else (f"/api/tv/season/{uuid}" if is_season else f"/api/tv/{uuid}")
+        )
+        cached = _NEODB_ROUTE_CACHE.get(cache_key)
+        candidate_paths = [cached[0], default_path] if (cached and cached[0] != default_path) else [default_path]
+
+        for idx, path in enumerate(candidate_paths):
+            used_cache = cached is not None and idx == 0 and path != default_path
+            endpoint = f"{self.base_url}{path}"
+            try:
+                res = await self.request_json_with_meta(
+                    "GET",
+                    endpoint,
+                    headers=self._headers(),
+                    retries=0,
+                    operation="neodb_fetch_uuid",
+                    inline_retry_max_seconds=0.0,
+                )
+                if not isinstance(res.data, dict):
+                    if used_cache:
+                        _NEODB_ROUTE_CACHE.pop(cache_key, None)
+                        continue
+                    return None
+                out = dict(res.data)
+                rkind = _infer_resource_kind(out, res.final_url, default_media_type=media_type)
+                final_path = urlsplit(res.final_url).path or path
+                # 类型冲突检测：期望 movie 但返回非 movie 时失效缓存
+                if media_type == "movie" and rkind != "movie":
+                    _NEODB_ROUTE_CACHE.pop(cache_key, None)
+                    if used_cache:
+                        continue
+                else:
+                    if final_path.startswith("/api/"):
+                        _cache_route(cache_key, final_path, rkind)
+                out["_neodb_resource_kind"] = rkind
+                out["_neodb_final_path"] = final_path
+                out["_neodb_redirect_hops"] = res.redirect_hops
+                return out
+            except SourceFetchError as exc:
+                if exc.status_code == 404:
+                    _NEODB_ROUTE_CACHE.pop(cache_key, None)
+                    if used_cache:
+                        continue
+                    return None
+                raise
+            except CircuitOpenError:
+                raise
+        return None
 
     async def search_catalog(self, query: str, media_type: str = "tv", page: int = 1) -> list[dict[str, Any]]:
         category = "movie" if media_type == "movie" else "tv"
@@ -77,7 +191,7 @@ class NeoDBClient(BaseSourceClient):
                 f"{self.base_url}/api/catalog/search",
                 params={"query": query, "category": category, "page": page},
                 headers=self._headers(),
-                retries=1,
+                retries=0,
                 operation="neodb_search",
             )
             if isinstance(data, dict):
@@ -92,7 +206,13 @@ class NeoDBClient(BaseSourceClient):
 
     async def fetch_trending_tv(self) -> list[dict[str, Any]]:
         try:
-            data = await self.request_json("GET", f"{self.base_url}/api/trending/tv", headers=self._headers(), retries=1)
+            data = await self.request_json(
+                "GET",
+                f"{self.base_url}/api/trending/tv",
+                headers=self._headers(),
+                retries=0,
+                operation="neodb_trending",
+            )
             return list(data) if isinstance(data, list) else list((data or {}).get("data") or [])
         except Exception:
             return []
@@ -124,6 +244,7 @@ class NeoDBClient(BaseSourceClient):
 
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         ext_ids = self.extract_external_ids(raw)
+        resource_kind = str(raw.get("_neodb_resource_kind") or _infer_resource_kind(raw))
         zh_title = ""
         en_title = ""
         aliases: list[str] = []
@@ -172,6 +293,7 @@ class NeoDBClient(BaseSourceClient):
 
         return {
             "neodb_uuid": str(raw.get("uuid") or ""),
+            "resource_kind": resource_kind,
             "external_ids": ext_ids,
             "title": zh_title,
             "original_title": (raw.get("orig_title") or raw.get("title") or "").strip(),
@@ -185,5 +307,5 @@ class NeoDBClient(BaseSourceClient):
             "poster_source_url": raw.get("cover_image_url"),
             "genres": [to_simplified(g) for g in (raw.get("genre") or []) if g],
             "area": list(raw.get("area") or []),
-            "url": f"{self.base_url}{raw.get('url')}" if raw.get("url", "").startswith("/") else (raw.get("url") or ""),
+            "url": f"{self.base_url}{raw.get('url')}" if str(raw.get("url") or "").startswith("/") else (raw.get("url") or ""),
         }

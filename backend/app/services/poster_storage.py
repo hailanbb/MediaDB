@@ -8,17 +8,23 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
+import uuid
 
 import httpx
 from PIL import Image, ImageDraw
 
 from app.core.config import get_settings
+from app.core.limiter import rate_circuit_manager
+from app.core.log_archiver import sanitize_exception_message, sanitize_url_for_log
 from app.sources.base import resolve_source_proxy
+from app.sources.douban import is_douban_placeholder_image
 
 logger = logging.getLogger(__name__)
 
 _STATS_LOCK = threading.Lock()
 _STORAGE_STATS_CACHE: dict[str, dict[str, int]] = {}
+_RECONCILE_IN_FLIGHT: set[str] = set()
 _POSTER_VERSIONS: dict[tuple[str, str], str] = {}
 _VERSION_SEQ = 0
 
@@ -36,18 +42,18 @@ def _stats_persist_file() -> Path:
 
 
 def _persist_storage_stats_entry(entry: dict[str, int]) -> None:
-    """将海报存储统计持久化到 data_dir 隐藏快照文件（不在 posters_dir 内），重启与跨进程免冷启动 os.walk"""
+    """将海报存储统计原子持久化到 data_dir 隐藏快照文件（唯一临时文件名防多线程/Windows 争抢）"""
     p = _stats_persist_file()
+    tmp = p.with_name(f".poster_storage_stats.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps({"posters_root": _posters_root_key(), **entry}, ensure_ascii=False),
             encoding="utf-8",
         )
         os.replace(tmp, p)
     except OSError:
-        pass
+        tmp.unlink(missing_ok=True)
 
 
 def _load_persisted_storage_stats() -> dict[str, int] | None:
@@ -97,30 +103,53 @@ def _record_poster_version(rel_path: str, explicit_ver: str = "") -> str:
     return ver
 
 
+def _trigger_background_reconcile() -> bool:
+    """后台守护线程单飞触发磁盘盘点，绝不在主 HTTP 请求线程内同步 os.walk 海量 NAS 目录"""
+    root_key = _posters_root_key()
+    with _STATS_LOCK:
+        if root_key in _RECONCILE_IN_FLIGHT:
+            return False
+        _RECONCILE_IN_FLIGHT.add(root_key)
+
+    def _run() -> None:
+        try:
+            reconcile_storage_stats()
+        except Exception as exc:
+            logger.warning("后台海报目录盘点异常: %s", sanitize_exception_message(exc, max_len=200))
+        finally:
+            with _STATS_LOCK:
+                _RECONCILE_IN_FLIGHT.discard(root_key)
+
+    t = threading.Thread(target=_run, name="mediadb-poster-reconcile", daemon=True)
+    t.start()
+    return True
+
+
 def _apply_storage_delta(is_people: bool, delta_count: int, delta_bytes: int) -> None:
     if delta_count == 0 and delta_bytes == 0:
         return
     root_key = _posters_root_key()
-    updated_entry: dict[str, int] | None = None
     with _STATS_LOCK:
         entry = _STORAGE_STATS_CACHE.get(root_key)
         if entry is None:
             entry = _load_persisted_storage_stats()
             if entry is not None:
                 _STORAGE_STATS_CACHE[root_key] = entry
-        if entry is not None:
-            if is_people:
-                entry["people_posters_count"] = max(0, entry["people_posters_count"] + delta_count)
-            else:
-                entry["work_posters_count"] = max(0, entry["work_posters_count"] + delta_count)
-            entry["poster_bytes"] = max(0, entry["poster_bytes"] + delta_bytes)
-            entry["checked_at"] = int(time.time())
-            updated_entry = dict(entry)
-    if updated_entry is not None:
-        _persist_storage_stats_entry(updated_entry)
-    else:
-        # 尚未建立内存缓存与磁盘快照时，首次写入后立刻校对落盘，确保后续重启与跨进程冷读零 os.walk
-        reconcile_storage_stats()
+        if entry is None:
+            entry = {
+                "work_posters_count": 0,
+                "people_posters_count": 0,
+                "poster_bytes": 0,
+                "checked_at": int(time.time()),
+            }
+            _STORAGE_STATS_CACHE[root_key] = entry
+        if is_people:
+            entry["people_posters_count"] = max(0, entry["people_posters_count"] + delta_count)
+        else:
+            entry["work_posters_count"] = max(0, entry["work_posters_count"] + delta_count)
+        entry["poster_bytes"] = max(0, entry["poster_bytes"] + delta_bytes)
+        entry["checked_at"] = int(time.time())
+        _persist_storage_stats_entry(dict(entry))
 
 
 def bucket_work_dir(media_type: str, tmdb_id: int) -> Path:
@@ -327,21 +356,40 @@ async def download_and_persist_poster(
     source_url: str,
     sources_config: dict[str, Any],
 ) -> str | None:
-    """下载作品主海报并永久落盘本地两级分桶目录"""
+    """下载作品主海报并永久落盘本地两级分桶目录（过滤占位图，独立记录图片 CDN 统计）"""
     if not source_url or not source_url.startswith(("http://", "https://")):
         return None
+    if is_douban_placeholder_image(source_url):
+        rate_circuit_manager.record_image_request(urlsplit(source_url).hostname or "douban", is_placeholder=True)
+        return None
     src = infer_source_from_url(source_url)
+    host = urlsplit(source_url).hostname or src
     proxy = resolve_source_proxy(sources_config, src)
     try:
-        async with httpx.AsyncClient(proxy=proxy, timeout=25.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(proxy=proxy, timeout=25.0, follow_redirects=True, trust_env=False) as client:
             resp = await client.get(source_url, headers=build_remote_headers(source_url))
             if resp.status_code != 200 or not resp.content:
-                logger.warning("下载作品海报失败 (%s:%s, HTTP %s): %s", media_type, tmdb_id, resp.status_code, source_url)
+                rate_circuit_manager.record_image_request(host, ok=False, status_code=resp.status_code)
+                logger.warning(
+                    "下载作品海报失败 (%s:%s, HTTP %s): %s",
+                    media_type,
+                    tmdb_id,
+                    resp.status_code,
+                    sanitize_url_for_log(source_url),
+                )
                 return None
+            rate_circuit_manager.record_image_request(host, ok=True, status_code=200)
             rel, _ = save_poster_bytes(media_type, tmdb_id, resp.content)
             return rel
     except Exception as exc:
-        logger.warning("下载作品海报异常 (%s:%s): %s (%s)", media_type, tmdb_id, exc, source_url)
+        rate_circuit_manager.record_image_request(host, ok=False)
+        logger.warning(
+            "下载作品海报异常 (%s:%s): %s (%s)",
+            media_type,
+            tmdb_id,
+            sanitize_exception_message(exc, max_len=200),
+            sanitize_url_for_log(source_url),
+        )
         return None
 
 
@@ -350,21 +398,38 @@ async def download_and_persist_person_avatar(
     source_url: str,
     sources_config: dict[str, Any],
 ) -> str | None:
-    """下载演职员海报（头像）并永久落盘本地人物分桶目录"""
+    """下载演职员海报（头像）并永久落盘本地人物分桶目录（过滤已知豆瓣占位头像，独立记账图片主机）"""
     if not source_url or not source_url.startswith(("http://", "https://")):
         return None
+    if is_douban_placeholder_image(source_url):
+        rate_circuit_manager.record_image_request(urlsplit(source_url).hostname or "douban", is_placeholder=True)
+        return None
     src = infer_source_from_url(source_url)
+    host = urlsplit(source_url).hostname or src
     proxy = resolve_source_proxy(sources_config, src)
     try:
-        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(proxy=proxy, timeout=20.0, follow_redirects=True, trust_env=False) as client:
             resp = await client.get(source_url, headers=build_remote_headers(source_url))
             if resp.status_code != 200 or not resp.content:
-                logger.warning("下载演职员头像失败 (person=%s, HTTP %s): %s", person_id, resp.status_code, source_url)
+                rate_circuit_manager.record_image_request(host, ok=False, status_code=resp.status_code)
+                logger.warning(
+                    "下载演职员头像失败 (person=%s, HTTP %s): %s",
+                    person_id,
+                    resp.status_code,
+                    sanitize_url_for_log(source_url),
+                )
                 return None
+            rate_circuit_manager.record_image_request(host, ok=True, status_code=200)
             rel, _ = save_person_avatar_bytes(person_id, resp.content)
             return rel
     except Exception as exc:
-        logger.warning("下载演职员头像异常 (person=%s): %s (%s)", person_id, exc, source_url)
+        rate_circuit_manager.record_image_request(host, ok=False)
+        logger.warning(
+            "下载演职员头像异常 (person=%s): %s (%s)",
+            person_id,
+            sanitize_exception_message(exc, max_len=200),
+            sanitize_url_for_log(source_url),
+        )
         return None
 
 
@@ -420,7 +485,7 @@ def build_local_poster_url(
     return url
 
 
-def _format_stats_payload(entry: dict[str, int]) -> dict[str, Any]:
+def _format_stats_payload(entry: dict[str, int], *, scanning: bool = False, source: str = "cache") -> dict[str, Any]:
     work_posters = entry["work_posters_count"]
     people_posters = entry["people_posters_count"]
     poster_bytes = entry["poster_bytes"]
@@ -429,31 +494,34 @@ def _format_stats_payload(entry: dict[str, int]) -> dict[str, Any]:
         "work_posters_count": work_posters,
         "people_posters_count": people_posters,
         "posters_mb": round(poster_bytes / (1024 * 1024), 2),
-        "checked_at": entry["checked_at"],
+        "checked_at": entry.get("checked_at"),
+        "scanning": scanning,
+        "source": source,
     }
 
 
 def reconcile_storage_stats() -> dict[str, Any]:
-    """扫描磁盘校对并刷新海报存储统计缓存（仅供首次预热或定时维护调用）"""
+    """扫描磁盘校对并刷新海报存储统计缓存（仅供后台定时/冷启动异步线程调用，绝不阻塞 HTTP 主请求）"""
     root_dir = _posters_root()
     root_key = str(root_dir)
     work_posters = 0
     people_posters = 0
     poster_bytes = 0
-    for root, _, filenames in os.walk(root_dir):
-        rel_root = Path(root).relative_to(root_dir).as_posix()
-        is_people = rel_root == "people" or rel_root.startswith("people/")
-        for fn in filenames:
-            p = Path(root) / fn
-            try:
-                fsize = p.stat().st_size
-                poster_bytes += fsize
-                if is_people:
-                    people_posters += 1
-                else:
-                    work_posters += 1
-            except OSError:
-                continue
+    if root_dir.exists():
+        for root, _, filenames in os.walk(root_dir):
+            rel_root = Path(root).relative_to(root_dir).as_posix()
+            is_people = rel_root == "people" or rel_root.startswith("people/")
+            for fn in filenames:
+                p = Path(root) / fn
+                try:
+                    fsize = p.stat().st_size
+                    poster_bytes += fsize
+                    if is_people:
+                        people_posters += 1
+                    else:
+                        work_posters += 1
+                except OSError:
+                    continue
     entry = {
         "work_posters_count": work_posters,
         "people_posters_count": people_posters,
@@ -463,7 +531,7 @@ def reconcile_storage_stats() -> dict[str, Any]:
     with _STATS_LOCK:
         _STORAGE_STATS_CACHE[root_key] = entry
     _persist_storage_stats_entry(entry)
-    return _format_stats_payload(entry)
+    return _format_stats_payload(entry, scanning=False, source="reconciled")
 
 
 def invalidate_storage_stats_cache() -> None:
@@ -473,15 +541,31 @@ def invalidate_storage_stats_cache() -> None:
 
 
 def get_storage_stats() -> dict[str, Any]:
-    """读取海报存储统计：优先内存缓存 → 持久化快照文件（跨进程/重启零 os.walk）→ 缺失时全盘校对并落盘"""
+    """
+    读取海报存储统计（主请求内严格零 os.walk）：
+    1. 优先返回内存缓存；
+    2. 次优加载持久化快照文件 .poster_storage_stats.json；
+    3. 两级缓存均缺失（冷启动）时立即返回非阻塞「统计中」状态并在后台守护线程触发一次异步盘点。
+    """
     root_key = _posters_root_key()
     with _STATS_LOCK:
         entry = _STORAGE_STATS_CACHE.get(root_key)
+        is_scanning = root_key in _RECONCILE_IN_FLIGHT
         if entry is not None:
-            return _format_stats_payload(entry)
+            return _format_stats_payload(entry, scanning=is_scanning, source="memory")
     persisted = _load_persisted_storage_stats()
     if persisted is not None:
         with _STATS_LOCK:
             _STORAGE_STATS_CACHE[root_key] = persisted
-        return _format_stats_payload(persisted)
-    return reconcile_storage_stats()
+            is_scanning = root_key in _RECONCILE_IN_FLIGHT
+        return _format_stats_payload(persisted, scanning=is_scanning, source="persisted_snapshot")
+    _trigger_background_reconcile()
+    return {
+        "posters_count": 0,
+        "work_posters_count": 0,
+        "people_posters_count": 0,
+        "posters_mb": 0.0,
+        "checked_at": None,
+        "scanning": True,
+        "source": "initializing",
+    }

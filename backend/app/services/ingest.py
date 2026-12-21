@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+import inspect
+import logging
 import re
+import time
 from typing import Any, Awaitable, Callable
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache
+from app.core.log_archiver import redact_sensitive_text, sanitize_exception_message
 from app.core.queue import QueuedTask, TaskPriority, task_queue
 from app.core.taxonomy import classify_work, get_short_drama_max_minutes
 from app.core.text_utils import clean_main_title, make_sort_title, parse_date_safe, today_cst, to_simplified
@@ -23,17 +27,25 @@ from app.db.models import (
     SourceSnapshot,
     Work,
     WorkCredit,
+    WorkRecheckGap,
     utcnow,
 )
 from app.db.session import get_session_factory
 from app.services.fusion import (
     compute_next_check_at,
+    compute_payload_sha256,
     compute_work_business_fingerprint,
     fuse_work_from_snapshots,
     record_work_change,
     record_work_deleted,
     upsert_external_link,
     upsert_source_snapshot,
+)
+from app.services.gaps import (
+    GAP_STATUS_OPEN,
+    GAP_STATUS_PAUSED,
+    compute_effective_next_check_at,
+    reconcile_work_gaps_after_enrich,
 )
 from app.services.mediaflow_pt import query_mediaflow_pt
 from app.services.poster_storage import (
@@ -48,9 +60,11 @@ from app.services.poster_storage import (
 from app.services.search import sync_search_document
 from app.sources.bangumi import BangumiClient
 from app.sources.base import is_source_enabled
-from app.sources.douban import DoubanClient
+from app.sources.douban import DoubanClient, is_douban_placeholder_image
 from app.sources.neodb import NeoDBClient
 from app.sources.tmdb import TMDBClient
+
+logger = logging.getLogger("mediadb.ingest")
 
 
 async def _load_configs(session: AsyncSession) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -300,204 +314,494 @@ async def fast_fetch_tmdb_skeleton(
     return work
 
 
+def _compute_tmdb_season_overview_sig(ov: dict[str, Any] | None) -> str:
+    if not isinstance(ov, dict):
+        return ""
+    payload = {
+        "episode_count": ov.get("episode_count"),
+        "air_date": ov.get("air_date"),
+        "name": ov.get("name"),
+        "overview": ov.get("overview"),
+    }
+    return compute_payload_sha256(payload)[:16]
+
+
+def _is_season_fresh_enough(comp_info: dict[str, Any], *, now_utc: datetime, max_age_days: int = 30) -> bool:
+    raw_ts = comp_info.get("last_complete_sync_at")
+    if not raw_ts:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(raw_ts))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (now_utc - dt) < timedelta(days=max(7, int(max_age_days)))
+    except ValueError:
+        return True
+
+
+def _is_tmdb_season_stable_skippable(
+    sn: int,
+    *,
+    existing_season_info: dict[str, Any] | None,
+    existing_tmdb_snap_norm: dict[str, Any] | None,
+    tmdb_overview: dict[str, Any] | None,
+    tmdb_gap_seasons: set[int],
+    dispute_gap_seasons: set[int],
+    now_utc: datetime,
+) -> tuple[bool, str]:
+    """
+    依据复审方案 3.3 节优先级 1~4 判定 TMDB 单季是否稳定可跳过：
+    - 比较同源指纹 tmdb_overview_sig（不混比 TMDB episode_count 与融合后 total_episodes）；
+    - 独立校验 _completeness、历史失败、集数分歧与低频保鲜抽查期。
+    """
+    if not existing_tmdb_snap_norm or not (existing_tmdb_snap_norm.get("episodes")):
+        return False, "missing_tmdb_snapshot"
+    if existing_season_info is None:
+        return False, "missing_season_row"
+    if sn in tmdb_gap_seasons or sn in dispute_gap_seasons:
+        return False, "has_season_or_dispute_gap"
+    if existing_season_info.get("season_broadcast_status") != "finished":
+        return False, "not_finished"
+    if existing_season_info.get("adjudication_source") in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound"):
+        return False, "adjudication_dispute"
+    pt_ev = existing_season_info.get("pt_evidence") or {}
+    comp = pt_ev.get("_completeness") if isinstance(pt_ev, dict) else None
+    if isinstance(comp, dict):
+        if comp.get("complete") is False or comp.get("failed_sources"):
+            return False, "incomplete_or_failed_prev"
+        if not _is_season_fresh_enough(comp, now_utc=now_utc, max_age_days=30):
+            return False, "freshness_audit_due"
+        prev_sig = str(comp.get("tmdb_overview_sig") or "")
+        cur_sig = _compute_tmdb_season_overview_sig(tmdb_overview)
+        if prev_sig and cur_sig and prev_sig != cur_sig:
+            return False, "tmdb_overview_sig_changed"
+    # 若尚无历史 tmdb_overview_sig，则与同源 TMDB 季快照中的原集数比较（绝不与融合后字段混比）
+    ov_ep_cnt = (tmdb_overview or {}).get("episode_count")
+    snap_ep_cnt = len(existing_tmdb_snap_norm.get("episodes") or [])
+    if ov_ep_cnt and snap_ep_cnt and int(ov_ep_cnt) != snap_ep_cnt:
+        return False, "tmdb_same_source_ep_count_changed"
+    return True, "stable_finished"
+
+
+class _WorkSearchStub:
+    """脱离 ORM Session 的轻量匹配上下文，用于阶段 B 纯网络期间进行置信度匹配"""
+
+    def __init__(self, ctx: dict[str, Any]) -> None:
+        self.title = str(ctx.get("title") or "")
+        self.original_title = str(ctx.get("original_title") or "")
+        self.en_title = str(ctx.get("en_title") or "")
+        self.aliases = list(ctx.get("aliases") or [])
+        self.release_year = ctx.get("release_year")
+
+
 async def enrich_work_full(
     media_type: str,
     tmdb_id: int,
     *,
     sources_filter: list[str] | None = None,
+    target_scope: dict[str, Any] | None = None,
     force_download_posters: bool = False,
     force_all_seasons: bool = False,
     lease_guard: Callable[[AsyncSession], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """
-    深度四源补齐、全自动免人工裁决与海报持久化：
-    1. TMDB 详情（新作品直接复用骨架拉取结果免二次请求）+ 仅抓取在播/变化/缺失季（跳过已完结未变历史季）；
-    2. NeoDB / Bangumi / 豆瓣按高置信度标题+年份+类型防错绑；
-    3. 外部 MediaFlow PT 预检索移出数据库写事务；
-    4. 快照 + 外部绑定 + 融合 + 版本 + 变更事件原子提交，海报/头像独立落盘。
+    深度四源补齐、全自动免人工裁决与海报持久化（短事务 + 定向采集 + 缺口精准对账）：
+    阶段 A：短读事务读取配置、快照、锁与未解决缺口后立刻释放数据库连接；
+    阶段 B：纯网络采集（支持 observe 只读采样 / active 定向跳过、NeoDB 202/429 保护、豆瓣子资源纳管）；
+    阶段 C：短写事务复核租约与最新人工锁，原子落库快照、融合、缺口台账、分开排期与真实变更事件；
+    阶段 D：事务外下载海报/头像并独立短事务更新资产路径。
     """
     factory = get_session_factory()
-    async with factory() as session:
-        sources_cfg, runtime_cfg = await _load_configs(session)
-        work = await session.scalar(select(Work).where(Work.media_type == media_type, Work.tmdb_id == tmdb_id))
-        prefetched_tmdb_raw: dict[str, Any] | None = None
-        prefetched_tmdb_norm: dict[str, Any] | None = None
+    prefetched_tmdb_raw: dict[str, Any] | None = None
+    prefetched_tmdb_norm: dict[str, Any] | None = None
+
+    # ---------------- 阶段 A：短读事务读取当前状态并释放会话 ----------------
+    async with factory() as read_session:
+        sources_cfg, runtime_cfg = await _load_configs(read_session)
+        work = await read_session.scalar(select(Work).where(Work.media_type == media_type, Work.tmdb_id == tmdb_id))
+        is_first_ingest = work is None
         if work is None:
             work, prefetched_tmdb_raw, prefetched_tmdb_norm = await _fast_fetch_tmdb_skeleton_impl(
-                session, media_type, tmdb_id, enqueue_enrich=False, lease_guard=lease_guard
+                read_session, media_type, tmdb_id, enqueue_enrich=False, lease_guard=lease_guard
             )
 
-        before_meta_fp = await compute_work_business_fingerprint(session, work, include_assets=False)
+        before_meta_fp = await compute_work_business_fingerprint(read_session, work, include_assets=False)
+        work_id = int(work.id)
+        work_ctx: dict[str, Any] = {
+            "id": work_id,
+            "media_type": work.media_type,
+            "tmdb_id": int(work.tmdb_id),
+            "title": str(work.title or ""),
+            "original_title": str(work.original_title or ""),
+            "en_title": str(work.en_title or ""),
+            "aliases": list(work.aliases or []),
+            "release_year": work.release_year,
+            "is_anime": bool(work.is_anime),
+            "category_group": str(work.category_group or "tv"),
+            "genres": list(work.genres or []),
+            "field_locks": dict(work.field_locks or {}),
+            "needs_recheck": bool(work.needs_recheck),
+            "adjudication_summary": str(work.adjudication_summary or ""),
+            "poster_local_path": work.poster_local_path,
+            "poster_source_url": work.poster_source_url,
+            "sync_status": str(work.sync_status or "skeleton"),
+            "work_status": str(work.work_status or "unknown"),
+        }
 
-        links_rows = list((await session.scalars(select(ExternalLink).where(ExternalLink.work_id == work.id))).all())
+        links_rows = list((await read_session.scalars(select(ExternalLink).where(ExternalLink.work_id == work_id))).all())
         ext_map_work: dict[str, str] = {l.source: l.external_id for l in links_rows if l.season_number == -1}
         ext_map_season: dict[tuple[int, str], str] = {
-            (l.season_number, l.source): l.external_id for l in links_rows if l.season_number >= 0
+            (int(l.season_number), l.source): l.external_id for l in links_rows if l.season_number >= 0
         }
-        existing_seasons_map: dict[int, Season] = {
-            s.season_number: s
-            for s in (await session.scalars(select(Season).where(Season.work_id == work.id))).all()
+        existing_seasons_ctx: dict[int, dict[str, Any]] = {
+            int(s.season_number): {
+                "season_broadcast_status": str(s.season_broadcast_status or "unknown"),
+                "total_episodes": s.total_episodes,
+                "season_year": s.season_year,
+                "field_locks": dict(s.field_locks or {}),
+                "pt_evidence": dict(s.pt_evidence or {}) if isinstance(s.pt_evidence, dict) else {},
+                "adjudication_source": str(s.adjudication_source or ""),
+            }
+            for s in (await read_session.scalars(select(Season).where(Season.work_id == work_id))).all()
         }
-        existing_snaps_all = list(
-            (await session.scalars(select(SourceSnapshot).where(SourceSnapshot.work_id == work.id))).all()
+        existing_snaps_rows = list(
+            (await read_session.scalars(select(SourceSnapshot).where(SourceSnapshot.work_id == work_id))).all()
         )
-        existing_tmdb_season_snaps: dict[int, dict[str, Any]] = {
-            s.season_number: (s.normalized_data or {})
-            for s in existing_snaps_all
-            if s.source == "tmdb" and s.season_number >= 0
+        existing_snaps_ctx: dict[tuple[str, int], dict[str, Any]] = {
+            (str(s.source), int(s.season_number)): {
+                "normalized_data": dict(s.normalized_data or {}) if isinstance(s.normalized_data, dict) else {},
+                "raw_payload": dict(s.raw_payload or {}) if isinstance(s.raw_payload, dict) else {},
+                "external_id": str(s.external_id or ""),
+            }
+            for s in existing_snaps_rows
         }
+        open_gap_rows = list(
+            (
+                await read_session.scalars(
+                    select(WorkRecheckGap).where(
+                        WorkRecheckGap.work_id == work_id,
+                        WorkRecheckGap.status == GAP_STATUS_OPEN,
+                    )
+                )
+            ).all()
+        )
+        open_gaps_ctx = [
+            {
+                "source": str(g.source),
+                "resource_kind": str(g.resource_kind),
+                "season_number": int(g.season_number),
+                "reason": str(g.reason or ""),
+            }
+            for g in open_gap_rows
+        ]
+    # 读会话已关闭：以下网络请求全程不占用数据库连接
 
-        allowed = set(sources_filter) if sources_filter is not None else {"tmdb", "neodb", "bangumi", "douban"}
-        fetched_sources: list[str] = []
-        errors: dict[str, Any] = {}
-        failed_seasons: dict[str, list[int]] = {}
-        unmatched_candidates: dict[str, list[dict[str, Any]]] = {}
-        season_completeness: dict[int, dict[str, Any]] = {}
-        now_iso = utcnow().isoformat()
+    sched_cfg = (runtime_cfg or {}).get("scheduler") or {}
+    targeted_mode = str(sched_cfg.get("targeted_ingest_mode") or "observe").strip().lower()
+    if targeted_mode not in ("observe", "active"):
+        targeted_mode = "observe"
 
-        pending_snapshots: list[tuple[str, dict[str, Any], dict[str, Any], int, str]] = []
-        pending_links: list[tuple[str, str, int, str]] = []
+    scope_dict = target_scope if isinstance(target_scope, dict) else {}
+    explicit_targeted_scope = scope_dict.get("mode") == "targeted" and bool(scope_dict.get("sources"))
+    explicit_seasons_scope = {int(x) for x in (scope_dict.get("seasons") or []) if isinstance(x, int)}
+    explicit_rkinds_scope = {str(x).strip().lower() for x in (scope_dict.get("resource_kinds") or []) if str(x).strip()}
 
-        # ---------------- 1. TMDB 详情 + 增量季分集 ----------------
-        tmdb_norm: dict[str, Any] = {}
-        if "tmdb" in allowed and is_source_enabled(sources_cfg, "tmdb") and (sources_cfg["sources"]["tmdb"].get("api_key")):
-            tmdb = TMDBClient(sources_cfg)
-            try:
-                if prefetched_tmdb_raw is not None and prefetched_tmdb_norm is not None:
-                    raw = prefetched_tmdb_raw
-                    tmdb_norm = dict(prefetched_tmdb_norm)
-                elif media_type == "movie":
-                    raw = await tmdb.fetch_movie_detail(tmdb_id)
-                    tmdb_norm = tmdb.normalize_movie(raw)
-                else:
-                    raw = await tmdb.fetch_tv_detail(tmdb_id)
-                    tmdb_norm = tmdb.normalize_tv(raw)
+    tmdb_gap_seasons = {
+        g["season_number"]
+        for g in open_gaps_ctx
+        if g["source"] == "tmdb" and g["resource_kind"] == "season" and g["season_number"] >= 0
+    }
+    dispute_gap_seasons = {
+        g["season_number"]
+        for g in open_gaps_ctx
+        if g["resource_kind"] == "episode_dispute" and g["season_number"] >= 0
+    }
 
-                if media_type == "tv":
-                    sem = asyncio.Semaphore(4)
-                    tmdb_seasons_overview = {
-                        int(s["season_number"]): s for s in (tmdb_norm.get("seasons") or []) if "season_number" in s
-                    }
-                    all_season_nums = [int(sn) for sn in (tmdb_norm.get("seasons_present") or [])]
+    # 判定若启用定向采集时“本可跳过”的范围（用于 observe 只读采样对账与 active 实际节省）
+    non_tmdb_only_gaps = (
+        bool(open_gaps_ctx)
+        and all(g["source"] in ("douban", "neodb", "bangumi") for g in open_gaps_ctx)
+        and work_ctx["work_status"] not in ("returning", "upcoming")
+        and not any(s["season_broadcast_status"] == "airing" for sn, s in existing_seasons_ctx.items() if sn > 0)
+        and bool(existing_snaps_ctx.get(("tmdb", -1)))
+    )
+    would_skip_sources: list[str] = []
+    if non_tmdb_only_gaps and not force_all_seasons and not is_first_ingest:
+        gap_sources = {g["source"] for g in open_gaps_ctx}
+        for cand_src in ("tmdb", "neodb", "bangumi", "douban"):
+            if cand_src not in gap_sources:
+                would_skip_sources.append(cand_src)
 
-                    # 仅拉取缺失、在播/待播、集数变化或显式全量刷新的季，避免已完结历史季重复拉取
-                    seasons_to_fetch: list[int] = []
-                    for sn in all_season_nums:
-                        if force_all_seasons or work.needs_recheck or sn not in existing_tmdb_season_snaps:
+    if sources_filter is not None:
+        allowed = set(sources_filter)
+    elif explicit_targeted_scope:
+        allowed = {str(s).strip().lower() for s in (scope_dict.get("sources") or []) if str(s).strip()}
+    elif targeted_mode == "active" and non_tmdb_only_gaps and not force_all_seasons and not is_first_ingest:
+        allowed = {g["source"] for g in open_gaps_ctx if g["source"] in ("tmdb", "neodb", "bangumi", "douban")}
+        if not allowed:
+            allowed = {"tmdb", "neodb", "bangumi", "douban"}
+    else:
+        allowed = {"tmdb", "neodb", "bangumi", "douban"}
+
+    work_stub = _WorkSearchStub(work_ctx)
+    fetched_sources: list[str] = []
+    verified_sources: set[str] = set()
+    fetched_seasons_ok: dict[str, set[int]] = {}
+    errors: dict[str, Any] = {}
+    error_retry_after: dict[str, datetime] = {}
+    failed_seasons: dict[str, list[int]] = {}
+    unmatched_candidates: dict[str, list[dict[str, Any]]] = {}
+    season_completeness: dict[int, dict[str, Any]] = {}
+    douban_subresource_gaps: list[str] = []
+    neodb_accepted_pending = False
+    now_utc = utcnow()
+    now_iso = now_utc.isoformat()
+
+    would_skip_tmdb_seasons: list[int] = []
+    actual_skipped_tmdb_seasons: list[int] = []
+    would_reuse_en_seasons: list[int] = []
+    actual_reused_en_seasons: list[int] = []
+
+    pending_snapshots: list[tuple[str, dict[str, Any], dict[str, Any], int, str]] = []
+    pending_links: list[tuple[str, str, int, str]] = []
+
+    # ---------------- 阶段 B1：TMDB 详情 + 精准季级增量 ----------------
+    tmdb_norm: dict[str, Any] = {}
+    if "tmdb" in allowed and is_source_enabled(sources_cfg, "tmdb") and (sources_cfg["sources"]["tmdb"].get("api_key")):
+        tmdb = TMDBClient(sources_cfg)
+        try:
+            if prefetched_tmdb_raw is not None and prefetched_tmdb_norm is not None:
+                raw = prefetched_tmdb_raw
+                tmdb_norm = dict(prefetched_tmdb_norm)
+            elif media_type == "movie":
+                raw = await tmdb.fetch_movie_detail(tmdb_id)
+                tmdb_norm = tmdb.normalize_movie(raw)
+            else:
+                raw = await tmdb.fetch_tv_detail(tmdb_id)
+                tmdb_norm = tmdb.normalize_tv(raw)
+
+            if media_type == "tv":
+                sem = asyncio.Semaphore(4)
+                tmdb_seasons_overview = {
+                    int(s["season_number"]): s for s in (tmdb_norm.get("seasons") or []) if "season_number" in s
+                }
+                all_season_nums = [int(sn) for sn in (tmdb_norm.get("seasons_present") or [])]
+
+                seasons_to_fetch: list[int] = []
+                for sn in all_season_nums:
+                    existing_snap_entry = existing_snaps_ctx.get(("tmdb", sn))
+                    existing_snap_norm = existing_snap_entry["normalized_data"] if existing_snap_entry else None
+                    ov = tmdb_seasons_overview.get(sn)
+                    ov_sig = _compute_tmdb_season_overview_sig(ov)
+
+                    if explicit_targeted_scope and explicit_seasons_scope and sn not in explicit_seasons_scope:
+                        actual_skipped_tmdb_seasons.append(sn)
+                        season_completeness[sn] = {"skipped_stable": True, "tmdb_overview_sig": ov_sig}
+                        continue
+
+                    stable_ok, _stable_reason = _is_tmdb_season_stable_skippable(
+                        sn,
+                        existing_season_info=existing_seasons_ctx.get(sn),
+                        existing_tmdb_snap_norm=existing_snap_norm,
+                        tmdb_overview=ov,
+                        tmdb_gap_seasons=tmdb_gap_seasons,
+                        dispute_gap_seasons=dispute_gap_seasons,
+                        now_utc=now_utc,
+                    )
+                    if stable_ok and not force_all_seasons and not is_first_ingest:
+                        would_skip_tmdb_seasons.append(sn)
+
+                    if force_all_seasons or is_first_ingest or not existing_snap_norm:
+                        seasons_to_fetch.append(sn)
+                        continue
+
+                    if targeted_mode == "active" or explicit_targeted_scope:
+                        if stable_ok:
+                            actual_skipped_tmdb_seasons.append(sn)
+                            # 跳过稳定季绝不伪造 complete=true 或清除历史失败
+                            season_completeness[sn] = {"skipped_stable": True, "tmdb_overview_sig": ov_sig}
+                            continue
+                        seasons_to_fetch.append(sn)
+                    else:
+                        # observe 只读采样模式：保持 v1.2.5 保守行为，但记录 would_skip_tmdb_seasons 供对照验收
+                        if work_ctx["needs_recheck"]:
                             seasons_to_fetch.append(sn)
                             continue
-                        existing_s = existing_seasons_map.get(sn)
-                        ov_ep_cnt = (tmdb_seasons_overview.get(sn) or {}).get("episode_count")
-                        if existing_s is None or existing_s.season_broadcast_status != "finished":
-                            seasons_to_fetch.append(sn)
-                        elif ov_ep_cnt and existing_s.total_episodes and int(ov_ep_cnt) != int(existing_s.total_episodes):
-                            seasons_to_fetch.append(sn)
+                        if stable_ok:
+                            actual_skipped_tmdb_seasons.append(sn)
+                            season_completeness[sn] = {"skipped_stable": True, "tmdb_overview_sig": ov_sig}
                         else:
-                            season_completeness[sn] = {"complete": True, "failed_sources": []}
+                            seasons_to_fetch.append(sn)
 
-                    async def _fetch_s(snum: int) -> tuple[int, dict[str, Any], dict[str, Any] | None]:
-                        async with sem:
+                try:
+                    _season_sig = inspect.signature(tmdb.fetch_tv_season)
+                    _season_accepts_reuse = (
+                        "reuse_en_if_unchanged" in _season_sig.parameters
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _season_sig.parameters.values())
+                    )
+                except (TypeError, ValueError):
+                    _season_accepts_reuse = False
+
+                async def _fetch_s(snum: int) -> tuple[int, dict[str, Any], dict[str, Any] | None, bool]:
+                    async with sem:
+                        prev_entry = existing_snaps_ctx.get(("tmdb", snum)) or {}
+                        prev_raw = prev_entry.get("raw_payload") if isinstance(prev_entry.get("raw_payload"), dict) else {}
+                        prev_zh = prev_raw.get("zh") if isinstance(prev_raw.get("zh"), dict) else None
+                        prev_en = prev_raw.get("en") if isinstance(prev_raw.get("en"), dict) else None
+                        can_reuse_en = (targeted_mode == "active" or explicit_targeted_scope) and not force_all_seasons
+                        if _season_accepts_reuse:
+                            zh_r, en_r = await tmdb.fetch_tv_season(
+                                tmdb_id,
+                                snum,
+                                existing_en_raw=prev_en,
+                                existing_zh_raw=prev_zh,
+                                reuse_en_if_unchanged=can_reuse_en,
+                            )
+                        else:
                             zh_r, en_r = await tmdb.fetch_tv_season(tmdb_id, snum)
-                            return snum, zh_r, en_r
+                        reusable_check = tmdb._can_reuse_en_season_snapshot(zh_r, prev_zh, prev_en)
+                        if reusable_check:
+                            would_reuse_en_seasons.append(snum)
+                        actually_reused = bool(can_reuse_en and reusable_check and en_r is prev_en)
+                        if actually_reused:
+                            actual_reused_en_seasons.append(snum)
+                        return snum, zh_r, en_r, actually_reused
 
-                    season_results = (
-                        await asyncio.gather(*[_fetch_s(sn) for sn in seasons_to_fetch], return_exceptions=True)
-                        if seasons_to_fetch
-                        else []
-                    )
-                    for sn, res in zip(seasons_to_fetch, season_results):
-                        if isinstance(res, Exception):
-                            failed_seasons.setdefault("tmdb", []).append(sn)
-                            errors.setdefault("tmdb_seasons", {})[str(sn)] = str(res)
-                            season_completeness[sn] = {"complete": False, "failed_sources": ["tmdb"]}
-                            continue
-                        snum, zh_r, en_r = res
-                        s_norm = tmdb.normalize_season_episodes(snum, zh_r, en_r)
+                season_results = (
+                    await asyncio.gather(*[_fetch_s(sn) for sn in seasons_to_fetch], return_exceptions=True)
+                    if seasons_to_fetch
+                    else []
+                )
+                for sn, res in zip(seasons_to_fetch, season_results):
+                    ov_sig = _compute_tmdb_season_overview_sig(tmdb_seasons_overview.get(sn))
+                    if isinstance(res, Exception):
+                        failed_seasons.setdefault("tmdb", []).append(sn)
+                        errors.setdefault("tmdb_seasons", {})[str(sn)] = sanitize_exception_message(res, max_len=240)
+                        if getattr(res, "retry_after_at", None):
+                            error_retry_after["tmdb"] = res.retry_after_at
+                        season_completeness[sn] = {"complete": False, "failed_sources": ["tmdb"], "tmdb_overview_sig": ov_sig}
+                        continue
+                    snum, zh_r, en_r, _reused = res
+                    s_norm = tmdb.normalize_season_episodes(snum, zh_r, en_r)
+                    has_eps = bool(s_norm.get("episodes"))
+                    prev_entry = existing_snaps_ctx.get(("tmdb", snum)) or {}
+                    prev_eps = (prev_entry.get("normalized_data") or {}).get("episodes") or []
+                    # 保护已有完整分集：空列表绝不覆盖既有非空分集快照
+                    if has_eps or not prev_eps:
                         pending_snapshots.append(("tmdb", s_norm, {"zh": zh_r, "en": en_r}, snum, f"{tmdb_id}:S{snum}"))
-                        has_eps = bool(s_norm.get("episodes"))
-                        season_completeness[snum] = {
-                            "complete": has_eps,
-                            "failed_sources": [],
-                            "last_complete_sync_at": now_iso if has_eps else None,
-                        }
+                    if has_eps:
+                        fetched_seasons_ok.setdefault("tmdb", set()).add(snum)
+                    season_completeness[snum] = {
+                        "complete": has_eps,
+                        "failed_sources": [] if has_eps else ["tmdb_empty"],
+                        "last_complete_sync_at": now_iso if has_eps else None,
+                        "tmdb_overview_sig": ov_sig,
+                    }
 
-                    detailed_groups: list[dict[str, Any]] = []
-                    for g in (tmdb_norm.get("episode_groups") or [])[:3]:
-                        gdetail = await tmdb.fetch_episode_group_detail(g["group_id"])
-                        if gdetail:
-                            sub_groups = [
-                                {
-                                    "name": sg.get("name"),
-                                    "order": sg.get("order"),
-                                    "episodes": [
-                                        {
-                                            "season_number": ep.get("season_number"),
-                                            "episode_number": ep.get("episode_number"),
-                                            "order": ep.get("order"),
-                                        }
-                                        for ep in (sg.get("episodes") or [])
-                                    ],
-                                }
-                                for sg in (gdetail.get("groups") or [])
-                            ]
-                            detailed_groups.append({**g, "groups_data": sub_groups})
-                    tmdb_norm["episode_groups_detailed"] = detailed_groups
+                detailed_groups: list[dict[str, Any]] = []
+                for g in (tmdb_norm.get("episode_groups") or [])[:3]:
+                    gdetail = await tmdb.fetch_episode_group_detail(g["group_id"])
+                    if gdetail:
+                        sub_groups = [
+                            {
+                                "name": sg.get("name"),
+                                "order": sg.get("order"),
+                                "episodes": [
+                                    {
+                                        "season_number": ep.get("season_number"),
+                                        "episode_number": ep.get("episode_number"),
+                                        "order": ep.get("order"),
+                                    }
+                                    for ep in (sg.get("episodes") or [])
+                                ],
+                            }
+                            for sg in (gdetail.get("groups") or [])
+                        ]
+                        detailed_groups.append({**g, "groups_data": sub_groups})
+                tmdb_norm["episode_groups_detailed"] = detailed_groups
 
-                pending_snapshots.append(("tmdb", tmdb_norm, raw, -1, str(tmdb_id)))
-                for src_k, ext_v in (tmdb_norm.get("external_ids") or {}).items():
-                    if ext_v:
-                        pending_links.append((src_k, str(ext_v), -1, ""))
-                        ext_map_work.setdefault(src_k, str(ext_v))
-                fetched_sources.append("tmdb")
-            except Exception as exc:
-                errors["tmdb"] = str(exc)
+            pending_snapshots.append(("tmdb", tmdb_norm, raw, -1, str(tmdb_id)))
+            for src_k, ext_v in (tmdb_norm.get("external_ids") or {}).items():
+                if ext_v:
+                    pending_links.append((src_k, str(ext_v), -1, ""))
+                    ext_map_work.setdefault(src_k, str(ext_v))
+            fetched_sources.append("tmdb")
+            if not failed_seasons.get("tmdb"):
+                verified_sources.add("tmdb")
+        except Exception as exc:
+            errors["tmdb"] = sanitize_exception_message(exc, max_len=240)
+            if getattr(exc, "retry_after_at", None):
+                error_retry_after["tmdb"] = exc.retry_after_at
 
-        # 严格判定是否为动漫作品：非动漫作品一律不绑定、不抓取、不保留任何 Bangumi 数据
-        if (work.field_locks or {}).get("is_anime") or (work.field_locks or {}).get("category_group"):
-            is_anime_flag = bool(work.is_anime or work.category_group == "anime")
-        elif tmdb_norm:
-            is_anime_flag = bool(tmdb_norm.get("is_anime"))
-        else:
-            is_anime_flag = bool(
-                work.is_anime
-                or work.category_group == "anime"
-                or any("动画" in str(g) or str(g).lower() == "animation" for g in (work.genres or []))
-            )
+    # 严格判定是否为动漫作品：非动漫作品一律不绑定、不抓取、不保留任何 Bangumi 数据
+    if (work_ctx["field_locks"]).get("is_anime") or (work_ctx["field_locks"]).get("category_group"):
+        is_anime_flag = bool(work_ctx["is_anime"] or work_ctx["category_group"] == "anime")
+    elif tmdb_norm:
+        is_anime_flag = bool(tmdb_norm.get("is_anime"))
+    else:
+        is_anime_flag = bool(
+            work_ctx["is_anime"]
+            or work_ctx["category_group"] == "anime"
+            or any("动画" in str(g) or str(g).lower() == "animation" for g in (work_ctx["genres"] or []))
+        )
 
-        if not is_anime_flag:
-            allowed.discard("bangumi")
-            ext_map_work.pop("bangumi", None)
-            for k in [k for k in ext_map_season if k[1] == "bangumi"]:
-                ext_map_season.pop(k, None)
+    if not is_anime_flag:
+        allowed.discard("bangumi")
+        ext_map_work.pop("bangumi", None)
+        for k in [k for k in ext_map_season if k[1] == "bangumi"]:
+            ext_map_season.pop(k, None)
 
-        # ---------------- 2. NeoDB 跨站路由枢纽 ----------------
-        neodb_norm: dict[str, Any] | None = None
-        if "neodb" in allowed and is_source_enabled(sources_cfg, "neodb"):
-            neodb = NeoDBClient(sources_cfg)
-            try:
-                tmdb_url = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
+    # ---------------- 阶段 B2：NeoDB 跨站路由枢纽（202/429/单季隔离保护） ----------------
+    neodb_norm: dict[str, Any] | None = None
+    if "neodb" in allowed and is_source_enabled(sources_cfg, "neodb"):
+        neodb = NeoDBClient(sources_cfg)
+        try:
+            tmdb_url = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
+            raw_neo: dict[str, Any] | None = None
+            if ext_map_work.get("neodb"):
+                raw_neo = await neodb.fetch_by_uuid(ext_map_work["neodb"], media_type=media_type)
+            if raw_neo is None:
+                raw_neo = await neodb.fetch_by_external_url(tmdb_url)
+
+            if isinstance(raw_neo, dict) and raw_neo.get("_neodb_status") == "accepted_pending":
+                # HTTP 202 处理中：严禁降级为片名模糊搜索，延后核验并保留已有可信绑定与快照
+                neodb_accepted_pending = True
                 raw_neo = None
-                if ext_map_work.get("neodb"):
-                    raw_neo = await neodb.fetch_by_uuid(ext_map_work["neodb"], media_type=media_type)
-                if raw_neo is None:
-                    raw_neo = await neodb.fetch_by_external_url(tmdb_url)
-                if raw_neo is None and work.title:
-                    hits = await neodb.search_catalog(work.title, media_type=media_type)
-                    matched_neo, low_neo = _select_confident_search_hit(
-                        hits,
-                        work=work,
-                        media_type=media_type,
-                        title_keys=("title", "display_title", "orig_title"),
-                        year_key="year",
-                        type_key="category",
-                    )
-                    if matched_neo is not None:
-                        raw_neo = matched_neo
-                    elif low_neo:
-                        unmatched_candidates["neodb"] = low_neo
+            elif raw_neo is None and work_stub.title:
+                hits = await neodb.search_catalog(work_stub.title, media_type=media_type)
+                matched_neo, low_neo = _select_confident_search_hit(
+                    hits,
+                    work=work_stub,
+                    media_type=media_type,
+                    title_keys=("title", "display_title", "orig_title"),
+                    year_key="year",
+                    type_key="category",
+                )
+                if matched_neo is not None:
+                    raw_neo = matched_neo
+                elif low_neo:
+                    unmatched_candidates["neodb"] = low_neo
 
-                if raw_neo:
-                    neodb_norm = neodb.normalize(raw_neo)
+            if raw_neo:
+                neodb_norm = neodb.normalize(raw_neo)
+                rkind = str(neodb_norm.get("resource_kind") or media_type)
+                neo_snum_raw = neodb_norm.get("season_number")
+                neo_snum = int(neo_snum_raw) if isinstance(neo_snum_raw, int) and neo_snum_raw >= 1 else None
+                is_single_season_entry = (media_type == "tv" and rkind == "tv_season")
+
+                if is_single_season_entry:
+                    # 单季级条目与全剧分开存储：禁止把单季覆盖为作品级全剧，也禁止把非 S01 单季强行继承到 S01
+                    target_sn = neo_snum if neo_snum is not None else -1
+                    pending_snapshots.append(("neodb", neodb_norm, raw_neo, target_sn, neodb_norm.get("neodb_uuid") or ""))
+                    allowed_season_srcs = ("douban", "bangumi", "neodb") if is_anime_flag else ("douban", "neodb")
+                    for src_k, ext_v in (neodb_norm.get("external_ids") or {}).items():
+                        if src_k == "imdb" and ext_v:
+                            pending_links.append((src_k, str(ext_v), -1, ""))
+                            ext_map_work.setdefault(src_k, str(ext_v))
+                        elif src_k in allowed_season_srcs and ext_v and neo_snum is not None:
+                            pending_links.append((src_k, str(ext_v), neo_snum, ""))
+                            ext_map_season[(neo_snum, src_k)] = str(ext_v)
+                else:
                     pending_snapshots.append(("neodb", neodb_norm, raw_neo, -1, neodb_norm.get("neodb_uuid") or ""))
                     allowed_ext_srcs = ("douban", "bangumi", "imdb", "neodb") if is_anime_flag else ("douban", "imdb", "neodb")
                     allowed_season_srcs = ("douban", "bangumi", "neodb") if is_anime_flag else ("douban", "neodb")
@@ -508,72 +812,102 @@ async def enrich_work_full(
                             if media_type == "tv" and src_k in allowed_season_srcs and (1, src_k) not in ext_map_season:
                                 pending_links.append((src_k, str(ext_v), 1, ""))
                                 ext_map_season[(1, src_k)] = str(ext_v)
-                    fetched_sources.append("neodb")
-            except Exception as exc:
-                errors["neodb"] = str(exc)
+                fetched_sources.append("neodb")
+                verified_sources.add("neodb")
+            elif not neodb_accepted_pending and "neodb" not in unmatched_candidates:
+                # 正常确认上游 404/无收录，视为已完成一次有效核验
+                verified_sources.add("neodb")
+        except Exception as exc:
+            errors["neodb"] = sanitize_exception_message(exc, max_len=240)
+            if getattr(exc, "retry_after_at", None):
+                error_retry_after["neodb"] = exc.retry_after_at
 
-        # ---------------- 3. Bangumi 番组计划（仅限动漫作品抓取） ----------------
-        if is_anime_flag and "bangumi" in allowed and is_source_enabled(sources_cfg, "bangumi"):
-            bgm = BangumiClient(sources_cfg)
-            try:
-                bgm_id_w = ext_map_season.get((1, "bangumi")) or ext_map_work.get("bangumi")
-                if not bgm_id_w and (work.original_title or work.title):
-                    hits = await bgm.search_anime(work.original_title or work.title)
-                    matched_bgm, low_bgm = _select_confident_search_hit(
-                        hits,
-                        work=work,
-                        media_type=media_type,
-                        title_keys=("name_cn", "name"),
-                        date_key="date",
-                    )
-                    if matched_bgm is not None and matched_bgm.get("id"):
-                        bgm_id_w = str(matched_bgm["id"])
-                    elif low_bgm:
-                        unmatched_candidates["bangumi"] = low_bgm
+    # ---------------- 阶段 B3：Bangumi 番组计划（仅限动漫作品 + 任务时间预算） ----------------
+    if is_anime_flag and "bangumi" in allowed and is_source_enabled(sources_cfg, "bangumi"):
+        bgm = BangumiClient(sources_cfg)
+        bgm_deadline = time.monotonic() + 35.0
+        try:
+            bgm_id_w = ext_map_season.get((1, "bangumi")) or ext_map_work.get("bangumi")
+            if not bgm_id_w and (work_stub.original_title or work_stub.title):
+                hits = await bgm.search_anime(work_stub.original_title or work_stub.title)
+                matched_bgm, low_bgm = _select_confident_search_hit(
+                    hits,
+                    work=work_stub,
+                    media_type=media_type,
+                    title_keys=("name_cn", "name"),
+                    date_key="date",
+                )
+                if matched_bgm is not None and matched_bgm.get("id"):
+                    bgm_id_w = str(matched_bgm["id"])
+                elif low_bgm:
+                    unmatched_candidates["bangumi"] = low_bgm
 
-                if bgm_id_w:
-                    subj = await bgm.fetch_subject(bgm_id_w)
-                    eps = await bgm.fetch_episodes(bgm_id_w) if media_type == "tv" else []
-                    chars, persons = await asyncio.gather(
-                        bgm.fetch_characters(bgm_id_w),
-                        bgm.fetch_persons(bgm_id_w),
-                    )
-                    bgm_norm = bgm.normalize(subj, eps, chars, persons)
-                    bgm_url = f"https://bgm.tv/subject/{bgm_id_w}"
-                    pending_links.append(("bangumi", bgm_id_w, -1, bgm_url))
-                    pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, -1, bgm_id_w))
-                    if media_type == "tv":
-                        pending_links.append(("bangumi", bgm_id_w, 1, bgm_url))
-                        ext_map_season[(1, "bangumi")] = bgm_id_w
-                        pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, 1, bgm_id_w))
-                    fetched_sources.append("bangumi")
-            except Exception as exc:
-                errors["bangumi"] = str(exc)
+            if bgm_id_w:
+                subj = await bgm.fetch_subject(bgm_id_w, task_deadline=bgm_deadline)
+                eps = await bgm.fetch_episodes(bgm_id_w, task_deadline=bgm_deadline) if media_type == "tv" else []
+                chars, persons = await asyncio.gather(
+                    bgm.fetch_characters(bgm_id_w, task_deadline=bgm_deadline),
+                    bgm.fetch_persons(bgm_id_w, task_deadline=bgm_deadline),
+                )
+                bgm_norm = bgm.normalize(subj, eps, chars, persons)
+                bgm_url = f"https://bgm.tv/subject/{bgm_id_w}"
+                pending_links.append(("bangumi", bgm_id_w, -1, bgm_url))
+                pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, -1, bgm_id_w))
+                if media_type == "tv":
+                    pending_links.append(("bangumi", bgm_id_w, 1, bgm_url))
+                    ext_map_season[(1, "bangumi")] = bgm_id_w
+                    pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, 1, bgm_id_w))
+                fetched_sources.append("bangumi")
+                verified_sources.add("bangumi")
+            elif "bangumi" not in unmatched_candidates:
+                verified_sources.add("bangumi")
+        except Exception as exc:
+            errors["bangumi"] = sanitize_exception_message(exc, max_len=240)
+            if getattr(exc, "retry_after_at", None):
+                error_retry_after["bangumi"] = exc.retry_after_at
 
-            for (snum, src_name), s_bgm_id in list(ext_map_season.items()):
-                if src_name == "bangumi" and snum >= 2:
-                    try:
-                        s_subj = await bgm.fetch_subject(s_bgm_id)
-                        s_eps = await bgm.fetch_episodes(s_bgm_id)
-                        s_norm = bgm.normalize(s_subj, s_eps)
-                        pending_snapshots.append(("bangumi", s_norm, {"subject": s_subj}, snum, s_bgm_id))
-                    except Exception as sexc:
-                        failed_seasons.setdefault("bangumi", []).append(int(snum))
-                        errors.setdefault("bangumi_seasons", {})[str(snum)] = str(sexc)
-                        sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
-                        sc["complete"] = False
-                        sc["failed_sources"].append("bangumi")
+        for (snum, src_name), s_bgm_id in list(ext_map_season.items()):
+            if src_name == "bangumi" and snum >= 2:
+                try:
+                    s_subj = await bgm.fetch_subject(s_bgm_id, task_deadline=bgm_deadline)
+                    s_eps = await bgm.fetch_episodes(s_bgm_id, task_deadline=bgm_deadline)
+                    s_norm = bgm.normalize(s_subj, s_eps)
+                    pending_snapshots.append(("bangumi", s_norm, {"subject": s_subj}, snum, s_bgm_id))
+                    fetched_seasons_ok.setdefault("bangumi", set()).add(int(snum))
+                except Exception as sexc:
+                    failed_seasons.setdefault("bangumi", []).append(int(snum))
+                    errors.setdefault("bangumi_seasons", {})[str(snum)] = sanitize_exception_message(sexc, max_len=240)
+                    sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
+                    sc["complete"] = False
+                    sc.setdefault("failed_sources", []).append("bangumi")
 
-        # ---------------- 4. 豆瓣权威源（与 TMDB 构成双核心权威） ----------------
-        if "douban" in allowed and is_source_enabled(sources_cfg, "douban"):
-            douban_id_s1 = ext_map_season.get((1, "douban")) or ext_map_work.get("douban")
-            douban = DoubanClient(sources_cfg)
-            try:
-                if not douban_id_s1 and work.title:
-                    hits = await douban.search_subject(work.title)
+    # ---------------- 阶段 B4：豆瓣权威源（含子资源局部补抓与缺口上报） ----------------
+    if "douban" in allowed and is_source_enabled(sources_cfg, "douban"):
+        douban_id_s1 = ext_map_season.get((1, "douban")) or ext_map_work.get("douban")
+        douban = DoubanClient(sources_cfg)
+        existing_db_snap = existing_snaps_ctx.get(("douban", -1)) or {}
+        existing_db_raw = existing_db_snap.get("raw_payload") if isinstance(existing_db_snap.get("raw_payload"), dict) else {}
+        only_subresources = (
+            explicit_targeted_scope
+            and explicit_rkinds_scope == {"subresources"}
+            and bool(douban_id_s1)
+            and bool(existing_db_raw.get("id"))
+        )
+        try:
+            if only_subresources and douban_id_s1:
+                prev_gaps = [str(x).split(":", 1)[0] for x in (existing_db_raw.get("_subresource_gaps") or []) if x]
+                res_db = await douban.fetch_subresources_only(
+                    douban_id_s1,
+                    existing_db_raw,
+                    media_type=media_type,
+                    only_targets=prev_gaps or None,
+                )
+            else:
+                if not douban_id_s1 and work_stub.title:
+                    hits = await douban.search_subject(work_stub.title)
                     matched_db, low_db = _select_confident_search_hit(
                         hits,
-                        work=work,
+                        work=work_stub,
                         media_type=media_type,
                         title_keys=("title", "name"),
                         year_key="year",
@@ -583,68 +917,97 @@ async def enrich_work_full(
                         douban_id_s1 = str(matched_db["douban_id"])
                     elif low_db:
                         unmatched_candidates["douban"] = low_db
+                res_db = await douban.fetch_subject(douban_id_s1, media_type=media_type) if douban_id_s1 else None
 
-                if douban_id_s1:
-                    res_db = await douban.fetch_subject(douban_id_s1, media_type=media_type)
-                    db_norm = res_db["normalized"]
-                    db_url = f"https://movie.douban.com/subject/{douban_id_s1}/"
-                    pending_links.append(("douban", douban_id_s1, -1, db_url))
-                    if (db_norm.get("external_ids") or {}).get("imdb"):
-                        pending_links.append(("imdb", db_norm["external_ids"]["imdb"], -1, ""))
-                    pending_snapshots.append(("douban", db_norm, res_db["raw"], -1, douban_id_s1))
-                    if media_type == "tv":
-                        pending_links.append(("douban", douban_id_s1, 1, db_url))
-                        pending_snapshots.append(("douban", db_norm, res_db["raw"], 1, douban_id_s1))
-                    fetched_sources.append("douban")
-            except Exception as exc:
-                errors["douban"] = str(exc)
+            if douban_id_s1 and res_db is not None:
+                db_norm = res_db["normalized"]
+                db_raw = res_db["raw"]
+                sub_gaps = list(db_norm.get("subresource_gaps") or db_raw.get("_subresource_gaps") or [])
+                if sub_gaps:
+                    douban_subresource_gaps.extend(str(x) for x in sub_gaps)
+                db_url = f"https://movie.douban.com/subject/{douban_id_s1}/"
+                pending_links.append(("douban", douban_id_s1, -1, db_url))
+                if (db_norm.get("external_ids") or {}).get("imdb"):
+                    pending_links.append(("imdb", db_norm["external_ids"]["imdb"], -1, ""))
+                pending_snapshots.append(("douban", db_norm, db_raw, -1, douban_id_s1))
+                if media_type == "tv":
+                    pending_links.append(("douban", douban_id_s1, 1, db_url))
+                    pending_snapshots.append(("douban", db_norm, db_raw, 1, douban_id_s1))
+                fetched_sources.append("douban")
+                verified_sources.add("douban")
+            elif "douban" not in unmatched_candidates:
+                verified_sources.add("douban")
+        except Exception as exc:
+            errors["douban"] = sanitize_exception_message(exc, max_len=240)
+            if getattr(exc, "retry_after_at", None):
+                error_retry_after["douban"] = exc.retry_after_at
 
+        if not only_subresources:
             for (snum, src_name), s_db_id in list(ext_map_season.items()):
                 if src_name == "douban" and snum >= 2:
+                    if explicit_targeted_scope and explicit_seasons_scope and snum not in explicit_seasons_scope:
+                        continue
                     try:
                         s_res = await douban.fetch_subject(s_db_id, media_type=media_type)
+                        s_sub_gaps = list((s_res["normalized"].get("subresource_gaps") or s_res["raw"].get("_subresource_gaps") or []))
+                        if s_sub_gaps:
+                            douban_subresource_gaps.extend(f"S{snum}:{x}" for x in s_sub_gaps)
                         pending_snapshots.append(("douban", s_res["normalized"], s_res["raw"], snum, s_db_id))
+                        fetched_seasons_ok.setdefault("douban", set()).add(int(snum))
                     except Exception as sexc:
                         failed_seasons.setdefault("douban", []).append(int(snum))
-                        errors.setdefault("douban_seasons", {})[str(snum)] = str(sexc)
+                        errors.setdefault("douban_seasons", {})[str(snum)] = sanitize_exception_message(sexc, max_len=240)
                         sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
                         sc["complete"] = False
-                        sc["failed_sources"].append("douban")
+                        sc.setdefault("failed_sources", []).append("douban")
 
-        # ---------------- 4.5 写事务外预取 MediaFlow PT（避免外部 HTTP 慢请求长占写锁） ----------------
-        prefetched_pt: dict[int, Any] = {}
-        mf_cfg = (runtime_cfg or {}).get("mediaflow") or {}
-        if media_type == "tv" and mf_cfg.get("enabled") and mf_cfg.get("base_url"):
-            # 汇总已有与本轮新抓取的 TMDB/豆瓣单季总集数，仅对分歧季提前发起 PT 检索
-            merged_s_ep: dict[int, dict[str, int]] = {}
-            for snap in existing_snaps_all:
-                if snap.season_number > 0 and snap.source in ("tmdb", "douban"):
-                    ep_v = (snap.normalized_data or {}).get("total_episodes")
-                    if isinstance(ep_v, int) and ep_v > 0:
-                        merged_s_ep.setdefault(snap.season_number, {})[snap.source] = ep_v
-            for src_n, norm_d, _, snum, _ in pending_snapshots:
-                if snum > 0 and src_n in ("tmdb", "douban"):
-                    ep_v = norm_d.get("total_episodes")
-                    if isinstance(ep_v, int) and ep_v > 0:
-                        merged_s_ep.setdefault(snum, {})[src_n] = ep_v
-            for snum, cands in merged_s_ep.items():
-                if cands.get("tmdb") and cands.get("douban") and cands["tmdb"] != cands["douban"]:
-                    s_obj = existing_seasons_map.get(snum)
-                    if s_obj and (s_obj.field_locks or {}).get("total_episodes"):
-                        continue
-                    prefetched_pt[snum] = await query_mediaflow_pt(
-                        runtime_cfg,
-                        title=work.title,
-                        original_title=work.original_title,
-                        en_title=work.en_title,
-                        aliases=work.aliases,
-                        is_anime=is_anime_flag,
-                        tmdb_id=work.tmdb_id,
-                        season_number=snum,
-                        year=(s_obj.season_year if s_obj else None) or work.release_year,
-                    )
+    # ---------------- 阶段 B5：写事务外按需预取 MediaFlow PT ----------------
+    prefetched_pt: dict[int, Any] = {}
+    mf_cfg = (runtime_cfg or {}).get("mediaflow") or {}
+    should_check_pt = (
+        media_type == "tv"
+        and mf_cfg.get("enabled")
+        and mf_cfg.get("base_url")
+        and (not explicit_targeted_scope or ("tmdb" in allowed or "douban" in allowed))
+    )
+    if should_check_pt:
+        merged_s_ep: dict[int, dict[str, int]] = {}
+        for (src_n, snum), snap_entry in existing_snaps_ctx.items():
+            if snum > 0 and src_n in ("tmdb", "douban"):
+                ep_v = (snap_entry.get("normalized_data") or {}).get("total_episodes")
+                if isinstance(ep_v, int) and ep_v > 0:
+                    merged_s_ep.setdefault(snum, {})[src_n] = ep_v
+        for src_n, norm_d, _, snum, _ in pending_snapshots:
+            if snum > 0 and src_n in ("tmdb", "douban"):
+                ep_v = norm_d.get("total_episodes")
+                if isinstance(ep_v, int) and ep_v > 0:
+                    merged_s_ep.setdefault(snum, {})[src_n] = ep_v
+        for snum, cands in merged_s_ep.items():
+            if cands.get("tmdb") and cands.get("douban") and cands["tmdb"] != cands["douban"]:
+                s_info = existing_seasons_ctx.get(snum) or {}
+                if (s_info.get("field_locks") or {}).get("total_episodes"):
+                    continue
+                prefetched_pt[snum] = await query_mediaflow_pt(
+                    runtime_cfg,
+                    title=work_stub.title,
+                    original_title=work_stub.original_title,
+                    en_title=work_stub.en_title,
+                    aliases=work_stub.aliases,
+                    is_anime=is_anime_flag,
+                    tmdb_id=tmdb_id,
+                    season_number=snum,
+                    year=s_info.get("season_year") or work_stub.release_year,
+                )
 
-        # ---------------- 5. 原子落库：快照 + 外部绑定 + 融合 + 版本 + 变更事件一次性提交 ----------------
+    # ---------------- 阶段 C：短写事务复核租约/人工锁 + 原子落库 + 缺口台账对账 ----------------
+    async with factory() as session:
+        work = await session.get(Work, work_id)
+        if work is None:
+            raise RuntimeError(f"作品记录在采集期间被移除 ({media_type}:{tmdb_id})")
+
+        prior_needs_recheck = bool(work.needs_recheck)
+        prior_summary = str(work.adjudication_summary or "")
+
         for src_name, norm_data, raw_data, snum, ext_id in pending_snapshots:
             await upsert_source_snapshot(
                 session,
@@ -658,24 +1021,6 @@ async def enrich_work_full(
         for src_k, ext_v, snum, ext_url in pending_links:
             await upsert_external_link(session, work.id, src_k, ext_v, season_number=snum, external_url=ext_url)
 
-        # 保留既有待复核状态：局部单源重抓或跳过未启用源时，不得代为销账未验证的历史待复核标记（修复 E10）
-        prior_needs_recheck = bool(work.needs_recheck)
-        prior_summary = str(work.adjudication_summary or "")
-        expected_enabled_sources: set[str] = set()
-        if is_source_enabled(sources_cfg, "tmdb") and (sources_cfg["sources"]["tmdb"].get("api_key")):
-            expected_enabled_sources.add("tmdb")
-        if is_source_enabled(sources_cfg, "neodb"):
-            expected_enabled_sources.add("neodb")
-        if is_source_enabled(sources_cfg, "douban"):
-            expected_enabled_sources.add("douban")
-        if is_anime_flag and is_source_enabled(sources_cfg, "bangumi"):
-            expected_enabled_sources.add("bangumi")
-        is_partial_scope_run = (
-            sources_filter is not None
-            and not expected_enabled_sources.issubset(allowed)
-        )
-
-        # 非动漫作品不再参与融合，但保留历史原始 SourceSnapshot 证据以防误切丢证
         fusion_res = await fuse_work_from_snapshots(
             session,
             work,
@@ -684,47 +1029,93 @@ async def enrich_work_full(
             season_completeness=season_completeness or None,
         )
 
-        enrichment_complete = (len(errors) == 0 and len(failed_seasons) == 0)
+        seasons_rows = list((await session.scalars(select(Season).where(Season.work_id == work.id))).all())
+        dispute_seasons: set[int] = set()
+        resolved_dispute_seasons: set[int] = set()
+        for s_row in seasons_rows:
+            if s_row.season_number <= 0:
+                continue
+            if s_row.adjudication_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound"):
+                dispute_seasons.add(int(s_row.season_number))
+            elif (
+                s_row.adjudication_source in ("tmdb_douban_consensus", "mediaflow_pt_verified")
+                or bool((s_row.field_locks or {}).get("total_episodes"))
+            ):
+                resolved_dispute_seasons.add(int(s_row.season_number))
+
+        gap_res = await reconcile_work_gaps_after_enrich(
+            session,
+            work,
+            sources_cfg=sources_cfg,
+            is_anime=is_anime_flag,
+            prior_needs_recheck=prior_needs_recheck,
+            verified_sources=verified_sources,
+            errors=errors,
+            error_retry_after=error_retry_after,
+            failed_seasons=failed_seasons,
+            fetched_seasons_ok=fetched_seasons_ok,
+            unmatched_candidates=unmatched_candidates,
+            douban_subresource_gaps=douban_subresource_gaps,
+            neodb_accepted_pending=neodb_accepted_pending,
+            dispute_seasons=dispute_seasons,
+            resolved_dispute_seasons=resolved_dispute_seasons,
+            now=now_utc,
+        )
+
+        enrichment_complete = (
+            len(errors) == 0
+            and len(failed_seasons) == 0
+            and len(douban_subresource_gaps) == 0
+            and not neodb_accepted_pending
+        )
         partial_notes: list[str] = []
         if "douban" in errors and "douban" in allowed and is_source_enabled(sources_cfg, "douban"):
             partial_notes.append("豆瓣通道暂忙/冷却，已排入周期自动重抓补齐")
+        if douban_subresource_gaps:
+            partial_notes.append(f"豆瓣可选子资源未补齐({','.join(douban_subresource_gaps[:4])})，已登记局部缺口")
+        if neodb_accepted_pending:
+            partial_notes.append("NeoDB 返回 202 处理中，已登记延后核验")
         if failed_seasons:
-            fs_desc = ", ".join(f"{src}:S{'/S'.join(str(x) for x in sorted(set(slist)))}" for src, slist in sorted(failed_seasons.items()))
+            fs_desc = ", ".join(
+                f"{src}:S{'/S'.join(str(x) for x in sorted(set(slist)))}" for src, slist in sorted(failed_seasons.items())
+            )
             partial_notes.append(f"部分季抓取失败({fs_desc})，已排入自动复核")
         elif errors and not partial_notes:
             partial_notes.append(f"部分外部源异常({','.join(sorted(errors.keys()))})，已排入自动复核")
         if unmatched_candidates:
-            work.needs_recheck = True
             partial_notes.append(f"跨源匹配置信度不足({','.join(sorted(unmatched_candidates.keys()))})，已跳过盲绑待复查")
+        if gap_res["paused_count"] > 0 and gap_res["open_count"] == 0:
+            paused_srcs = sorted({g.source for g in gap_res["paused_gaps"]})
+            partial_notes.append(f"未解决源已暂停({','.join(paused_srcs)})，保留复核记录不销账")
 
-        # 局部范围重抓或本次未真正验证过任何源时，保留先前的 needs_recheck 与去重后的未解决说明，绝不误销账也不重复叠加文本
-        if prior_needs_recheck and (is_partial_scope_run or not fetched_sources):
-            work.needs_recheck = True
+        work.needs_recheck = bool(gap_res["has_unresolved"])
+
+        if prior_needs_recheck and work.needs_recheck and not partial_notes and not fetched_sources:
             cur_summary = str(work.adjudication_summary or "")
             for part in (p.strip() for p in prior_summary.split("；") if p.strip()):
                 if part not in cur_summary:
                     cur_summary = f"{cur_summary}；{part}" if cur_summary else part
             work.adjudication_summary = cur_summary
 
-        if not enrichment_complete:
-            work.needs_recheck = True
-            for note in partial_notes:
-                if note not in (work.adjudication_summary or ""):
-                    work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
-            work.sync_status = "partial"
-        else:
-            if partial_notes:
-                for note in partial_notes:
-                    if note not in (work.adjudication_summary or ""):
-                        work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
-            if work.sync_status in ("skeleton", "enriching"):
-                work.sync_status = "ready"
-            elif not work.needs_recheck:
-                work.sync_status = "ready"
+        for note in partial_notes:
+            if note not in (work.adjudication_summary or ""):
+                work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
 
-        seasons_rows = list((await session.scalars(select(Season).where(Season.work_id == work.id))).all())
+        if not enrichment_complete:
+            work.sync_status = "partial"
+        elif work.sync_status in ("skeleton", "enriching"):
+            work.sync_status = "ready"
+        elif not work.needs_recheck:
+            work.sync_status = "ready"
+
         work.last_synced_at = utcnow()
-        work.next_check_at = compute_next_check_at(work, seasons_rows, runtime_cfg.get("scheduler") or {})
+        work.next_check_at = compute_effective_next_check_at(
+            work,
+            seasons_rows,
+            gap_res["open_gaps"],
+            sched_cfg,
+            now=now_utc,
+        )
         await session.flush()
 
         after_meta_fp = await compute_work_business_fingerprint(session, work, include_assets=False)
@@ -746,46 +1137,27 @@ async def enrich_work_full(
         if metadata_changed:
             await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
 
-        # ---------------- 6. 视觉资产独立落盘（仅在资产路径变化时发出 assets 变更事件） ----------------
+        work_sync_status = str(work.sync_status)
+        work_data_version = int(work.data_version)
         poster_locked = bool((work.field_locks or {}).get("poster_source_url"))
-        has_valid_work_poster = False
-        if work.poster_local_path:
-            try:
-                has_valid_work_poster = resolve_local_poster_file(work.poster_local_path).exists()
-            except Exception:
-                has_valid_work_poster = False
+        cur_poster_local_path = work.poster_local_path
+        cur_poster_source_url = work.poster_source_url
 
-        new_work_poster_rel: str | None = None
-        if not (poster_locked and has_valid_work_poster):
-            if force_download_posters or not has_valid_work_poster:
-                poster_candidates: list[str] = []
-                if work.poster_source_url:
-                    poster_candidates.append(work.poster_source_url)
-                # 若首选源海报下载失败（例如豆瓣防盗链/超时），自动按多源快照回退尝试 TMDB 等其他源海报
-                snap_rows = list(
-                    (
-                        await session.scalars(
-                            select(SourceSnapshot).where(
-                                SourceSnapshot.work_id == work.id,
-                                SourceSnapshot.season_number == -1,
-                            )
-                        )
-                    ).all()
+        # 预读海报候选与演职员列表，关闭写事务后再做图片网络下载
+        snap_rows_for_poster = list(
+            (
+                await session.scalars(
+                    select(SourceSnapshot).where(
+                        SourceSnapshot.work_id == work.id,
+                        SourceSnapshot.season_number == -1,
+                    )
                 )
-                snap_poster_by_src = {
-                    s.source: str((s.normalized_data or {}).get("poster_source_url") or "").strip()
-                    for s in snap_rows
-                }
-                for fallback_src in ("tmdb", "douban", "bangumi", "neodb"):
-                    cand_url = snap_poster_by_src.get(fallback_src) or ""
-                    if cand_url and cand_url not in poster_candidates:
-                        poster_candidates.append(cand_url)
-                for cand_url in poster_candidates:
-                    rel = await download_and_persist_poster(media_type, tmdb_id, cand_url, sources_cfg)
-                    if rel:
-                        new_work_poster_rel = rel
-                        break
-
+            ).all()
+        )
+        snap_poster_by_src = {
+            s.source: str((s.normalized_data or {}).get("poster_source_url") or "").strip()
+            for s in snap_rows_for_poster
+        }
         person_rows = list(
             (
                 await session.scalars(
@@ -796,64 +1168,143 @@ async def enrich_work_full(
                 )
             ).all()
         )
-        unique_persons = list({p.id: p for p in person_rows}.values())
-        avatar_sem = asyncio.Semaphore(6)
+        unique_person_tasks = [
+            (int(p.id), p.avatar_local_path, p.avatar_source_url)
+            for p in list({p.id: p for p in person_rows}.values())
+        ]
 
-        def _has_local_avatar_on_disk(p: Person) -> bool:
-            if not p.avatar_local_path:
-                return False
-            try:
-                return resolve_local_poster_file(p.avatar_local_path).exists()
-            except Exception:
-                return False
+    # ---------------- 阶段 D：视觉资产事务外独立下载 + 短事务落盘 ----------------
+    has_valid_work_poster = False
+    if cur_poster_local_path:
+        try:
+            has_valid_work_poster = resolve_local_poster_file(cur_poster_local_path).exists()
+        except Exception:
+            has_valid_work_poster = False
 
-        async def _persist_avatar(p: Person) -> tuple[int, str | None]:
-            if _has_local_avatar_on_disk(p):
-                return p.id, p.avatar_local_path
-            if not p.avatar_source_url:
-                return p.id, None
-            async with avatar_sem:
-                rel_p = await download_and_persist_person_avatar(p.id, p.avatar_source_url, sources_cfg)
-                return p.id, rel_p
+    new_work_poster_rel: str | None = None
+    if not (poster_locked and has_valid_work_poster):
+        if force_download_posters or not has_valid_work_poster:
+            poster_candidates: list[str] = []
+            if cur_poster_source_url and not is_douban_placeholder_image(cur_poster_source_url):
+                poster_candidates.append(cur_poster_source_url)
+            for fallback_src in ("tmdb", "douban", "bangumi", "neodb"):
+                cand_url = snap_poster_by_src.get(fallback_src) or ""
+                if cand_url and not is_douban_placeholder_image(cand_url) and cand_url not in poster_candidates:
+                    poster_candidates.append(cand_url)
+            for cand_url in poster_candidates:
+                rel = await download_and_persist_poster(media_type, tmdb_id, cand_url, sources_cfg)
+                if rel:
+                    new_work_poster_rel = rel
+                    break
 
-        avatar_results = await asyncio.gather(*[_persist_avatar(p) for p in unique_persons], return_exceptions=True)
-        person_by_id = {p.id: p for p in unique_persons}
-        assets_changed = False
-        if new_work_poster_rel and new_work_poster_rel != work.poster_local_path:
-            work.poster_local_path = new_work_poster_rel
-            assets_changed = True
-        for ares in avatar_results:
-            if isinstance(ares, tuple):
-                pid, rel_p = ares
-                if rel_p and pid in person_by_id and person_by_id[pid].avatar_local_path != rel_p:
-                    person_by_id[pid].avatar_local_path = rel_p
-                    assets_changed = True
+    avatar_sem = asyncio.Semaphore(6)
 
-        if assets_changed:
-            if lease_guard is not None and not await lease_guard(session):
-                from app.services.ingest_jobs import LeaseLostError
+    def _has_local_avatar_on_disk(local_path: str | None) -> bool:
+        if not local_path:
+            return False
+        try:
+            return resolve_local_poster_file(local_path).exists()
+        except Exception:
+            return False
 
-                await session.rollback()
-                raise LeaseLostError(f"租约在提交视觉资产前已失效 ({media_type}:{tmdb_id})")
-            await record_work_change(session, work, "assets", "更新作品/演职员本地海报资产")
-            await session.commit()
-            await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
+    async def _persist_avatar(pid: int, local_path: str | None, src_url: str | None) -> tuple[int, str | None]:
+        if _has_local_avatar_on_disk(local_path):
+            return pid, local_path
+        if not src_url or is_douban_placeholder_image(src_url):
+            return pid, None
+        async with avatar_sem:
+            rel_p = await download_and_persist_person_avatar(pid, src_url, sources_cfg)
+            return pid, rel_p
 
-        return {
-            "tmdb_id": tmdb_id,
-            "media_type": media_type,
-            "fetched_sources": fetched_sources,
-            "errors": errors,
-            "failed_seasons": {k: sorted(set(v)) for k, v in failed_seasons.items()},
-            "unmatched_candidates": unmatched_candidates,
-            "enrichment_complete": enrichment_complete,
-            "data_available": True,
-            "metadata_changed": metadata_changed,
-            "assets_changed": assets_changed,
-            "sync_status": work.sync_status,
-            "data_version": work.data_version,
-            "fusion": fusion_res,
-        }
+    avatar_results = await asyncio.gather(
+        *[_persist_avatar(pid, lp, su) for pid, lp, su in unique_person_tasks],
+        return_exceptions=True,
+    )
+    avatar_updates: dict[int, str] = {}
+    orig_avatar_map = {pid: lp for pid, lp, _ in unique_person_tasks}
+    for ares in avatar_results:
+        if isinstance(ares, tuple):
+            pid, rel_p = ares
+            if rel_p and orig_avatar_map.get(pid) != rel_p:
+                avatar_updates[pid] = rel_p
+
+    assets_changed = bool(
+        (new_work_poster_rel and new_work_poster_rel != cur_poster_local_path) or avatar_updates
+    )
+    if assets_changed:
+        async with factory() as asset_session:
+            work_a = await asset_session.get(Work, work_id)
+            if work_a is not None:
+                actually_changed = False
+                if new_work_poster_rel and new_work_poster_rel != work_a.poster_local_path:
+                    work_a.poster_local_path = new_work_poster_rel
+                    actually_changed = True
+                if avatar_updates:
+                    p_rows = list(
+                        (await asset_session.scalars(select(Person).where(Person.id.in_(list(avatar_updates.keys()))))).all()
+                    )
+                    for pr in p_rows:
+                        new_lp = avatar_updates.get(int(pr.id))
+                        if new_lp and pr.avatar_local_path != new_lp:
+                            pr.avatar_local_path = new_lp
+                            actually_changed = True
+                if actually_changed:
+                    if lease_guard is not None and not await lease_guard(asset_session):
+                        from app.services.ingest_jobs import LeaseLostError
+
+                        await asset_session.rollback()
+                        raise LeaseLostError(f"租约在提交视觉资产前已失效 ({media_type}:{tmdb_id})")
+                    await record_work_change(asset_session, work_a, "assets", "更新作品/演职员本地海报资产")
+                    await asset_session.commit()
+                    work_data_version = int(work_a.data_version)
+                    await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
+                else:
+                    assets_changed = False
+
+    targeted_plan_telemetry = {
+        "mode": targeted_mode,
+        "would_skip_sources": would_skip_sources,
+        "would_skip_tmdb_seasons": sorted(set(would_skip_tmdb_seasons)),
+        "actual_skipped_tmdb_seasons": sorted(set(actual_skipped_tmdb_seasons)),
+        "would_reuse_en_seasons": sorted(set(would_reuse_en_seasons)),
+        "actual_reused_en_seasons": sorted(set(actual_reused_en_seasons)),
+    }
+    if targeted_mode == "observe" and (would_skip_sources or would_skip_tmdb_seasons or would_reuse_en_seasons):
+        logger.info(
+            "Targeted ingest shadow sample: target=%s:%d would_skip_sources=%s would_skip_tmdb_seasons=%s would_reuse_en=%s",
+            media_type,
+            tmdb_id,
+            would_skip_sources,
+            targeted_plan_telemetry["would_skip_tmdb_seasons"],
+            targeted_plan_telemetry["would_reuse_en_seasons"],
+        )
+
+    return {
+        "tmdb_id": tmdb_id,
+        "media_type": media_type,
+        "fetched_sources": fetched_sources,
+        "verified_sources": sorted(verified_sources),
+        "errors": errors,
+        "failed_seasons": {k: sorted(set(v)) for k, v in failed_seasons.items()},
+        "unmatched_candidates": unmatched_candidates,
+        "douban_subresource_gaps": douban_subresource_gaps,
+        "neodb_accepted_pending": neodb_accepted_pending,
+        "enrichment_complete": enrichment_complete,
+        "data_available": True,
+        "metadata_changed": metadata_changed,
+        "assets_changed": assets_changed,
+        "sync_status": work_sync_status,
+        "data_version": work_data_version,
+        "gaps": {
+            "open_count": gap_res["open_count"],
+            "paused_count": gap_res["paused_count"],
+            "opened_gaps": gap_res["opened_gaps"],
+            "resolved_gaps": gap_res["resolved_gaps"],
+            "work_recovered": gap_res["work_recovered"],
+        },
+        "targeted_plan": targeted_plan_telemetry,
+        "fusion": fusion_res,
+    }
 
 
 async def handle_enrich_task(task: QueuedTask) -> dict[str, Any]:

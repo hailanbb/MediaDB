@@ -19,10 +19,12 @@ const emit = defineEmits<{
 
 const data = ref<any>(null)
 const loading = ref(false)
+const silentRefreshing = ref(false)
 const busyAction = ref('')
 const apiGuideDialogRef = ref<HTMLDialogElement | null>(null)
 const copiedSnippetKey = ref('')
 let pollTimer: number | undefined
+let pollTick = 0
 
 const apiBaseUrl = computed(() => {
   if (typeof window !== 'undefined' && window.location?.origin) {
@@ -153,14 +155,18 @@ const SOURCE_NAMES: Record<string, string> = {
   neodb: 'NeoDB',
 }
 
-async function loadDashboard(silent = false) {
+async function loadDashboard(silent = false, forceRefresh = false) {
+  if (silent && (loading.value || silentRefreshing.value)) return
   if (!silent) loading.value = true
+  else silentRefreshing.value = true
   try {
-    data.value = await apiFetch('/api/admin/dashboard')
+    const qs = forceRefresh ? '?refresh=1' : ''
+    data.value = await apiFetch(`/api/admin/dashboard${qs}`)
   } catch (e: any) {
     if (!silent) emit('notify', e.message, 'error')
   } finally {
     if (!silent) loading.value = false
+    else silentRefreshing.value = false
   }
 }
 
@@ -215,8 +221,11 @@ async function runPatrolNow() {
 
 onMounted(() => {
   void loadDashboard()
+  // 活跃处理时每 8s 刷新，空闲期每 32s 低频刷新，防止错过新一轮巡检；全程由 silentRefreshing 防并发重叠
   pollTimer = window.setInterval(() => {
-    if (hasActiveProcessing.value && !loading.value) {
+    pollTick += 1
+    if (loading.value || silentRefreshing.value) return
+    if (hasActiveProcessing.value || pollTick % 4 === 0) {
       void loadDashboard(true)
     }
   }, 8000)
@@ -271,7 +280,7 @@ onBeforeUnmount(() => {
         >
           重试检测状态
         </button>
-        <button type="button" class="btn" :disabled="loading" @click="loadDashboard()">刷新数据</button>
+        <button type="button" class="btn" :disabled="loading" @click="loadDashboard(false, true)">刷新数据</button>
       </div>
     </div>
 
@@ -349,9 +358,17 @@ onBeforeUnmount(() => {
       </div>
       <div class="stat-card">
         <div class="stat-label">本地持久化海报存储</div>
-        <div class="stat-value">{{ data.storage.posters_count }} 张</div>
+        <div class="stat-value">
+          <template v-if="data.storage.scanning && !data.storage.checked_at">后台盘点中…</template>
+          <template v-else>{{ data.storage.posters_count }} 张</template>
+        </div>
         <div class="muted">
-          作品海报 {{ data.storage.work_posters_count }} · 演职员海报 {{ data.storage.people_posters_count }}（{{ data.storage.posters_mb }} MB）
+          <template v-if="data.storage.scanning && !data.storage.checked_at">
+            冷启动后台异步扫描海报目录，不阻塞总览加载
+          </template>
+          <template v-else>
+            作品海报 {{ data.storage.work_posters_count }} · 演职员海报 {{ data.storage.people_posters_count }}（{{ data.storage.posters_mb }} MB）
+          </template>
         </div>
       </div>
       <div
@@ -476,22 +493,37 @@ onBeforeUnmount(() => {
           <template v-if="data.adjudication_healing.recheck_expired_lease_works"> · <span style="color: var(--danger);">待回收过期租约 {{ data.adjudication_healing.recheck_expired_lease_works }}</span></template>
         </div>
         <div v-if="data.adjudication_healing.recheck_reasons && data.adjudication_healing.recheck_works_total > 0" class="muted" style="margin-bottom: 4px;">
-          复核原因分布（单部作品可重叠）：
-          外部源冷却/缺源 <strong>{{ data.adjudication_healing.recheck_reasons.source_cooldown_or_error }}</strong> ·
-          集数分歧 <strong>{{ data.adjudication_healing.recheck_reasons.episode_dispute }}</strong> ·
-          置信度不足/缺季 <strong>{{ data.adjudication_healing.recheck_reasons.low_confidence_or_season_gap }}</strong>
-          <template v-if="data.adjudication_healing.recheck_reasons.legacy_unknown"> · 原因未知 <strong>{{ data.adjudication_healing.recheck_reasons.legacy_unknown }}</strong></template>
+          复核原因分布（基于结构化缺口台账，可与明细对账）：
+          外部源冷却/异常 <strong>{{ data.adjudication_healing.recheck_reasons.source_cooldown_or_error || 0 }}</strong> ·
+          集数分歧 <strong>{{ data.adjudication_healing.recheck_reasons.episode_dispute || 0 }}</strong> ·
+          置信度/缺季 <strong>{{ data.adjudication_healing.recheck_reasons.low_confidence_or_season_gap || 0 }}</strong>
+          <template v-if="data.adjudication_healing.recheck_reasons.subresource_gap"> · 子资源缺口 <strong>{{ data.adjudication_healing.recheck_reasons.subresource_gap }}</strong></template>
+          <template v-if="data.adjudication_healing.recheck_reasons.accepted_pending"> · NeoDB处理中 <strong>{{ data.adjudication_healing.recheck_reasons.accepted_pending }}</strong></template>
+          <template v-if="data.adjudication_healing.recheck_reasons.paused_disabled_source"> · 已暂停禁用源 <strong>{{ data.adjudication_healing.recheck_reasons.paused_disabled_source }}</strong></template>
+          <template v-if="data.adjudication_healing.recheck_reasons.legacy_unknown"> · 历史待确认 <strong>{{ data.adjudication_healing.recheck_reasons.legacy_unknown }}</strong></template>
+        </div>
+        <div v-if="data.adjudication_healing.net_healing_today" class="muted" style="margin-bottom: 4px;">
+          今日净消化（北京时间 {{ data.adjudication_healing.net_healing_today.day_cst }}）：
+          真实恢复作品（去重）<strong>{{ data.adjudication_healing.net_healing_today.recovered_works_count || 0 }}</strong> 部 ·
+          真实关闭缺口 <strong>{{ data.adjudication_healing.net_healing_today.resolved_gaps || 0 }}</strong> /
+          新增重开 <strong>{{ data.adjudication_healing.net_healing_today.opened_gaps || 0 }}</strong> ·
+          当前开放缺口 <strong>{{ data.adjudication_healing.open_gaps_total ?? 0 }}</strong>
+          <template v-if="data.adjudication_healing.paused_gaps_total"> · 暂停 <strong>{{ data.adjudication_healing.paused_gaps_total }}</strong></template>
         </div>
         <div class="muted">
-          系统补齐任务（含实时建档 / 常规追更 / 热门榜 / 自愈重抓）：执行中 <strong>{{ data.adjudication_healing.healing_running }}</strong>
+          系统补齐任务（含实时建档 / 常规追更 / 热门榜 / 自愈重抓，非去重恢复数）：执行中 <strong>{{ data.adjudication_healing.healing_running }}</strong>
           / 排队中 <strong>{{ data.adjudication_healing.healing_pending }}</strong>
-          · 累计完成 <strong>{{ data.adjudication_healing.healing_completed }}</strong> 次
+          · 累计执行 <strong>{{ data.adjudication_healing.healing_completed }}</strong> 次
+          <template v-if="data.scheduler?.gaps_resolved_per_100_requests !== null && data.scheduler?.gaps_resolved_per_100_requests !== undefined">
+            · 每百次请求解决缺口 <strong>{{ data.scheduler.gaps_resolved_per_100_requests }}</strong>
+          </template>
           <template v-if="!data.scheduler?.scheduler_online"> · <span style="color: var(--danger);">调度器离线，到期任务暂不自动派发</span></template>
         </div>
       </div>
 
       <div class="muted">
-        缓存后端：{{ data.cache.backend }}（条目 {{ data.cache.entries }}，命中 {{ data.cache.hits }} / 未命中 {{ data.cache.misses }}）
+        快照时间：{{ formatDateTimeCST(data.snapshot_generated_at) || '-' }}
+        · 缓存后端：{{ data.cache.backend }}（条目 {{ data.cache.entries }}，命中 {{ data.cache.hits }} / 未命中 {{ data.cache.misses }}）
         · 上次自动巡检：{{ formatDateTimeCST(data.scheduler.last_patrol_at) || '等待首次调度' }}
         <template v-if="data.weekly_logs?.current_week">
           · 本周系统日志归档：<code class="mono">{{ data.weekly_logs.current_week }}</code>
@@ -542,7 +574,11 @@ onBeforeUnmount(() => {
                 <template v-else>
                   <div>{{ Number(st.actual_rps_1m || 0).toFixed(2) }} req/s <span class="muted">({{ st.actual_rpm_1m || 0 }}/分)</span></div>
                   <div class="muted" style="font-size: 11px;">
-                    5分均值 {{ st.actual_rpm_5m || 0 }}/分 · 耗时 {{ st.avg_latency_ms !== null && st.avg_latency_ms !== undefined ? `${st.avg_latency_ms}ms` : '—' }}
+                    5分均值 {{ st.actual_rpm_5m || 0 }}/分 · 成功耗时
+                    {{ st.avg_latency_ms !== null && st.avg_latency_ms !== undefined ? `${st.avg_latency_ms}ms` : '—' }}
+                    <template v-if="st.p95_latency_ms_5m !== null && st.p95_latency_ms_5m !== undefined">
+                      (P95 {{ st.p95_latency_ms_5m }}ms)
+                    </template>
                   </div>
                 </template>
               </td>
@@ -551,8 +587,13 @@ onBeforeUnmount(() => {
                 <div v-if="st.today_requests" class="muted" style="font-size: 11px;">今日 {{ st.today_requests }}</div>
               </td>
               <td class="mono">
-                <div>熔断 {{ st.cooldown_triggers || 0 }} 次 · 跳过 {{ st.blocked_skips || 0 }}</div>
-                <div class="muted" style="font-size: 11px;">403/418: {{ st.http_403_418_count || 0 }} · 429: {{ st.http_429_count || 0 }}</div>
+                <div title="保护跳过为限流/熔断拦截动作，不计入实际出站 HTTP 次数">
+                  熔断 {{ st.cooldown_triggers || 0 }} 次 · 保护跳过 {{ st.blocked_skips || 0 }}
+                </div>
+                <div class="muted" style="font-size: 11px;">
+                  403/418: {{ st.http_403_418_count || 0 }} · 风控拦截: {{ st.risk_block_count || 0 }} · 429: {{ st.http_429_count || 0 }}
+                  <template v-if="st.timeout_count"> · 超时: {{ st.timeout_count }}</template>
+                </div>
               </td>
               <td class="muted" style="max-width: 260px;">
                 <div v-if="st.last_error" style="color: var(--danger);">{{ st.last_error }}</div>

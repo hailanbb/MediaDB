@@ -22,6 +22,36 @@ WEB_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9",
 }
 
+DOUBAN_PLACEHOLDER_IMAGE_PATTERNS = (
+    "personage-default",
+    "celebrity-default",
+    "user_normal.jpg",
+    "user_large.jpg",
+    "movie_default",
+    "tv_default",
+    "default-medium.png",
+    "default-large.png",
+)
+
+
+def is_douban_placeholder_image(url: str | None) -> bool:
+    """识别豆瓣已知默认占位头像/封面路径，避免下载无意义的默认占位图"""
+    if not url:
+        return False
+    low = str(url).strip().lower()
+    if "doubanio.com" not in low and "douban.com" not in low:
+        return False
+    return any(pat in low for pat in DOUBAN_PLACEHOLDER_IMAGE_PATTERNS)
+
+
+def filter_douban_image_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    if is_douban_placeholder_image(url):
+        rate_circuit_manager.record_image_request("douban_placeholder", is_placeholder=True)
+        return None
+    return url
+
 
 class DoubanClient(BaseSourceClient):
     """豆瓣采集器：支持「移动端 Rexxar/Frodo 接口 → 登录 Cookie 网页端兜底」+ 独立国内/住宅代理槽 + 自动熔断"""
@@ -44,7 +74,7 @@ class DoubanClient(BaseSourceClient):
 
     async def health_check(self) -> dict[str, Any]:
         items = await self.fetch_hot_tv(limit=3)
-        return {"ok": True, "sample_items": len(items), "proxy": self.proxy or "direct"}
+        return {"ok": True, "operation": "douban_hot_tv", "sample_items": len(items), "exit_mode": self.exit_mode}
 
     async def fetch_subject(self, douban_id: str, media_type: str = "tv") -> dict[str, Any]:
         """优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端；触发风控/熔断时严禁切通道继续请求"""
@@ -122,6 +152,7 @@ class DoubanClient(BaseSourceClient):
             params={"start": 0, "count": limit},
             headers=self._mobile_headers(),
             retries=1,
+            operation="douban_hot_tv",
         )
         if not isinstance(data, dict):
             return []
@@ -137,74 +168,110 @@ class DoubanClient(BaseSourceClient):
                 })
         return items
 
-    async def _enrich_frodo_subresources(self, kind: str, douban_id: str, data: dict[str, Any]) -> None:
+    async def _enrich_frodo_subresources(
+        self,
+        kind: str,
+        douban_id: str,
+        data: dict[str, Any],
+        *,
+        only_targets: list[str] | None = None,
+    ) -> None:
         """
-        同会话并发补抓三大轻量免验证码子资源：
-        1. /celebrities —— 完整导演与全部演员明细（含影人 ID、饰演角色中文名与高清头像，不受 /credits 8条截断限制）；
-        2. /h5/movie/{id}/desc —— 官方「影片信息」结构化表格（补齐编剧、播出/出品平台、IMDb ID、又名、语言等）；
-        3. /rating —— 真实 5星~1星评分分布占比。
+        纳管限流与熔断的子资源顺序补抓（每次子请求独立取得豆瓣源预算与计数，严禁旁路并发）：
+        1. /celebrities —— 完整导演与全部演员明细（含影人 ID、角色中文名与头像）；
+        2. /h5/movie/{id}/desc —— 官方「影片信息」结构化表格；
+        3. /rating —— 仅当主接口缺失评分分布 stats 时补抓 5星~1星评分分布占比。
+        命中保护（403/418/429/风控/熔断）时立刻停止尚未发出的后续子请求，并记录结构化缺口状态。
         """
         need_rating = bool((data.get("rating") or {}).get("value")) and not bool((data.get("rating") or {}).get("stats"))
         base = f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}"
         desc_url = f"https://www.douban.com/doubanapp/h5/movie/{douban_id}/desc"
-        try:
-            rate_circuit_manager.check_circuit("douban", count_skip=False)
-        except CircuitOpenError:
-            return
-        try:
-            async with self._build_client(headers=self._mobile_headers()) as client:
-                tasks: dict[str, Any] = {
-                    "celebrities": client.get(f"{base}/celebrities", timeout=10.0),
-                    "desc_html": client.get(desc_url, timeout=10.0),
-                }
-                if need_rating:
-                    tasks["rating"] = client.get(f"{base}/rating", timeout=10.0)
-                keys = list(tasks.keys())
-                resps = await asyncio.gather(*tasks.values(), return_exceptions=True)
-                sub_missing: list[str] = []
-                for k, r in zip(keys, resps):
-                    if isinstance(r, Exception):
-                        sub_missing.append(k)
-                        continue
-                    sc = int(getattr(r, "status_code", 500) or 500)
-                    r_url = str(getattr(r, "url", "") or "")
-                    if "sec.douban.com" in r_url or sc in (403, 418):
-                        rate_circuit_manager.record_failure(
-                            "douban",
-                            f"豆瓣子资源({k})触发风控拦截 (HTTP {sc})",
-                            immediate_trip=True,
-                            status_code=sc,
-                            is_risk_block=True,
-                        )
-                        sub_missing.append(f"{k}:blocked_{sc}")
-                        continue
-                    if sc == 429:
-                        rate_circuit_manager.record_failure(
-                            "douban",
-                            f"豆瓣子资源({k})触发 429 频控",
-                            status_code=429,
-                        )
-                        sub_missing.append(f"{k}:429")
-                        continue
-                    if sc != 200:
-                        sub_missing.append(f"{k}:http_{sc}")
-                        continue
-                    if k == "desc_html":
-                        txt = getattr(r, "text", "") or ""
-                        if "<table" in txt:
-                            data["_desc_map"] = self._parse_h5_desc_table(txt)
+
+        plan: list[tuple[str, str, str]] = [
+            ("celebrities", "json", f"{base}/celebrities"),
+            ("desc_html", "text", desc_url),
+        ]
+        if need_rating or (only_targets and "rating" in only_targets):
+            plan.append(("rating", "json", f"{base}/rating"))
+        if only_targets is not None:
+            want = set(only_targets)
+            plan = [item for item in plan if item[0] in want]
+
+        sub_status: dict[str, str] = {}
+        sub_missing: list[str] = []
+        protection_hit = False
+
+        for idx, (k, mode, target_url) in enumerate(plan):
+            if protection_hit:
+                sub_status[k] = "skipped_protected"
+                sub_missing.append(f"{k}:skipped_protected")
+                continue
+            try:
+                if mode == "text":
+                    _, _, txt = await self.request_text(
+                        target_url,
+                        headers=self._mobile_headers(),
+                        operation=f"douban_sub_{k}",
+                    )
+                    if "<table" in txt:
+                        data["_desc_map"] = self._parse_h5_desc_table(txt)
+                    sub_status[k] = "ok"
+                else:
+                    j = await self.request_json(
+                        "GET",
+                        target_url,
+                        headers=self._mobile_headers(),
+                        retries=0,
+                        operation=f"douban_sub_{k}",
+                    )
+                    if isinstance(j, dict):
+                        data[f"_{k}_detail"] = j
+                        sub_status[k] = "ok"
                     else:
-                        try:
-                            j = r.json()
-                        except Exception:
-                            sub_missing.append(f"{k}:parse_err")
-                            continue
-                        if isinstance(j, dict):
-                            data[f"_{k}_detail"] = j
-                if sub_missing:
-                    data["_subresource_gaps"] = sub_missing
-        except Exception:
-            pass
+                        sub_status[k] = "invalid_payload"
+                        sub_missing.append(f"{k}:invalid_payload")
+            except CircuitOpenError:
+                protection_hit = True
+                sub_status[k] = "circuit_open"
+                sub_missing.append(f"{k}:circuit_open")
+            except SourceFetchError as exc:
+                if exc.is_blocked or exc.status_code in (403, 418):
+                    protection_hit = True
+                    sub_status[k] = f"blocked_{exc.status_code or 'risk'}"
+                    sub_missing.append(f"{k}:blocked_{exc.status_code or 'risk'}")
+                elif exc.status_code == 429:
+                    protection_hit = True
+                    sub_status[k] = "rate_limited_429"
+                    sub_missing.append(f"{k}:429")
+                elif exc.status_code == 404:
+                    # 404 代表该条目上游确实无此子资源（如无评分分布/无描述页），不视为需反复重试的失败
+                    sub_status[k] = "not_found"
+                else:
+                    sub_status[k] = f"error_{exc.status_code or exc.error_kind}"
+                    sub_missing.append(f"{k}:{exc.status_code or exc.error_kind}")
+            except Exception as exc:
+                sub_status[k] = f"error_{type(exc).__name__}"
+                sub_missing.append(f"{k}:{type(exc).__name__}")
+
+        data["_subresource_status"] = sub_status
+        if sub_missing:
+            data["_subresource_gaps"] = sub_missing
+        else:
+            data.pop("_subresource_gaps", None)
+
+    async def fetch_subresources_only(
+        self,
+        douban_id: str,
+        existing_raw: dict[str, Any],
+        *,
+        media_type: str = "tv",
+        only_targets: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """仅补抓缺失的豆瓣可选子资源（如角色/影片信息/评分分布），复用已有主资料快照，绝不重抓整剧"""
+        merged_raw = dict(existing_raw or {})
+        kind = "tv" if media_type == "tv" else "movie"
+        await self._enrich_frodo_subresources(kind, douban_id, merged_raw, only_targets=only_targets)
+        return {"channel": "frodo_subresources", "raw": merged_raw, "normalized": self.normalize_frodo(merged_raw)}
 
     @staticmethod
     def _parse_h5_desc_table(html: str) -> dict[str, str]:
@@ -282,7 +349,7 @@ class DoubanClient(BaseSourceClient):
                 first_air = d.isoformat() if d else None
 
         pic = raw.get("pic") or {}
-        poster_url = pic.get("large") or pic.get("normal") or raw.get("cover_url")
+        poster_url = filter_douban_image_url(pic.get("large") or pic.get("normal") or raw.get("cover_url"))
         durations = list(raw.get("durations") or [])
         if not durations and (desc_map.get("每集") or desc_map.get("片长")):
             durations = [desc_map.get("每集") or desc_map.get("片长") or ""]
@@ -314,7 +381,8 @@ class DoubanClient(BaseSourceClient):
         celeb_pool_by_name: dict[str, dict[str, Any]] = {}
 
         def _extract_celeb_meta(c_obj: dict[str, Any]) -> dict[str, Any]:
-            av = ((c_obj.get("avatar") or {}).get("large") or (c_obj.get("avatar") or {}).get("normal") or c_obj.get("cover_url"))
+            av_raw = ((c_obj.get("avatar") or {}).get("large") or (c_obj.get("avatar") or {}).get("normal") or c_obj.get("cover_url"))
+            av = filter_douban_image_url(av_raw)
             return {
                 "douban_person_id": str(c_obj["id"]) if c_obj.get("id") else None,
                 "name": to_simplified(c_obj.get("name") or "").strip(),
@@ -501,6 +569,8 @@ class DoubanClient(BaseSourceClient):
             "studios": studios,
             "poster_source_url": poster_url,
             "credits": credits,
+            "subresource_status": dict(raw.get("_subresource_status") or {}),
+            "subresource_gaps": list(raw.get("_subresource_gaps") or []),
             "url": f"https://movie.douban.com/subject/{raw.get('id')}/",
         }
 

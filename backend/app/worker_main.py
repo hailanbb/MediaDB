@@ -10,13 +10,14 @@ import time
 from app.core.cluster_state import apply_pending_circuit_resets, upsert_service_heartbeat
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
-from app.core.log_archiver import setup_weekly_file_logging
+from app.core.log_archiver import flush_weekly_logs, sanitize_exception_message, setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import apply_rate_policies_from_db, init_database
 from app.db.session import close_engine, get_session_factory
 from app.services.ingest_jobs import recover_pending_ingest_items
 from app.services.scheduler import patrol_scheduler
+from app.sources.base import close_shared_source_clients
 
 logger = logging.getLogger("mediadb.worker")
 
@@ -41,8 +42,11 @@ async def _refresh_rate_policies_best_effort() -> None:
     try:
         async with get_session_factory()() as session:
             await apply_rate_policies_from_db(session)
-    except Exception:
-        pass
+    except Exception as exc:
+        cur_rev, _ = rate_circuit_manager.get_applied_sources_revision()
+        err_msg = sanitize_exception_message(exc, max_len=200)
+        rate_circuit_manager.set_applied_sources_revision(cur_rev, sync_error=err_msg)
+        logger.warning("刷新数据源限流策略失败(保留修订 #%d): %s", cur_rev, err_msg)
 
 
 async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.0) -> None:
@@ -60,6 +64,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                 pass
 
     await init_database(auto_migrate=False)
+    await usage_buffer.start_auto_flush(interval_seconds=5.0)
     patrol_scheduler.register_queue_handlers()
     await task_queue.start(fast_workers=settings.fast_workers, bulk_workers=settings.bulk_workers)
     init_rec = await recover_pending_ingest_items(
@@ -130,9 +135,12 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         logger.info("MediaDB worker draining in-flight tasks...")
         await _wait_inflight_drain(drain_timeout)
         await task_queue.stop()
+        await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
+        await close_shared_source_clients()
         await close_engine()
         logger.info("MediaDB worker stopped cleanly")
+        flush_weekly_logs()
 
 
 async def run_scheduler_role() -> None:
@@ -150,6 +158,7 @@ async def run_scheduler_role() -> None:
 
     applied_resets: dict[str, float] = {}
     await init_database(auto_migrate=False)
+    await usage_buffer.start_auto_flush(interval_seconds=5.0)
     await patrol_scheduler.start()
     _touch_heartbeat(hb_path)
     init_st = patrol_scheduler.status()
@@ -195,9 +204,12 @@ async def run_scheduler_role() -> None:
                 continue
     finally:
         await patrol_scheduler.stop()
+        await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
+        await close_shared_source_clients()
         await close_engine()
         logger.info("MediaDB scheduler stopped cleanly")
+        flush_weekly_logs()
 
 
 def main() -> None:

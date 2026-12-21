@@ -60,8 +60,19 @@ class TMDBClient(BaseSourceClient):
 
     async def health_check(self) -> dict[str, Any]:
         params, headers = self._auth_params_and_headers()
-        data = await self.request_json("GET", f"{self.base_url}/configuration", params=params, headers=headers, retries=1)
-        return {"ok": True, "images_base": (data.get("images") or {}).get("secure_base_url") if isinstance(data, dict) else ""}
+        data = await self.request_json(
+            "GET",
+            f"{self.base_url}/configuration",
+            params=params,
+            headers=headers,
+            retries=1,
+            operation="tmdb_health",
+        )
+        return {
+            "ok": True,
+            "operation": "tmdb_health",
+            "images_base": (data.get("images") or {}).get("secure_base_url") if isinstance(data, dict) else "",
+        }
 
     async def probe_media_candidates(self, tmdb_id: int) -> list[dict[str, Any]]:
         """并发轻量探测裸数字 TMDB ID 对应的剧集 (tv) 与电影 (movie) 候选词条"""
@@ -148,15 +159,28 @@ class TMDBClient(BaseSourceClient):
         assert isinstance(raw, dict)
         return raw
 
-    async def fetch_tv_season(self, tmdb_id: int, season_number: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    async def fetch_tv_season(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        *,
+        existing_en_raw: dict[str, Any] | None = None,
+        existing_zh_raw: dict[str, Any] | None = None,
+        reuse_en_if_unchanged: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         params, headers = self._auth_params_and_headers()
         zh_raw = await self.request_json(
             "GET",
             f"{self.base_url}/tv/{tmdb_id}/season/{season_number}",
             params={**params, "language": "zh-CN"},
             headers=headers,
+            operation="tmdb_season_zh",
         )
         assert isinstance(zh_raw, dict)
+        # 英文证据复用：仅当已有有效英文快照且本季集号/类型/中文名未变时复用，确保 Official Trailer 分类与 S00 英文标题零回归
+        if reuse_en_if_unchanged and self._can_reuse_en_season_snapshot(zh_raw, existing_zh_raw, existing_en_raw):
+            return zh_raw, existing_en_raw
+
         en_raw: dict[str, Any] | None = None
         try:
             en_data = await self.request_json(
@@ -165,12 +189,45 @@ class TMDBClient(BaseSourceClient):
                 params={**params, "language": "en-US"},
                 headers=headers,
                 retries=1,
+                operation="tmdb_season_en",
             )
             if isinstance(en_data, dict):
                 en_raw = en_data
         except Exception:
-            en_raw = None
+            en_raw = existing_en_raw if isinstance(existing_en_raw, dict) else None
         return zh_raw, en_raw
+
+    @staticmethod
+    def _can_reuse_en_season_snapshot(
+        zh_raw: dict[str, Any],
+        existing_zh_raw: dict[str, Any] | None,
+        existing_en_raw: dict[str, Any] | None,
+    ) -> bool:
+        if not isinstance(existing_en_raw, dict):
+            return False
+        zh_eps = list(zh_raw.get("episodes") or [])
+        en_eps = list(existing_en_raw.get("episodes") or [])
+        if not zh_eps or not en_eps:
+            return False
+        zh_nums = {int(e.get("episode_number", 0)) for e in zh_eps if e.get("episode_number") is not None}
+        en_by_num = {int(e.get("episode_number", 0)): e for e in en_eps if e.get("episode_number") is not None}
+        if not zh_nums or not zh_nums.issubset(en_by_num.keys()):
+            return False
+        # 确认英文快照里确有非空英文标题证据
+        if not any(str((en_by_num[n] or {}).get("name") or "").strip() for n in zh_nums):
+            return False
+        if isinstance(existing_zh_raw, dict):
+            prev_zh_sig = [
+                (int(e.get("episode_number", 0)), str(e.get("name") or ""), str(e.get("episode_type") or ""), str(e.get("air_date") or ""))
+                for e in (existing_zh_raw.get("episodes") or [])
+            ]
+            cur_zh_sig = [
+                (int(e.get("episode_number", 0)), str(e.get("name") or ""), str(e.get("episode_type") or ""), str(e.get("air_date") or ""))
+                for e in zh_eps
+            ]
+            if prev_zh_sig != cur_zh_sig:
+                return False
+        return True
 
     async def fetch_episode_group_detail(self, group_id: str) -> dict[str, Any] | None:
         params, headers = self._auth_params_and_headers()
@@ -181,6 +238,7 @@ class TMDBClient(BaseSourceClient):
                 params={**params, "language": "zh-CN"},
                 headers=headers,
                 retries=1,
+                operation="tmdb_episode_group",
             )
             return data if isinstance(data, dict) else None
         except Exception:

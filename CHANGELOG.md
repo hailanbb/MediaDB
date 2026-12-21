@@ -2,6 +2,25 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.6] - 2026-12-22
+
+### Fixed
+- **上游 429/202/重定向与连接池请求正确性**：
+  - 严格按 RFC 9110 解析整数秒数与 HTTP-date 格式 `Retry-After`，短等待足额等待绝不提前重发，长等待登记 `source + operation` 级冷却截止时间并立即释放 worker；
+  - 关闭 `httpx` 隐式重定向与隐式环境代理劫持（`trust_env=False`），改为受控逐跳重定向循环：每跳独立过限流器计账，跨域重定向自动剥离 `Authorization`/`Cookie` 认证头，命中风控跳转（`sec.douban.com`）立刻熔断中止；
+  - 按事件循环与出口配置复用有限异步连接池，异常消息统一附带异常类名（消除空白 `ReadTimeout` 报错），仅成功业务样本计入成功延迟均值与 `P50/P95`。
+- **NeoDB 202 处理中保护、单季路由隔离与路由缓存**：`/api/catalog/fetch` 设 `retries=0` 避免 429 二次冲击；HTTP 202 且无稳定 ID 时明确标记 `accepted_pending` 延后核验，严禁降级为模糊搜索误绑；`fetch_by_uuid` 缓存已验证的最终路由并在 404/冲突时自动失效，单季级条目（`tv_season`）与作品级映射严格隔离。
+- **豆瓣子资源全量纳管计量、保护短路与占位头像过滤**：移除 `_enrich_frodo_subresources` 旁路并发直连，改为逐项经统一限流/冷却渠道顺序补抓；任一子请求命中 429/风控/熔断立即中止后续未发子请求并落账 `subresources` 缺口（绝不再将子资源全失败误报为完成）；归一化过滤豆瓣已知默认占位头像路径，图片 CDN 单独记账统计。
+- **半开探测取消安全释放、风控与 403/418 分列及跨进程共享冷却**：`SourceRateAndCircuitManager` 引入受代次与令牌保护的 `AcquireLease`，在取消/异常时安全释放半开探测资格并增加超时自动回收；HTTP 200 风控跳转归入独立 `risk_block_count`，不再污染 `http_403_418_count`；配置 Redis 时跨进程共享冷却截止时间与半开单探测锁。
+- **统一脱敏、异步有界周志缓冲与防日志样本误提交**：文件、控制台 `SensitiveRedactionFilter`、异常栈、心跳、周诊断快照及管理端错误/连通测试响应统一脱敏（修复 URL 参数脱敏吞掉 `&language=zh-CN`、多段 Cookie 漏脱与嵌套 JSON 敏感值遗漏）；周志改为有界双队列后台批量落盘（优先保告警，隔离 NAS 慢写），默认将 `httpx/httpcore` 常规 INFO 降为 WARNING；周快照原子替换保留旧快照并追加滚动时序 `weekly-patrol-history.jsonl`；`.gitignore` 新增忽略 `/logs/`。
+- **结构化复核缺口台账、禁用源暂停不误清与范围结算隔离**：新增无损表 `work_recheck_gaps` 与列 `ingest_job_items.target_scope`；禁用/跳过/未验证源绝不销账（禁用源缺口转 `paused` 不占活跃复核预算）；窄范围任务结算绝不顺带结算同目标后到的全量任务；缩短 `enrich_work_full` 数据库事务持有（读/网络/写/视觉资产四阶段分离）。
+- **看板 SQL 收敛、冷启动零 `os.walk` 与统计缓冲批提交**：总览季/集计数收敛为单条条件聚合，待复核在途状态以单条 `LEFT JOIN` 彻底取代 500 ID 分片循环；复核原因与 `WorkRecheckGap` 精确对账；冷启动 `get_storage_stats()` 主请求严格零 `os.walk` 改为后台守护线程盘点；按源每日请求计数纳入 `UsageStatsBuffer` 按北京时间事件日期分桶、每 5 秒多源单事务幂等冲刷（新增 `source_usage_flush_batches`）；修复跨进程 `latency_sum_5m` 漏写与对齐窗口效费比口径。
+
+### Added
+- **定向采集双模式（`observe` 只读演练采样 / `active` 精准定向补抓）**：支持按同源 TMDB 季摘要指纹跳过稳定完结季、复用未变季英文快照（零回归保留 `Official Trailer` 预告识别与 S00 英文标题）及按缺口源精准补抓；调度器跳过全暂停与全冷却作品，并为在播追更预留可借用名额防饥饿。
+- **设置页分区保存与跨进程策略同步状态**：新增 `PATCH /api/admin/settings/sources/{source}`（前置严格校验、支持 `0.05` 步长与持久化修订号乐观锁）；四源区域底部新增「保存全部数据源设置」操作栏、未保存源徽标与跨进程 `Worker / Scheduler` 策略修订同步状态；连通性测试默认仅测已保存配置且仅返回脱敏 `exit_mode` / 耗时 / 错误码，绝不回传原始代理地址。
+- **总览看板净消化与可观测性增强**：展示快照时间、今日去重真实恢复作品与关闭/新增缺口数、独立业务风控拦截数与成功耗时 `P95`，静默轮询防重叠且空闲期保留低频刷新。
+
 ## [v1.2.5] - 2026-12-21
 
 ### Added

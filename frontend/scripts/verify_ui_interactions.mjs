@@ -117,4 +117,12 @@ for (const field of ['release_year', 'wd-credits-editor', 'addCreditRow', 'episo
   assert.ok(detailVue.includes(field), `WorkDetailView v1.2.5 必须覆盖全量抓取数据编辑/查看能力: ${field}`)
 }
 
+// 8. 验证 v1.2.6 设置页单源保存/底部保存栏/同步修订号/测试脱敏与看板新口径契约
+assert.ok(settingsVue.includes('保存全部数据源设置（全局代理 + 四源）'), 'SettingsTab 必须在四源区域底部提供就近「保存全部数据源设置」操作栏')
+assert.ok(settingsVue.includes('saveSingleSource') && settingsVue.includes('/api/admin/settings/sources/'), 'SettingsTab 必须支持单源独立保存接口')
+assert.ok(settingsVue.includes('expected_revision') && settingsVue.includes('sourcesRevision') && settingsVue.includes('formatRoleSyncText'), 'SettingsTab 必须展示跨进程策略修订号同步状态并携带乐观锁版本号')
+assert.ok(settingsVue.includes('step="0.05"') && settingsVue.includes('targeted_ingest_mode'), 'SettingsTab 必须支持 0.05 步长限流速率与定向采集模式选择')
+assert.ok(settingsVue.includes('exit_mode') && !settingsVue.includes('res.proxy'), 'SettingsTab 连通测试反馈仅展示脱敏 exit_mode，不得渲染原始代理地址')
+assert.ok(dashVue.includes('net_healing_today') && dashVue.includes('risk_block_count') && dashVue.includes('p95_latency_ms_5m') && dashVue.includes('silentRefreshing'), 'DashboardTab 必须展示今日净消化指标、独立风控拦截、P95 延迟与防重叠刷新')
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

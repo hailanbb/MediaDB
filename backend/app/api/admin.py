@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
+import logging
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import APP_VERSION
@@ -18,7 +21,13 @@ from app.core.cluster_state import (
 )
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
-from app.core.log_archiver import current_cst_week_key, list_weekly_log_archives
+from app.core.log_archiver import (
+    current_cst_week_key,
+    list_weekly_log_archives,
+    redact_sensitive_mapping,
+    redact_sensitive_text,
+    sanitize_exception_message,
+)
 from app.core.queue import TaskPriority, task_queue
 from app.core.security import (
     create_access_token,
@@ -30,6 +39,7 @@ from app.core.security import (
     mask_sources_config,
     merge_runtime_config_secrets,
     merge_sources_config_secrets,
+    validate_sources_config_payload,
     verify_password,
 )
 from app.core.taxonomy import CATEGORY_TREE, apply_work_classification, is_valid_category
@@ -110,6 +120,8 @@ from app.sources.neodb import NeoDBClient
 from app.sources.tmdb import TMDBClient
 
 router = APIRouter(prefix="/api/admin", tags=["Admin Console API"])
+admin_logger = logging.getLogger("mediadb.admin")
+_DASHBOARD_INVENTORY_FLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
 
 # ==================== 请求模型 ====================
@@ -267,83 +279,174 @@ async def admin_change_password(
 
 # ==================== 2. 平台运行总览（三级分类看板） ====================
 
-@router.get("/dashboard")
-async def get_dashboard(
-    _admin: AdminUser = Depends(require_admin),
-    session: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+async def _compute_dashboard_inventory(session: AsyncSession) -> dict[str, Any]:
+    """合并作品、季与单集库存统计为固定 4 条条件聚合 SQL（彻底消除 6 次季扫描 + 3 次集扫描）"""
     breakdown = await _compute_category_breakdown(session)
     movie_count = breakdown["movie"]["total"]
     tv_count = breakdown["tv"]["total"]
     anime_count = breakdown["anime"]["total"]
     works_total = movie_count + tv_count + anime_count
 
-    demo_count = int(await session.scalar(select(func.count(Work.id)).where(Work.is_demo.is_(True))) or 0)
-    recheck_count = int(
-        await session.scalar(
-            select(func.count(Work.id)).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
-        )
-        or 0
-    )
-    seasons_total = int(await session.scalar(select(func.count(Season.id))) or 0)
-    episodes_total = int(await session.scalar(select(func.count(Episode.id))) or 0)
-    airing_seasons = int(
-        await session.scalar(select(func.count(Season.id)).where(Season.season_broadcast_status == "airing")) or 0
-    )
-
-    # 精确区分正片季（S01+）与特典季（S00）、正片单集与非正片单集（统一排除演示数据，不改动存量播期字段）
-    regular_seasons_total = int(
-        await session.scalar(
-            select(func.count(Season.id))
-            .join(Work, Work.id == Season.work_id)
-            .where(Work.is_demo.is_(False), Season.season_number >= 1)
-        )
-        or 0
-    )
-    special_seasons_total = int(
-        await session.scalar(
-            select(func.count(Season.id))
-            .join(Work, Work.id == Season.work_id)
-            .where(Work.is_demo.is_(False), Season.season_number == 0)
-        )
-        or 0
-    )
-    airing_regular_seasons = int(
-        await session.scalar(
-            select(func.count(Season.id))
-            .join(Work, Work.id == Season.work_id)
-            .where(Work.is_demo.is_(False), Season.season_number >= 1, Season.season_broadcast_status == "airing")
-        )
-        or 0
-    )
-    airing_special_seasons = int(
-        await session.scalar(
-            select(func.count(Season.id))
-            .join(Work, Work.id == Season.work_id)
-            .where(Work.is_demo.is_(False), Season.season_number == 0, Season.season_broadcast_status == "airing")
-        )
-        or 0
-    )
-    regular_episodes_total = int(
-        await session.scalar(
-            select(func.count(Episode.id))
-            .join(Work, Work.id == Episode.work_id)
-            .where(Work.is_demo.is_(False), Episode.season_number >= 1, Episode.is_regular.is_(True))
-        )
-        or 0
-    )
-    non_regular_episodes_total = int(
-        await session.scalar(
-            select(func.count(Episode.id))
-            .join(Work, Work.id == Episode.work_id)
-            .where(
-                Work.is_demo.is_(False),
-                (Episode.season_number <= 0) | (Episode.is_regular.is_(False)),
+    work_flags_row = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(case((Work.is_demo.is_(True), 1), else_=0)), 0).label("demo_count"),
+                func.coalesce(
+                    func.sum(case((and_(Work.is_demo.is_(False), Work.needs_recheck.is_(True)), 1), else_=0)),
+                    0,
+                ).label("recheck_count"),
             )
         )
-        or 0
-    )
+    ).one()
 
+    season_agg = (
+        await session.execute(
+            select(
+                func.count(Season.id).label("seasons_total"),
+                func.coalesce(func.sum(case((Season.season_broadcast_status == "airing", 1), else_=0)), 0).label("airing_seasons"),
+                func.coalesce(
+                    func.sum(case((and_(Work.is_demo.is_(False), Season.season_number >= 1), 1), else_=0)), 0
+                ).label("regular_seasons_total"),
+                func.coalesce(
+                    func.sum(case((and_(Work.is_demo.is_(False), Season.season_number == 0), 1), else_=0)), 0
+                ).label("special_seasons_total"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Work.is_demo.is_(False),
+                                    Season.season_number >= 1,
+                                    Season.season_broadcast_status == "airing",
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("airing_regular_seasons"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Work.is_demo.is_(False),
+                                    Season.season_number == 0,
+                                    Season.season_broadcast_status == "airing",
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("airing_special_seasons"),
+            )
+            .select_from(Season)
+            .join(Work, Work.id == Season.work_id)
+        )
+    ).one()
+
+    episode_agg = (
+        await session.execute(
+            select(
+                func.count(Episode.id).label("episodes_total"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (and_(Work.is_demo.is_(False), Episode.season_number >= 1, Episode.is_regular.is_(True)), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("regular_episodes_total"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    Work.is_demo.is_(False),
+                                    or_(Episode.season_number <= 0, Episode.is_regular.is_(False)),
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("non_regular_episodes_total"),
+            )
+            .select_from(Episode)
+            .join(Work, Work.id == Episode.work_id)
+        )
+    ).one()
+
+    return {
+        "counts": {
+            "works_total": works_total,
+            "movie_count": movie_count,
+            "tv_count": tv_count,
+            "anime_count": anime_count,
+            "seasons_total": int(season_agg.seasons_total or 0),
+            "episodes_total": int(episode_agg.episodes_total or 0),
+            "airing_seasons": int(season_agg.airing_seasons or 0),
+            "regular_seasons_total": int(season_agg.regular_seasons_total or 0),
+            "special_seasons_total": int(season_agg.special_seasons_total or 0),
+            "airing_regular_seasons": int(season_agg.airing_regular_seasons or 0),
+            "airing_special_seasons": int(season_agg.airing_special_seasons or 0),
+            "regular_episodes_total": int(episode_agg.regular_episodes_total or 0),
+            "non_regular_episodes_total": int(episode_agg.non_regular_episodes_total or 0),
+            "recheck_count": int(work_flags_row.recheck_count or 0),
+            "demo_count": int(work_flags_row.demo_count or 0),
+        },
+        "category_breakdown": breakdown,
+    }
+
+
+@router.get("/dashboard")
+async def get_dashboard(
+    refresh: bool = Query(default=False, description="是否跳过静态库存短缓存强制实时查询"),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    t_start = time.perf_counter()
+    settings = get_settings()
+
+    # 1. 静态库存层（生产模式启用 30s 共享缓存 + singleflight 防并发穿透；支持 ?refresh=1 强制穿透）
+    t_inv0 = time.perf_counter()
+    inv_ttl = 30 if settings.env_mode == "production" else 0
+    inv_cache_key = "dashboard:inventory:v1"
+    inv_data: dict[str, Any] | None = None
+    inv_cache_hit = False
+    if inv_ttl > 0 and not refresh:
+        inv_data = await cache.get(inv_cache_key)
+        if inv_data is not None:
+            inv_cache_hit = True
+    if inv_data is None:
+        if inv_ttl > 0:
+            flight = _DASHBOARD_INVENTORY_FLIGHT.get(inv_cache_key)
+            if flight is None or flight.done():
+                async def _compute_and_store() -> dict[str, Any]:
+                    from app.db.session import get_session_factory
+
+                    async with get_session_factory()() as inv_sess:
+                        res = await _compute_dashboard_inventory(inv_sess)
+                    await cache.set(inv_cache_key, res, ttl_seconds=inv_ttl)
+                    return res
+
+                flight = asyncio.create_task(_compute_and_store())
+                _DASHBOARD_INVENTORY_FLIGHT[inv_cache_key] = flight
+            try:
+                inv_data = await flight
+            finally:
+                if _DASHBOARD_INVENTORY_FLIGHT.get(inv_cache_key) is flight:
+                    _DASHBOARD_INVENTORY_FLIGHT.pop(inv_cache_key, None)
+        else:
+            inv_data = await _compute_dashboard_inventory(session)
+    inventory_ms = round((time.perf_counter() - t_inv0) * 1000.0, 2)
+
+    t_cfg0 = time.perf_counter()
     sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
     runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
     emby_auto_state = await get_setting_value(session, "emby_auto_sync_state") or {}
@@ -353,48 +456,66 @@ async def get_dashboard(
     emby_cfg = runtime_cfg.get("emby") or {}
     emby_configured = bool(emby_cfg.get("enabled") and emby_cfg.get("base_url") and emby_cfg.get("api_key"))
     emby_auto_sync = bool(emby_configured and emby_cfg.get("auto_sync_enabled"))
+    config_ms = round((time.perf_counter() - t_cfg0) * 1000.0, 2)
 
+    t_tel0 = time.perf_counter()
     telemetry = await build_aggregated_runtime_telemetry(
         session,
         ALLOWED_SOURCES,
         local_scheduler_status=patrol_scheduler.status(),
     )
+    telemetry_ms = round((time.perf_counter() - t_tel0) * 1000.0, 2)
+
+    t_sto0 = time.perf_counter()
+    storage_stats = get_storage_stats()
+    storage_ms = round((time.perf_counter() - t_sto0) * 1000.0, 2)
+
+    total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+    timing = {
+        "inventory_ms": inventory_ms,
+        "inventory_cache_hit": inv_cache_hit,
+        "config_ms": config_ms,
+        "telemetry_ms": telemetry_ms,
+        "storage_ms": storage_ms,
+        "total_ms": total_ms,
+    }
+    if total_ms >= 1000.0:
+        admin_logger.warning(
+            "Dashboard 分段耗时告警: total=%.1fms inventory=%.1fms(hit=%s) config=%.1fms telemetry=%.1fms storage=%.1fms",
+            total_ms,
+            inventory_ms,
+            inv_cache_hit,
+            config_ms,
+            telemetry_ms,
+            storage_ms,
+        )
 
     return {
-        "counts": {
-            "works_total": works_total,
-            "movie_count": movie_count,
-            "tv_count": tv_count,
-            "anime_count": anime_count,
-            "seasons_total": seasons_total,
-            "episodes_total": episodes_total,
-            "airing_seasons": airing_seasons,
-            "regular_seasons_total": regular_seasons_total,
-            "special_seasons_total": special_seasons_total,
-            "airing_regular_seasons": airing_regular_seasons,
-            "airing_special_seasons": airing_special_seasons,
-            "regular_episodes_total": regular_episodes_total,
-            "non_regular_episodes_total": non_regular_episodes_total,
-            "recheck_count": recheck_count,
-            "demo_count": demo_count,
-        },
-        "category_breakdown": breakdown,
-        "docs_enabled": bool(get_settings().enable_docs),
+        "counts": inv_data["counts"],
+        "category_breakdown": inv_data["category_breakdown"],
+        "docs_enabled": bool(settings.enable_docs),
         "tmdb_configured": tmdb_configured,
         "mediaflow_enabled": mediaflow_enabled,
         "emby_configured": emby_configured,
         "emby_auto_sync": emby_auto_sync,
         "emby_last_auto_sync": emby_auto_state if isinstance(emby_auto_state, dict) else {},
+        "snapshot_generated_at": telemetry["snapshot_generated_at"],
+        "roles_freshness": telemetry["roles_freshness"],
+        "missing_roles": telemetry["missing_roles"],
+        "policy_sync": telemetry["policy_sync"],
         "sources_health": telemetry["sources_health"],
+        "image_hosts": telemetry["image_hosts"],
+        "usage_buffer": telemetry["usage_buffer"],
         "queue": telemetry["queue"],
         "scheduler": telemetry["scheduler"],
         "adjudication_healing": telemetry["adjudication_healing"],
         "weekly_logs": {
-            "logs_root": str(get_settings().logs_dir),
+            "logs_root": str(settings.logs_dir),
             "current_week": current_cst_week_key(),
         },
         "cache": cache.stats(),
-        "storage": get_storage_stats(),
+        "storage": storage_stats,
+        "diagnostics_timing": timing,
     }
 
 
@@ -2006,6 +2127,8 @@ async def admin_get_settings(
     settings = get_settings()
     sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
     runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    rev_raw = await get_setting_value(session, "sources_config_revision") or {}
+    sources_rev = int(rev_raw.get("revision", 1)) if isinstance(rev_raw, dict) else 1
     telemetry = await build_aggregated_runtime_telemetry(session, ALLOWED_SOURCES)
     db_public_base = str((runtime_cfg or {}).get("public_base_url") or "").strip()
     env_public_base = str(settings.public_base_url or "").strip()
@@ -2015,6 +2138,8 @@ async def admin_get_settings(
         "app_role": settings.normalized_app_role,
         "env_mode": settings.env_mode,
         "sources_config": mask_sources_config(sources_cfg),
+        "sources_config_revision": sources_rev,
+        "policy_sync": telemetry["policy_sync"],
         "runtime_config": mask_runtime_config(runtime_cfg),
         "effective_sources": {
             "public_base_url": {
@@ -2061,20 +2186,94 @@ async def admin_get_effective_config(
     }
 
 
+async def _bump_sources_revision_in_tx(session: AsyncSession, expected_revision: int | None = None) -> int:
+    rev_raw = await get_setting_value(session, "sources_config_revision") or {}
+    cur_rev = int(rev_raw.get("revision", 1)) if isinstance(rev_raw, dict) else 1
+    if expected_revision is not None and int(expected_revision) != cur_rev:
+        raise HTTPException(
+            status_code=409,
+            detail=f"数据源配置已被其他会话更新（当前版本 #{cur_rev}，提交基线 #{expected_revision}），请先刷新后再保存",
+        )
+    new_rev = cur_rev + 1
+    await set_setting_value(
+        session,
+        "sources_config_revision",
+        {"revision": new_rev, "updated_at": utcnow().isoformat()},
+    )
+    return new_rev
+
+
 @router.put("/settings/sources")
 async def admin_update_sources_settings(
     payload: dict[str, Any],
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    expected_rev = payload.get("expected_revision")
     existing = await get_setting_value(session, "sources_config") or build_default_sources_config()
     merged = merge_sources_config_secrets(payload, existing)
     if isinstance(merged.get("sources"), dict):
         merged["sources"] = {k: v for k, v in merged["sources"].items() if k in ALLOWED_SOURCES}
+    try:
+        validate_sources_config_payload(merged, ALLOWED_SOURCES)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    new_rev = await _bump_sources_revision_in_tx(
+        session,
+        int(expected_rev) if expected_rev is not None else None,
+    )
     await set_setting_value(session, "sources_config", merged)
     await session.commit()
     await apply_rate_policies_from_db(session)
-    return {"ok": True}
+    return {
+        "ok": True,
+        "revision": new_rev,
+        "sources_config": mask_sources_config(merged),
+    }
+
+
+@router.patch("/settings/sources/{source}")
+async def admin_update_single_source_settings(
+    source: str,
+    payload: dict[str, Any],
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按单个数据源独立分区保存（带持久化修订号乐观锁校验，绝不覆盖其他源或全局配置）"""
+    if source not in ALLOWED_SOURCES:
+        raise HTTPException(status_code=400, detail=f"不支持的数据源: {source}")
+    expected_rev = payload.get("expected_revision")
+    source_body = dict(payload.get("source_config") if isinstance(payload.get("source_config"), dict) else payload)
+    source_body.pop("expected_revision", None)
+    source_body.pop("clear_secrets", None)
+
+    existing = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    partial_envelope: dict[str, Any] = {"sources": {source: source_body}}
+    if "clear_secrets" in payload:
+        partial_envelope["clear_secrets"] = payload["clear_secrets"]
+    merged = merge_sources_config_secrets(partial_envelope, existing)
+    if isinstance(merged.get("sources"), dict):
+        merged["sources"] = {k: v for k, v in merged["sources"].items() if k in ALLOWED_SOURCES}
+    try:
+        validate_sources_config_payload(merged, ALLOWED_SOURCES)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    new_rev = await _bump_sources_revision_in_tx(
+        session,
+        int(expected_rev) if expected_rev is not None else None,
+    )
+    await set_setting_value(session, "sources_config", merged)
+    await session.commit()
+    await apply_rate_policies_from_db(session)
+    masked_all = mask_sources_config(merged)
+    return {
+        "ok": True,
+        "source": source,
+        "revision": new_rev,
+        "source_config": (masked_all.get("sources") or {}).get(source) or {},
+    }
 
 
 @router.put("/settings/runtime")
@@ -2111,10 +2310,15 @@ async def admin_update_runtime_settings(
             if v < 1 or v > 200:
                 raise HTTPException(status_code=422, detail="patrol_batch_limit 必须在 1~200 之间")
             sched["patrol_batch_limit"] = v
+        if "targeted_ingest_mode" in sched:
+            tm = str(sched["targeted_ingest_mode"] or "").strip().lower()
+            if tm not in ("observe", "active"):
+                raise HTTPException(status_code=422, detail="targeted_ingest_mode 必须为 observe 或 active")
+            sched["targeted_ingest_mode"] = tm
     await set_setting_value(session, "runtime_config", merged)
     await session.commit()
     await cache.clear()
-    return {"ok": True}
+    return {"ok": True, "runtime_config": mask_runtime_config(merged)}
 
 
 @router.post("/mediaflow/test")
@@ -2158,6 +2362,7 @@ async def admin_test_source(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    """测试已保存数据源连通性：仅返回脱敏出口模式、操作名、耗时与脱敏错误码，绝不泄露原始代理地址或凭据"""
     sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
     client_map = {
         "tmdb": TMDBClient,
@@ -2169,11 +2374,54 @@ async def admin_test_source(
     if cls is None:
         raise HTTPException(status_code=400, detail="未知数据源")
     client = cls(sources_cfg, timeout=12.0)
+    t0 = time.perf_counter()
     try:
         res = await client.health_check()
-        return {"ok": True, "source": source, "proxy": client.proxy or "direct", "detail": res}
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        safe_detail = redact_sensitive_mapping(res if isinstance(res, dict) else {"raw": res}, hide_proxy_values=True)
+        return {
+            "ok": True,
+            "source": source,
+            "exit_mode": client.exit_mode,
+            "operation": str(safe_detail.get("operation") or f"{source}_health"),
+            "elapsed_ms": elapsed_ms,
+            "detail": safe_detail,
+        }
+    except CircuitOpenError as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "source": source,
+            "exit_mode": client.exit_mode,
+            "operation": exc.operation or f"{source}_health",
+            "elapsed_ms": elapsed_ms,
+            "error_code": "circuit_open",
+            "retry_after_seconds": exc.retry_after,
+            "error": redact_sensitive_text(str(exc)),
+        }
+    except SourceFetchError as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "source": source,
+            "exit_mode": client.exit_mode,
+            "operation": exc.operation or f"{source}_health",
+            "elapsed_ms": elapsed_ms,
+            "status_code": exc.status_code,
+            "error_code": exc.error_kind or "source_fetch_error",
+            "error": redact_sensitive_text(str(exc)),
+        }
     except Exception as exc:
-        return {"ok": False, "source": source, "proxy": client.proxy or "direct", "error": str(exc)}
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "source": source,
+            "exit_mode": client.exit_mode,
+            "operation": f"{source}_health",
+            "elapsed_ms": elapsed_ms,
+            "error_code": type(exc).__name__,
+            "error": sanitize_exception_message(exc, max_len=240),
+        }
 
 
 @router.post("/sources/{source}/reset-circuit")

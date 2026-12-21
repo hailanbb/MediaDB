@@ -20,7 +20,7 @@ from app.core.cache import cache
 from app.core.cluster_state import read_cluster_health, upsert_service_heartbeat
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
-from app.core.log_archiver import redact_sensitive_text, setup_weekly_file_logging
+from app.core.log_archiver import flush_weekly_logs, redact_sensitive_text, setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import CURRENT_SCHEMA_VERSION, init_database
@@ -29,6 +29,7 @@ from app.db.session import close_engine, get_session_factory
 from app.services.ingest_jobs import recover_pending_ingest_items
 from app.services.poster_storage import resolve_local_poster_file
 from app.services.scheduler import patrol_scheduler
+from app.sources.base import close_shared_source_clients
 
 logger = logging.getLogger("mediadb")
 
@@ -49,7 +50,7 @@ async def lifespan(_app: FastAPI):
     is_candidate = settings.normalized_app_role == "candidate"
     await init_database(auto_migrate=settings.effective_auto_migrate, read_only_check=is_candidate)
     patrol_scheduler.register_queue_handlers()
-    await usage_buffer.start_auto_flush(interval_seconds=30.0)
+    await usage_buffer.start_auto_flush(interval_seconds=5.0)
     if settings.effective_enable_workers:
         await task_queue.start(fast_workers=settings.fast_workers, bulk_workers=settings.bulk_workers)
         await recover_pending_ingest_items(
@@ -111,7 +112,9 @@ async def lifespan(_app: FastAPI):
         await task_queue.stop()
         await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
+        await close_shared_source_clients()
         await close_engine()
+        flush_weekly_logs()
 
 
 _boot_settings = get_settings()
