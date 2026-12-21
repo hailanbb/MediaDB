@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import IntEnum
+from typing import Any, Awaitable, Callable
+
+
+class TaskPriority(IntEnum):
+    REALTIME_FAST = 0   # Cache Miss 实时多源补齐
+    AIRING_HIGH = 1     # 在播追更 / 热门榜 / 人工触发重抓
+    BULK_IMPORT = 2     # 存量批量导入 / 长尾保鲜巡检
+
+
+@dataclass(order=True)
+class QueuedTask:
+    priority: int
+    seq: int
+    dedup_key: str = field(compare=False)
+    task_type: str = field(compare=False)
+    payload: dict[str, Any] = field(compare=False)
+    enqueued_at: str = field(compare=False)
+
+
+TaskHandler = Callable[[QueuedTask], Awaitable[dict[str, Any] | None]]
+
+
+class PriorityTaskQueue:
+    """三级优先级异步任务队列（支持实时/批量双池隔离、任务去重与执行监控）"""
+
+    def __init__(self, max_queue_size: int = 512) -> None:
+        self._max_queue_size = max(16, int(max_queue_size))
+        self._fast_queue: asyncio.PriorityQueue[QueuedTask] = asyncio.PriorityQueue()
+        self._bulk_queue: asyncio.PriorityQueue[QueuedTask] = asyncio.PriorityQueue()
+        self._in_flight: set[str] = set()
+        self._seq = 0
+        self._handlers: dict[str, TaskHandler] = {}
+        self._workers: list[asyncio.Task[None]] = []
+        self._running = False
+        self._stats = {"enqueued": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0, "backpressure_skipped": 0}
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=60)
+
+    def register_handler(self, task_type: str, handler: TaskHandler) -> None:
+        self._handlers[task_type] = handler
+
+    def has_inflight(self, dedup_key: str) -> bool:
+        return dedup_key in self._in_flight
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def available_capacity(self) -> int:
+        used = self._fast_queue.qsize() + self._bulk_queue.qsize()
+        return max(0, self._max_queue_size - used)
+
+    async def enqueue(
+        self,
+        task_type: str,
+        payload: dict[str, Any],
+        priority: TaskPriority = TaskPriority.AIRING_HIGH,
+        dedup_key: str | None = None,
+        *,
+        require_running: bool = False,
+    ) -> bool:
+        if require_running and not self._running:
+            return False
+        key = dedup_key or f"{task_type}:{sorted(payload.items())}"
+        if key in self._in_flight:
+            self._stats["deduplicated"] += 1
+            return False
+        if (self._fast_queue.qsize() + self._bulk_queue.qsize()) >= self._max_queue_size:
+            self._stats["backpressure_skipped"] += 1
+            return False
+
+        self._seq += 1
+        task = QueuedTask(
+            priority=int(priority),
+            seq=self._seq,
+            dedup_key=key,
+            task_type=task_type,
+            payload=payload,
+            enqueued_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._in_flight.add(key)
+        self._stats["enqueued"] += 1
+        if priority <= TaskPriority.AIRING_HIGH:
+            await self._fast_queue.put(task)
+        else:
+            await self._bulk_queue.put(task)
+        return True
+
+    async def start(self, fast_workers: int = 3, bulk_workers: int = 2) -> None:
+        if self._running:
+            return
+        self._running = True
+        for idx in range(max(1, fast_workers)):
+            self._workers.append(asyncio.create_task(self._worker_loop(f"fast-{idx}", self._fast_queue)))
+        for idx in range(max(1, bulk_workers)):
+            self._workers.append(asyncio.create_task(self._worker_loop(f"bulk-{idx}", self._bulk_queue)))
+
+    async def stop(self) -> None:
+        self._running = False
+        for w in self._workers:
+            w.cancel()
+        if self._workers:
+            await asyncio.gather(*self._workers, return_exceptions=True)
+        self._workers.clear()
+
+    def clear(self) -> None:
+        self._fast_queue = asyncio.PriorityQueue()
+        self._bulk_queue = asyncio.PriorityQueue()
+        self._in_flight.clear()
+
+    async def _worker_loop(self, worker_name: str, queue: asyncio.PriorityQueue[QueuedTask]) -> None:
+        while self._running:
+            try:
+                task = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                break
+
+            started_at = datetime.now(timezone.utc).isoformat()
+            try:
+                handler = self._handlers.get(task.task_type)
+                if handler is None:
+                    raise RuntimeError(f"未注册的任务处理器: {task.task_type}")
+                result = await handler(task)
+                if isinstance(result, dict) and result.get("ok") is False:
+                    self._stats["failed"] += 1
+                    self._recent_events.appendleft({
+                        "worker": worker_name,
+                        "task_type": task.task_type,
+                        "dedup_key": task.dedup_key,
+                        "status": "failed",
+                        "started_at": started_at,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "error": str(result.get("error") or "task returned ok=false")[:400],
+                        "detail": result,
+                    })
+                elif isinstance(result, dict) and result.get("partial") is True:
+                    self._stats["completed"] += 1
+                    self._stats["partial"] += 1
+                    self._recent_events.appendleft({
+                        "worker": worker_name,
+                        "task_type": task.task_type,
+                        "dedup_key": task.dedup_key,
+                        "status": "partial",
+                        "started_at": started_at,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "detail": result,
+                    })
+                else:
+                    self._stats["completed"] += 1
+                    self._recent_events.appendleft({
+                        "worker": worker_name,
+                        "task_type": task.task_type,
+                        "dedup_key": task.dedup_key,
+                        "status": "completed",
+                        "started_at": started_at,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                        "detail": result or {},
+                    })
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._stats["failed"] += 1
+                self._recent_events.appendleft({
+                    "worker": worker_name,
+                    "task_type": task.task_type,
+                    "dedup_key": task.dedup_key,
+                    "status": "failed",
+                    "started_at": started_at,
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                    "error": str(exc)[:400],
+                })
+            finally:
+                self._in_flight.discard(task.dedup_key)
+                queue.task_done()
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "running": self._running,
+            "worker_count": len(self._workers),
+            "max_queue_size": self._max_queue_size,
+            "fast_queue_size": self._fast_queue.qsize(),
+            "bulk_queue_size": self._bulk_queue.qsize(),
+            "in_flight_count": len(self._in_flight),
+            "stats": dict(self._stats),
+            "recent_events": list(self._recent_events)[:25],
+        }
+
+
+task_queue = PriorityTaskQueue()

@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+import signal
+import time
+
+from app.core.cluster_state import upsert_service_heartbeat
+from app.core.config import get_settings
+from app.core.queue import task_queue
+from app.core.usage_buffer import usage_buffer
+from app.db.init_db import init_database
+from app.db.session import close_engine
+from app.services.ingest_jobs import recover_pending_ingest_items
+from app.services.scheduler import patrol_scheduler
+
+logger = logging.getLogger("mediadb.worker")
+
+
+def _touch_heartbeat(path: Path) -> None:
+    try:
+        path.write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        pass
+
+
+async def _wait_inflight_drain(timeout_sec: float = 30.0) -> None:
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    while time.monotonic() < deadline:
+        st = task_queue.status()
+        if int(st.get("in_flight_count") or 0) == 0:
+            return
+        await asyncio.sleep(0.5)
+
+
+async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.0) -> None:
+    settings = get_settings()
+    hb_path = Path("/tmp/mediadb-worker.heartbeat")
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+
+    await init_database(auto_migrate=False)
+    patrol_scheduler.register_queue_handlers()
+    await task_queue.start(fast_workers=settings.fast_workers, bulk_workers=settings.bulk_workers)
+    init_rec = await recover_pending_ingest_items(
+        reclaim_other_owners=not bool(settings.redis_url),
+        wake_queue=True,
+        check_legacy_jobs=True,
+    )
+    _touch_heartbeat(hb_path)
+    qst = task_queue.status()
+    await upsert_service_heartbeat(
+        service_key="worker",
+        role="worker",
+        status="ok",
+        queue_backlog=int(init_rec.get("pending_targets", 0)),
+        in_flight_count=int(qst.get("in_flight_count", 0)),
+        meta={"fast_workers": settings.fast_workers, "bulk_workers": settings.bulk_workers},
+        mark_success=True,
+    )
+    logger.info("MediaDB worker started (fast=%d, bulk=%d)", settings.fast_workers, settings.bulk_workers)
+
+    try:
+        while not stop_event.is_set():
+            poll_err = ""
+            pending_cnt = 0
+            try:
+                rec = await recover_pending_ingest_items(
+                    reclaim_other_owners=False,
+                    wake_queue=True,
+                    check_legacy_jobs=False,
+                )
+                pending_cnt = int(rec.get("pending_targets", 0))
+            except Exception as exc:
+                poll_err = str(exc)[:400]
+                logger.warning("worker poll failed: %s", exc)
+            _touch_heartbeat(hb_path)
+            qst = task_queue.status()
+            await upsert_service_heartbeat(
+                service_key="worker",
+                role="worker",
+                status="error" if poll_err else "ok",
+                queue_backlog=pending_cnt + int(qst.get("fast_queue_size", 0)) + int(qst.get("bulk_queue_size", 0)),
+                in_flight_count=int(qst.get("in_flight_count", 0)),
+                last_error=poll_err,
+                meta={"stats": qst.get("stats", {})},
+                mark_success=not bool(poll_err),
+            )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=max(1.0, poll_interval))
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        logger.info("MediaDB worker draining in-flight tasks...")
+        await _wait_inflight_drain(drain_timeout)
+        await task_queue.stop()
+        await usage_buffer.flush()
+        await close_engine()
+        logger.info("MediaDB worker stopped cleanly")
+
+
+async def run_scheduler_role() -> None:
+    hb_path = Path("/tmp/mediadb-scheduler.heartbeat")
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+
+    await init_database(auto_migrate=False)
+    await patrol_scheduler.start()
+    _touch_heartbeat(hb_path)
+    await upsert_service_heartbeat(service_key="scheduler", role="scheduler", status="ok", mark_success=True)
+    logger.info("MediaDB scheduler started")
+
+    try:
+        while not stop_event.is_set():
+            _touch_heartbeat(hb_path)
+            st = patrol_scheduler.status()
+            await upsert_service_heartbeat(
+                service_key="scheduler",
+                role="scheduler",
+                status="error" if st.get("last_error") else "ok",
+                last_error=str(st.get("last_error") or ""),
+                meta={
+                    "last_patrol_at": st.get("last_patrol_at"),
+                    "oldest_overdue_seconds": st.get("oldest_overdue_seconds", 0),
+                },
+                mark_success=not bool(st.get("last_error")),
+            )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        await patrol_scheduler.stop()
+        await usage_buffer.flush()
+        await close_engine()
+        logger.info("MediaDB scheduler stopped cleanly")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    parser = argparse.ArgumentParser(description="MediaDB 独立后台角色入口（worker / scheduler）")
+    parser.add_argument("--role", choices=("worker", "scheduler"), required=True)
+    parser.add_argument("--poll-interval", type=float, default=3.0)
+    parser.add_argument("--drain-timeout", type=float, default=30.0)
+    args = parser.parse_args()
+    if args.role == "worker":
+        asyncio.run(run_worker_role(poll_interval=args.poll_interval, drain_timeout=args.drain_timeout))
+    else:
+        asyncio.run(run_scheduler_role())
+
+
+if __name__ == "__main__":
+    main()

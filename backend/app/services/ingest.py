@@ -1,0 +1,1358 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import date, timedelta
+from difflib import SequenceMatcher
+import re
+from typing import Any, Awaitable, Callable
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.cache import cache
+from app.core.queue import QueuedTask, TaskPriority, task_queue
+from app.core.taxonomy import classify_work, get_short_drama_max_minutes
+from app.core.text_utils import clean_main_title, make_sort_title, parse_date_safe, today_cst, to_simplified
+from app.db.init_db import build_default_runtime_config, build_default_sources_config, get_setting_value
+from app.db.models import (
+    Episode,
+    ExternalLink,
+    IngestJob,
+    Person,
+    Season,
+    SourceSnapshot,
+    Work,
+    WorkCredit,
+    utcnow,
+)
+from app.db.session import get_session_factory
+from app.services.fusion import (
+    compute_next_check_at,
+    compute_work_business_fingerprint,
+    fuse_work_from_snapshots,
+    record_work_change,
+    record_work_deleted,
+    upsert_external_link,
+    upsert_source_snapshot,
+)
+from app.services.mediaflow_pt import query_mediaflow_pt
+from app.services.poster_storage import (
+    delete_local_poster,
+    download_and_persist_person_avatar,
+    download_and_persist_poster,
+    generate_demo_card_bytes,
+    resolve_local_poster_file,
+    save_person_avatar_bytes,
+    save_poster_bytes,
+)
+from app.services.search import sync_search_document
+from app.sources.bangumi import BangumiClient
+from app.sources.base import is_source_enabled
+from app.sources.douban import DoubanClient
+from app.sources.neodb import NeoDBClient
+from app.sources.tmdb import TMDBClient
+
+
+async def _load_configs(session: AsyncSession) -> tuple[dict[str, Any], dict[str, Any]]:
+    sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    return sources_cfg, runtime_cfg
+
+
+def _norm_match_title(raw: str | None) -> str:
+    if not raw:
+        return ""
+    s = clean_main_title(raw) or to_simplified(raw)
+    return re.sub(r"[\W_]+", "", s.lower())
+
+
+def _select_confident_search_hit(
+    hits: list[dict[str, Any]],
+    *,
+    work: Work,
+    media_type: str,
+    title_keys: tuple[str, ...],
+    year_key: str | None = None,
+    date_key: str | None = None,
+    type_key: str | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """
+    跨源片名检索高置信度校验（防同名异年、影剧错配）：
+    - 校验类型（若返回类别）、归一化标题相似度与首播年份差（≤1 年）；
+    - 无年份命中或相似度不足时不盲取首项，返回低置信度候选列表并避免写入权威外部绑定。
+    """
+    if not hits:
+        return None, []
+
+    ref_titles = [
+        t
+        for t in {
+            _norm_match_title(work.title),
+            _norm_match_title(work.original_title),
+            _norm_match_title(work.en_title),
+        }
+        if t
+    ]
+    best_hit: dict[str, Any] | None = None
+    best_score = 0.0
+    low_conf: list[dict[str, Any]] = []
+
+    for h in hits[:6]:
+        # 1. 类型校验（电影 vs 剧集）
+        if type_key and h.get(type_key):
+            raw_t = str(h[type_key]).strip().lower()
+            if media_type == "movie" and raw_t in ("tv", "tv_season", "series", "show", "电视剧", "剧集"):
+                continue
+            if media_type == "tv" and raw_t in ("movie", "film", "电影"):
+                continue
+
+        # 2. 年份提取与校验
+        hit_year: int | None = None
+        if year_key and h.get(year_key) is not None:
+            ys = str(h[year_key]).strip()
+            if ys[:4].isdigit():
+                hit_year = int(ys[:4])
+        elif date_key and h.get(date_key):
+            dp = parse_date_safe(h[date_key])
+            if dp:
+                hit_year = dp.year
+
+        year_matched: bool | None = None
+        if work.release_year and hit_year:
+            diff = abs(hit_year - int(work.release_year))
+            if diff > 1:
+                low_conf.append({"title": h.get(title_keys[0]), "year": hit_year, "reason": "year_mismatch"})
+                continue
+            year_matched = True
+        elif work.release_year and not hit_year:
+            year_matched = False
+
+        # 3. 标题相似度校验
+        hit_norms = [_norm_match_title(str(h.get(k) or "")) for k in title_keys]
+        hit_norms = [x for x in hit_norms if x]
+        title_score = 0.0
+        for hn in hit_norms:
+            for rn in ref_titles:
+                if hn == rn:
+                    title_score = 1.0
+                    break
+                if len(hn) >= 2 and len(rn) >= 2 and (hn in rn or rn in hn):
+                    ratio = min(len(hn), len(rn)) / max(len(hn), len(rn))
+                    title_score = max(title_score, 0.78 if ratio >= 0.6 else ratio)
+                else:
+                    title_score = max(title_score, SequenceMatcher(None, hn, rn).ratio())
+            if title_score >= 1.0:
+                break
+
+        # 有年份匹配时要求标题相似度 >= 0.72；缺年份信息时必须精确命中（>= 0.95）防止同名异年串条
+        min_req = 0.72 if year_matched is True else 0.95
+        if title_score >= min_req:
+            combined_score = title_score + (0.2 if year_matched is True else 0.0)
+            if combined_score > best_score:
+                best_score = combined_score
+                best_hit = h
+        else:
+            low_conf.append(
+                {
+                    "title": next((h.get(k) for k in title_keys if h.get(k)), ""),
+                    "year": hit_year,
+                    "score": round(title_score, 2),
+                    "reason": "low_confidence",
+                }
+            )
+
+    return best_hit, low_conf[:5]
+
+
+async def _fast_fetch_tmdb_skeleton_impl(
+    session: AsyncSession,
+    media_type: str,
+    tmdb_id: int,
+    *,
+    enqueue_enrich: bool = True,
+    lease_guard: Callable[[AsyncSession], Awaitable[bool]] | None = None,
+) -> tuple[Work, dict[str, Any] | None, dict[str, Any] | None]:
+    """内部实现：返回 (work, raw_tmdb_payload, normalized_tmdb_payload) 以便 enrich_work_full 同轮复用，避免重复拉详情"""
+    existing = await session.scalar(select(Work).where(Work.media_type == media_type, Work.tmdb_id == tmdb_id))
+    if existing is not None:
+        return existing, None, None
+
+    sources_cfg, runtime_cfg = await _load_configs(session)
+    tmdb = TMDBClient(sources_cfg, timeout=15.0)
+
+    if media_type == "movie":
+        raw = await tmdb.fetch_movie_detail(tmdb_id)
+        norm = tmdb.normalize_movie(raw)
+    else:
+        raw = await tmdb.fetch_tv_detail(tmdb_id)
+        norm = tmdb.normalize_tv(raw)
+
+    first_air = parse_date_safe(norm.get("first_air_date"))
+    is_anime = bool(norm.get("is_anime"))
+    cg, sub = classify_work(
+        media_type=media_type,
+        is_anime=is_anime,
+        origin_country=norm.get("origin_country"),
+        original_language=norm.get("original_language"),
+        genres=norm.get("genres"),
+        episode_run_time=norm.get("episode_run_time"),
+        short_drama_max_minutes=get_short_drama_max_minutes(runtime_cfg),
+    )
+
+    work = Work(
+        media_type=media_type,
+        tmdb_id=tmdb_id,
+        category_group=cg,
+        sub_category=sub,
+        title=clean_main_title(norm.get("title")) or norm.get("original_title") or f"TMDB-{tmdb_id}",
+        original_title=norm.get("original_title") or "",
+        en_title=norm.get("en_title") or "",
+        sort_title=make_sort_title(norm.get("title") or norm.get("original_title") or ""),
+        aliases=norm.get("aliases") or [],
+        is_anime=is_anime,
+        first_air_date=first_air,
+        release_year=first_air.year if first_air else None,
+        work_status=norm.get("work_status") or "unknown",
+        end_date=parse_date_safe(norm.get("end_date")),
+        overview=norm.get("overview") or "",
+        tagline=norm.get("tagline") or "",
+        genres=norm.get("genres") or [],
+        origin_country=norm.get("origin_country") or [],
+        original_language=norm.get("original_language") or "",
+        episode_run_time=norm.get("episode_run_time"),
+        content_rating=norm.get("content_rating") or "",
+        studios=norm.get("studios") or [],
+        poster_source_url=norm.get("poster_source_url"),
+        seasons_present=norm.get("seasons_present") or [],
+        theatrical_date=parse_date_safe(norm.get("theatrical_date")),
+        digital_date=parse_date_safe(norm.get("digital_date")),
+        physical_date=parse_date_safe(norm.get("physical_date")),
+        sync_status="enriching" if enqueue_enrich else "skeleton",
+        last_synced_at=utcnow(),
+    )
+    if norm.get("rating"):
+        work.multi_ratings = {"tmdb": norm["rating"]}
+        work.community_rating = float(norm["rating"]["score"])
+
+    session.add(work)
+    await session.flush()
+
+    await upsert_source_snapshot(session, work.id, "tmdb", norm, raw, season_number=-1, external_id=str(tmdb_id))
+    for src_name, ext_id in (norm.get("external_ids") or {}).items():
+        await upsert_external_link(session, work.id, src_name, ext_id, season_number=-1)
+
+    for s in norm.get("seasons") or []:
+        s_air = parse_date_safe(s.get("season_air_date"))
+        session.add(
+            Season(
+                work_id=work.id,
+                season_number=int(s["season_number"]),
+                season_name=s.get("season_name") or "",
+                season_overview=s.get("season_overview") or "",
+                season_air_date=s_air,
+                season_year=s_air.year if s_air else None,
+                total_episodes=int(s["episode_count"]) if s.get("episode_count") and int(s["season_number"]) > 0 else None,
+            )
+        )
+
+    await fuse_work_from_snapshots(session, work, runtime_cfg=runtime_cfg)
+    await sync_search_document(session, work)
+    await record_work_change(session, work, "ingest", f"TMDB 骨架入库 ({media_type}:{tmdb_id})")
+
+    # R1：骨架、变更事件与持久化补齐请求在同一事务内原子提交，确保生产者立刻重启也不丢任务
+    from app.services.ingest_jobs import LeaseLostError, enqueue_system_enrich_in_tx, wake_local_worker_if_running
+
+    if lease_guard is not None and not await lease_guard(session):
+        await session.rollback()
+        raise LeaseLostError(f"租约已失效，中止骨架入库 ({media_type}:{tmdb_id})")
+
+    persisted_enrich: dict[str, Any] | None = None
+    if enqueue_enrich:
+        persisted_enrich = await enqueue_system_enrich_in_tx(
+            session,
+            items=[(media_type, tmdb_id)],
+            source_origin="realtime_skeleton",
+            priority="fast",
+            job_name=f"实时建档补齐 {media_type}:{tmdb_id}",
+        )
+
+    await session.commit()
+    await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
+
+    if persisted_enrich and persisted_enrich["targets"]:
+        await wake_local_worker_if_running([(media_type, tmdb_id, TaskPriority.REALTIME_FAST)])
+    return work, raw, norm
+
+
+async def fast_fetch_tmdb_skeleton(
+    session: AsyncSession,
+    media_type: str,
+    tmdb_id: int,
+    *,
+    enqueue_enrich: bool = True,
+) -> Work:
+    """
+    快慢双路径 — 快路径：
+    同步实时拉取 TMDB 单作品聚合接口（~0.5-1s）立即落库返回，
+    并投递高优异步队列补齐豆瓣 + Bangumi + NeoDB、MediaFlow PT 裁决以及作品海报/演职员海报本地落盘。
+    """
+    work, _, _ = await _fast_fetch_tmdb_skeleton_impl(session, media_type, tmdb_id, enqueue_enrich=enqueue_enrich)
+    return work
+
+
+async def enrich_work_full(
+    media_type: str,
+    tmdb_id: int,
+    *,
+    sources_filter: list[str] | None = None,
+    force_download_posters: bool = False,
+    force_all_seasons: bool = False,
+    lease_guard: Callable[[AsyncSession], Awaitable[bool]] | None = None,
+) -> dict[str, Any]:
+    """
+    深度四源补齐、全自动免人工裁决与海报持久化：
+    1. TMDB 详情（新作品直接复用骨架拉取结果免二次请求）+ 仅抓取在播/变化/缺失季（跳过已完结未变历史季）；
+    2. NeoDB / Bangumi / 豆瓣按高置信度标题+年份+类型防错绑；
+    3. 外部 MediaFlow PT 预检索移出数据库写事务；
+    4. 快照 + 外部绑定 + 融合 + 版本 + 变更事件原子提交，海报/头像独立落盘。
+    """
+    factory = get_session_factory()
+    async with factory() as session:
+        sources_cfg, runtime_cfg = await _load_configs(session)
+        work = await session.scalar(select(Work).where(Work.media_type == media_type, Work.tmdb_id == tmdb_id))
+        prefetched_tmdb_raw: dict[str, Any] | None = None
+        prefetched_tmdb_norm: dict[str, Any] | None = None
+        if work is None:
+            work, prefetched_tmdb_raw, prefetched_tmdb_norm = await _fast_fetch_tmdb_skeleton_impl(
+                session, media_type, tmdb_id, enqueue_enrich=False, lease_guard=lease_guard
+            )
+
+        before_meta_fp = await compute_work_business_fingerprint(session, work, include_assets=False)
+
+        links_rows = list((await session.scalars(select(ExternalLink).where(ExternalLink.work_id == work.id))).all())
+        ext_map_work: dict[str, str] = {l.source: l.external_id for l in links_rows if l.season_number == -1}
+        ext_map_season: dict[tuple[int, str], str] = {
+            (l.season_number, l.source): l.external_id for l in links_rows if l.season_number >= 0
+        }
+        existing_seasons_map: dict[int, Season] = {
+            s.season_number: s
+            for s in (await session.scalars(select(Season).where(Season.work_id == work.id))).all()
+        }
+        existing_snaps_all = list(
+            (await session.scalars(select(SourceSnapshot).where(SourceSnapshot.work_id == work.id))).all()
+        )
+        existing_tmdb_season_snaps: dict[int, dict[str, Any]] = {
+            s.season_number: (s.normalized_data or {})
+            for s in existing_snaps_all
+            if s.source == "tmdb" and s.season_number >= 0
+        }
+
+        allowed = set(sources_filter) if sources_filter is not None else {"tmdb", "neodb", "bangumi", "douban"}
+        fetched_sources: list[str] = []
+        errors: dict[str, Any] = {}
+        failed_seasons: dict[str, list[int]] = {}
+        unmatched_candidates: dict[str, list[dict[str, Any]]] = {}
+        season_completeness: dict[int, dict[str, Any]] = {}
+        now_iso = utcnow().isoformat()
+
+        pending_snapshots: list[tuple[str, dict[str, Any], dict[str, Any], int, str]] = []
+        pending_links: list[tuple[str, str, int, str]] = []
+
+        # ---------------- 1. TMDB 详情 + 增量季分集 ----------------
+        tmdb_norm: dict[str, Any] = {}
+        if "tmdb" in allowed and is_source_enabled(sources_cfg, "tmdb") and (sources_cfg["sources"]["tmdb"].get("api_key")):
+            tmdb = TMDBClient(sources_cfg)
+            try:
+                if prefetched_tmdb_raw is not None and prefetched_tmdb_norm is not None:
+                    raw = prefetched_tmdb_raw
+                    tmdb_norm = dict(prefetched_tmdb_norm)
+                elif media_type == "movie":
+                    raw = await tmdb.fetch_movie_detail(tmdb_id)
+                    tmdb_norm = tmdb.normalize_movie(raw)
+                else:
+                    raw = await tmdb.fetch_tv_detail(tmdb_id)
+                    tmdb_norm = tmdb.normalize_tv(raw)
+
+                if media_type == "tv":
+                    sem = asyncio.Semaphore(4)
+                    tmdb_seasons_overview = {
+                        int(s["season_number"]): s for s in (tmdb_norm.get("seasons") or []) if "season_number" in s
+                    }
+                    all_season_nums = [int(sn) for sn in (tmdb_norm.get("seasons_present") or [])]
+
+                    # 仅拉取缺失、在播/待播、集数变化或显式全量刷新的季，避免已完结历史季重复拉取
+                    seasons_to_fetch: list[int] = []
+                    for sn in all_season_nums:
+                        if force_all_seasons or work.needs_recheck or sn not in existing_tmdb_season_snaps:
+                            seasons_to_fetch.append(sn)
+                            continue
+                        existing_s = existing_seasons_map.get(sn)
+                        ov_ep_cnt = (tmdb_seasons_overview.get(sn) or {}).get("episode_count")
+                        if existing_s is None or existing_s.season_broadcast_status != "finished":
+                            seasons_to_fetch.append(sn)
+                        elif ov_ep_cnt and existing_s.total_episodes and int(ov_ep_cnt) != int(existing_s.total_episodes):
+                            seasons_to_fetch.append(sn)
+                        else:
+                            season_completeness[sn] = {"complete": True, "failed_sources": []}
+
+                    async def _fetch_s(snum: int) -> tuple[int, dict[str, Any], dict[str, Any] | None]:
+                        async with sem:
+                            zh_r, en_r = await tmdb.fetch_tv_season(tmdb_id, snum)
+                            return snum, zh_r, en_r
+
+                    season_results = (
+                        await asyncio.gather(*[_fetch_s(sn) for sn in seasons_to_fetch], return_exceptions=True)
+                        if seasons_to_fetch
+                        else []
+                    )
+                    for sn, res in zip(seasons_to_fetch, season_results):
+                        if isinstance(res, Exception):
+                            failed_seasons.setdefault("tmdb", []).append(sn)
+                            errors.setdefault("tmdb_seasons", {})[str(sn)] = str(res)
+                            season_completeness[sn] = {"complete": False, "failed_sources": ["tmdb"]}
+                            continue
+                        snum, zh_r, en_r = res
+                        s_norm = tmdb.normalize_season_episodes(snum, zh_r, en_r)
+                        pending_snapshots.append(("tmdb", s_norm, {"zh": zh_r, "en": en_r}, snum, f"{tmdb_id}:S{snum}"))
+                        has_eps = bool(s_norm.get("episodes"))
+                        season_completeness[snum] = {
+                            "complete": has_eps,
+                            "failed_sources": [],
+                            "last_complete_sync_at": now_iso if has_eps else None,
+                        }
+
+                    detailed_groups: list[dict[str, Any]] = []
+                    for g in (tmdb_norm.get("episode_groups") or [])[:3]:
+                        gdetail = await tmdb.fetch_episode_group_detail(g["group_id"])
+                        if gdetail:
+                            sub_groups = [
+                                {
+                                    "name": sg.get("name"),
+                                    "order": sg.get("order"),
+                                    "episodes": [
+                                        {
+                                            "season_number": ep.get("season_number"),
+                                            "episode_number": ep.get("episode_number"),
+                                            "order": ep.get("order"),
+                                        }
+                                        for ep in (sg.get("episodes") or [])
+                                    ],
+                                }
+                                for sg in (gdetail.get("groups") or [])
+                            ]
+                            detailed_groups.append({**g, "groups_data": sub_groups})
+                    tmdb_norm["episode_groups_detailed"] = detailed_groups
+
+                pending_snapshots.append(("tmdb", tmdb_norm, raw, -1, str(tmdb_id)))
+                for src_k, ext_v in (tmdb_norm.get("external_ids") or {}).items():
+                    if ext_v:
+                        pending_links.append((src_k, str(ext_v), -1, ""))
+                        ext_map_work.setdefault(src_k, str(ext_v))
+                fetched_sources.append("tmdb")
+            except Exception as exc:
+                errors["tmdb"] = str(exc)
+
+        # 严格判定是否为动漫作品：非动漫作品一律不绑定、不抓取、不保留任何 Bangumi 数据
+        if (work.field_locks or {}).get("is_anime") or (work.field_locks or {}).get("category_group"):
+            is_anime_flag = bool(work.is_anime or work.category_group == "anime")
+        elif tmdb_norm:
+            is_anime_flag = bool(tmdb_norm.get("is_anime"))
+        else:
+            is_anime_flag = bool(
+                work.is_anime
+                or work.category_group == "anime"
+                or any("动画" in str(g) or str(g).lower() == "animation" for g in (work.genres or []))
+            )
+
+        if not is_anime_flag:
+            allowed.discard("bangumi")
+            ext_map_work.pop("bangumi", None)
+            for k in [k for k in ext_map_season if k[1] == "bangumi"]:
+                ext_map_season.pop(k, None)
+
+        # ---------------- 2. NeoDB 跨站路由枢纽 ----------------
+        neodb_norm: dict[str, Any] | None = None
+        if "neodb" in allowed and is_source_enabled(sources_cfg, "neodb"):
+            neodb = NeoDBClient(sources_cfg)
+            try:
+                tmdb_url = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
+                raw_neo = None
+                if ext_map_work.get("neodb"):
+                    raw_neo = await neodb.fetch_by_uuid(ext_map_work["neodb"], media_type=media_type)
+                if raw_neo is None:
+                    raw_neo = await neodb.fetch_by_external_url(tmdb_url)
+                if raw_neo is None and work.title:
+                    hits = await neodb.search_catalog(work.title, media_type=media_type)
+                    matched_neo, low_neo = _select_confident_search_hit(
+                        hits,
+                        work=work,
+                        media_type=media_type,
+                        title_keys=("title", "display_title", "orig_title"),
+                        year_key="year",
+                        type_key="category",
+                    )
+                    if matched_neo is not None:
+                        raw_neo = matched_neo
+                    elif low_neo:
+                        unmatched_candidates["neodb"] = low_neo
+
+                if raw_neo:
+                    neodb_norm = neodb.normalize(raw_neo)
+                    pending_snapshots.append(("neodb", neodb_norm, raw_neo, -1, neodb_norm.get("neodb_uuid") or ""))
+                    allowed_ext_srcs = ("douban", "bangumi", "imdb", "neodb") if is_anime_flag else ("douban", "imdb", "neodb")
+                    allowed_season_srcs = ("douban", "bangumi", "neodb") if is_anime_flag else ("douban", "neodb")
+                    for src_k, ext_v in (neodb_norm.get("external_ids") or {}).items():
+                        if src_k in allowed_ext_srcs and ext_v:
+                            pending_links.append((src_k, str(ext_v), -1, ""))
+                            ext_map_work.setdefault(src_k, str(ext_v))
+                            if media_type == "tv" and src_k in allowed_season_srcs and (1, src_k) not in ext_map_season:
+                                pending_links.append((src_k, str(ext_v), 1, ""))
+                                ext_map_season[(1, src_k)] = str(ext_v)
+                    fetched_sources.append("neodb")
+            except Exception as exc:
+                errors["neodb"] = str(exc)
+
+        # ---------------- 3. Bangumi 番组计划（仅限动漫作品抓取） ----------------
+        if is_anime_flag and "bangumi" in allowed and is_source_enabled(sources_cfg, "bangumi"):
+            bgm = BangumiClient(sources_cfg)
+            try:
+                bgm_id_w = ext_map_season.get((1, "bangumi")) or ext_map_work.get("bangumi")
+                if not bgm_id_w and (work.original_title or work.title):
+                    hits = await bgm.search_anime(work.original_title or work.title)
+                    matched_bgm, low_bgm = _select_confident_search_hit(
+                        hits,
+                        work=work,
+                        media_type=media_type,
+                        title_keys=("name_cn", "name"),
+                        date_key="date",
+                    )
+                    if matched_bgm is not None and matched_bgm.get("id"):
+                        bgm_id_w = str(matched_bgm["id"])
+                    elif low_bgm:
+                        unmatched_candidates["bangumi"] = low_bgm
+
+                if bgm_id_w:
+                    subj = await bgm.fetch_subject(bgm_id_w)
+                    eps = await bgm.fetch_episodes(bgm_id_w) if media_type == "tv" else []
+                    chars, persons = await asyncio.gather(
+                        bgm.fetch_characters(bgm_id_w),
+                        bgm.fetch_persons(bgm_id_w),
+                    )
+                    bgm_norm = bgm.normalize(subj, eps, chars, persons)
+                    bgm_url = f"https://bgm.tv/subject/{bgm_id_w}"
+                    pending_links.append(("bangumi", bgm_id_w, -1, bgm_url))
+                    pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, -1, bgm_id_w))
+                    if media_type == "tv":
+                        pending_links.append(("bangumi", bgm_id_w, 1, bgm_url))
+                        ext_map_season[(1, "bangumi")] = bgm_id_w
+                        pending_snapshots.append(("bangumi", bgm_norm, {"subject": subj, "episodes_count": len(eps)}, 1, bgm_id_w))
+                    fetched_sources.append("bangumi")
+            except Exception as exc:
+                errors["bangumi"] = str(exc)
+
+            for (snum, src_name), s_bgm_id in list(ext_map_season.items()):
+                if src_name == "bangumi" and snum >= 2:
+                    try:
+                        s_subj = await bgm.fetch_subject(s_bgm_id)
+                        s_eps = await bgm.fetch_episodes(s_bgm_id)
+                        s_norm = bgm.normalize(s_subj, s_eps)
+                        pending_snapshots.append(("bangumi", s_norm, {"subject": s_subj}, snum, s_bgm_id))
+                    except Exception as sexc:
+                        failed_seasons.setdefault("bangumi", []).append(int(snum))
+                        errors.setdefault("bangumi_seasons", {})[str(snum)] = str(sexc)
+                        sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
+                        sc["complete"] = False
+                        sc["failed_sources"].append("bangumi")
+
+        # ---------------- 4. 豆瓣权威源（与 TMDB 构成双核心权威） ----------------
+        if "douban" in allowed and is_source_enabled(sources_cfg, "douban"):
+            douban_id_s1 = ext_map_season.get((1, "douban")) or ext_map_work.get("douban")
+            douban = DoubanClient(sources_cfg)
+            try:
+                if not douban_id_s1 and work.title:
+                    hits = await douban.search_subject(work.title)
+                    matched_db, low_db = _select_confident_search_hit(
+                        hits,
+                        work=work,
+                        media_type=media_type,
+                        title_keys=("title", "name"),
+                        year_key="year",
+                        type_key="type",
+                    )
+                    if matched_db is not None and matched_db.get("douban_id"):
+                        douban_id_s1 = str(matched_db["douban_id"])
+                    elif low_db:
+                        unmatched_candidates["douban"] = low_db
+
+                if douban_id_s1:
+                    res_db = await douban.fetch_subject(douban_id_s1, media_type=media_type)
+                    db_norm = res_db["normalized"]
+                    db_url = f"https://movie.douban.com/subject/{douban_id_s1}/"
+                    pending_links.append(("douban", douban_id_s1, -1, db_url))
+                    if (db_norm.get("external_ids") or {}).get("imdb"):
+                        pending_links.append(("imdb", db_norm["external_ids"]["imdb"], -1, ""))
+                    pending_snapshots.append(("douban", db_norm, res_db["raw"], -1, douban_id_s1))
+                    if media_type == "tv":
+                        pending_links.append(("douban", douban_id_s1, 1, db_url))
+                        pending_snapshots.append(("douban", db_norm, res_db["raw"], 1, douban_id_s1))
+                    fetched_sources.append("douban")
+            except Exception as exc:
+                errors["douban"] = str(exc)
+
+            for (snum, src_name), s_db_id in list(ext_map_season.items()):
+                if src_name == "douban" and snum >= 2:
+                    try:
+                        s_res = await douban.fetch_subject(s_db_id, media_type=media_type)
+                        pending_snapshots.append(("douban", s_res["normalized"], s_res["raw"], snum, s_db_id))
+                    except Exception as sexc:
+                        failed_seasons.setdefault("douban", []).append(int(snum))
+                        errors.setdefault("douban_seasons", {})[str(snum)] = str(sexc)
+                        sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
+                        sc["complete"] = False
+                        sc["failed_sources"].append("douban")
+
+        # ---------------- 4.5 写事务外预取 MediaFlow PT（避免外部 HTTP 慢请求长占写锁） ----------------
+        prefetched_pt: dict[int, Any] = {}
+        mf_cfg = (runtime_cfg or {}).get("mediaflow") or {}
+        if media_type == "tv" and mf_cfg.get("enabled") and mf_cfg.get("base_url"):
+            # 汇总已有与本轮新抓取的 TMDB/豆瓣单季总集数，仅对分歧季提前发起 PT 检索
+            merged_s_ep: dict[int, dict[str, int]] = {}
+            for snap in existing_snaps_all:
+                if snap.season_number > 0 and snap.source in ("tmdb", "douban"):
+                    ep_v = (snap.normalized_data or {}).get("total_episodes")
+                    if isinstance(ep_v, int) and ep_v > 0:
+                        merged_s_ep.setdefault(snap.season_number, {})[snap.source] = ep_v
+            for src_n, norm_d, _, snum, _ in pending_snapshots:
+                if snum > 0 and src_n in ("tmdb", "douban"):
+                    ep_v = norm_d.get("total_episodes")
+                    if isinstance(ep_v, int) and ep_v > 0:
+                        merged_s_ep.setdefault(snum, {})[src_n] = ep_v
+            for snum, cands in merged_s_ep.items():
+                if cands.get("tmdb") and cands.get("douban") and cands["tmdb"] != cands["douban"]:
+                    s_obj = existing_seasons_map.get(snum)
+                    if s_obj and (s_obj.field_locks or {}).get("total_episodes"):
+                        continue
+                    prefetched_pt[snum] = await query_mediaflow_pt(
+                        runtime_cfg,
+                        title=work.title,
+                        original_title=work.original_title,
+                        en_title=work.en_title,
+                        aliases=work.aliases,
+                        is_anime=is_anime_flag,
+                        tmdb_id=work.tmdb_id,
+                        season_number=snum,
+                        year=(s_obj.season_year if s_obj else None) or work.release_year,
+                    )
+
+        # ---------------- 5. 原子落库：快照 + 外部绑定 + 融合 + 版本 + 变更事件一次性提交 ----------------
+        for src_name, norm_data, raw_data, snum, ext_id in pending_snapshots:
+            await upsert_source_snapshot(
+                session,
+                work.id,
+                src_name,
+                norm_data,
+                raw_data,
+                season_number=snum,
+                external_id=ext_id,
+            )
+        for src_k, ext_v, snum, ext_url in pending_links:
+            await upsert_external_link(session, work.id, src_k, ext_v, season_number=snum, external_url=ext_url)
+
+        if not is_anime_flag:
+            await session.execute(
+                delete(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "bangumi")
+            )
+            await session.execute(
+                delete(SourceSnapshot).where(SourceSnapshot.work_id == work.id, SourceSnapshot.source == "bangumi")
+            )
+
+        fusion_res = await fuse_work_from_snapshots(
+            session,
+            work,
+            runtime_cfg=runtime_cfg,
+            pt_torrents_override=prefetched_pt or None,
+            season_completeness=season_completeness or None,
+        )
+
+        enrichment_complete = (len(errors) == 0 and len(failed_seasons) == 0)
+        partial_notes: list[str] = []
+        if "douban" in errors and "douban" in allowed and is_source_enabled(sources_cfg, "douban"):
+            partial_notes.append("豆瓣通道暂忙/冷却，已排入周期自动重抓补齐")
+        if failed_seasons:
+            fs_desc = ", ".join(f"{src}:S{'/S'.join(str(x) for x in sorted(set(slist)))}" for src, slist in sorted(failed_seasons.items()))
+            partial_notes.append(f"部分季抓取失败({fs_desc})，已排入自动复核")
+        elif errors and not partial_notes:
+            partial_notes.append(f"部分外部源异常({','.join(sorted(errors.keys()))})，已排入自动复核")
+        if unmatched_candidates:
+            work.needs_recheck = True
+            partial_notes.append(f"跨源匹配置信度不足({','.join(sorted(unmatched_candidates.keys()))})，已跳过盲绑待复查")
+
+        if not enrichment_complete:
+            work.needs_recheck = True
+            for note in partial_notes:
+                if note not in (work.adjudication_summary or ""):
+                    work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
+            if work.sync_status != "ready":
+                work.sync_status = "partial"
+        else:
+            if partial_notes:
+                for note in partial_notes:
+                    if note not in (work.adjudication_summary or ""):
+                        work.adjudication_summary = f"{work.adjudication_summary}；{note}" if work.adjudication_summary else note
+            work.sync_status = "ready"
+
+        seasons_rows = list((await session.scalars(select(Season).where(Season.work_id == work.id))).all())
+        work.last_synced_at = utcnow()
+        work.next_check_at = compute_next_check_at(work, seasons_rows, runtime_cfg.get("scheduler") or {})
+        await session.flush()
+
+        after_meta_fp = await compute_work_business_fingerprint(session, work, include_assets=False)
+        metadata_changed = after_meta_fp != before_meta_fp
+        if lease_guard is not None and not await lease_guard(session):
+            from app.services.ingest_jobs import LeaseLostError
+
+            await session.rollback()
+            raise LeaseLostError(f"租约在提交业务数据前已失效 ({media_type}:{tmdb_id})")
+        if metadata_changed:
+            await sync_search_document(session, work)
+            await record_work_change(
+                session,
+                work,
+                "metadata",
+                f"四源全自动补齐融合完成 ({','.join(fetched_sources) or 'cached'})",
+            )
+        await session.commit()
+        if metadata_changed:
+            await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
+
+        # ---------------- 6. 视觉资产独立落盘（仅在资产路径变化时发出 assets 变更事件） ----------------
+        poster_locked = bool((work.field_locks or {}).get("poster_source_url"))
+        has_valid_work_poster = False
+        if work.poster_local_path:
+            try:
+                has_valid_work_poster = resolve_local_poster_file(work.poster_local_path).exists()
+            except Exception:
+                has_valid_work_poster = False
+
+        new_work_poster_rel: str | None = None
+        if work.poster_source_url and not (poster_locked and has_valid_work_poster):
+            if force_download_posters or not has_valid_work_poster:
+                rel = await download_and_persist_poster(media_type, tmdb_id, work.poster_source_url, sources_cfg)
+                if rel:
+                    new_work_poster_rel = rel
+
+        person_rows = list(
+            (
+                await session.scalars(
+                    select(Person)
+                    .join(WorkCredit, WorkCredit.person_id == Person.id)
+                    .where(WorkCredit.work_id == work.id)
+                    .order_by(WorkCredit.display_order.asc())
+                )
+            ).all()
+        )
+        unique_persons = list({p.id: p for p in person_rows}.values())
+        avatar_sem = asyncio.Semaphore(6)
+
+        def _has_local_avatar_on_disk(p: Person) -> bool:
+            if not p.avatar_local_path:
+                return False
+            try:
+                return resolve_local_poster_file(p.avatar_local_path).exists()
+            except Exception:
+                return False
+
+        async def _persist_avatar(p: Person) -> tuple[int, str | None]:
+            if _has_local_avatar_on_disk(p):
+                return p.id, p.avatar_local_path
+            if not p.avatar_source_url:
+                return p.id, None
+            async with avatar_sem:
+                rel_p = await download_and_persist_person_avatar(p.id, p.avatar_source_url, sources_cfg)
+                return p.id, rel_p
+
+        avatar_results = await asyncio.gather(*[_persist_avatar(p) for p in unique_persons], return_exceptions=True)
+        person_by_id = {p.id: p for p in unique_persons}
+        assets_changed = False
+        if new_work_poster_rel and new_work_poster_rel != work.poster_local_path:
+            work.poster_local_path = new_work_poster_rel
+            assets_changed = True
+        for ares in avatar_results:
+            if isinstance(ares, tuple):
+                pid, rel_p = ares
+                if rel_p and pid in person_by_id and person_by_id[pid].avatar_local_path != rel_p:
+                    person_by_id[pid].avatar_local_path = rel_p
+                    assets_changed = True
+
+        if assets_changed:
+            if lease_guard is not None and not await lease_guard(session):
+                from app.services.ingest_jobs import LeaseLostError
+
+                await session.rollback()
+                raise LeaseLostError(f"租约在提交视觉资产前已失效 ({media_type}:{tmdb_id})")
+            await record_work_change(session, work, "assets", "更新作品/演职员本地海报资产")
+            await session.commit()
+            await cache.delete_prefix(f"work:{media_type}:{tmdb_id}")
+
+        return {
+            "tmdb_id": tmdb_id,
+            "media_type": media_type,
+            "fetched_sources": fetched_sources,
+            "errors": errors,
+            "failed_seasons": {k: sorted(set(v)) for k, v in failed_seasons.items()},
+            "unmatched_candidates": unmatched_candidates,
+            "enrichment_complete": enrichment_complete,
+            "data_available": True,
+            "metadata_changed": metadata_changed,
+            "assets_changed": assets_changed,
+            "sync_status": work.sync_status,
+            "data_version": work.data_version,
+            "fusion": fusion_res,
+        }
+
+
+async def handle_enrich_task(task: QueuedTask) -> dict[str, Any]:
+    p = task.payload
+    return await enrich_work_full(
+        media_type=p.get("media_type", "tv"),
+        tmdb_id=int(p["tmdb_id"]),
+        sources_filter=p.get("sources_filter"),
+        force_download_posters=bool(p.get("force_download_posters", False)),
+    )
+
+
+async def handle_bulk_import_item(task: QueuedTask) -> dict[str, Any]:
+    """兼容旧任务类型 bulk_import_item：自动补齐持久化明细后交由统一可恢复处理器结算"""
+    from app.db.models import IngestJobItem
+    from app.services.ingest_jobs import _run_db_write_with_retry, process_ingest_target
+
+    p = task.payload
+    job_id = int(p["job_id"])
+    tmdb_id = int(p["tmdb_id"])
+    media_type = p.get("media_type", "tv")
+
+    async def _ensure_item() -> None:
+        factory = get_session_factory()
+        async with factory() as session:
+            existing = await session.scalar(
+                select(IngestJobItem).where(
+                    IngestJobItem.job_id == job_id,
+                    IngestJobItem.media_type == media_type,
+                    IngestJobItem.tmdb_id == tmdb_id,
+                )
+            )
+            if existing is None:
+                job = await session.get(IngestJob, job_id)
+                if job is not None:
+                    now = utcnow()
+                    session.add(
+                        IngestJobItem(
+                            job_id=job_id,
+                            media_type=media_type,
+                            tmdb_id=tmdb_id,
+                            priority=int(task.priority),
+                            status="pending",
+                            attempt_count=0,
+                            max_attempts=3,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.commit()
+
+    await _run_db_write_with_retry(_ensure_item)
+    return await process_ingest_target(media_type=media_type, tmdb_id=tmdb_id)
+
+
+async def sync_trending_auto() -> dict[str, Any]:
+    """
+    全自动免人工审核每日热门/新番同步（统一经持久化作业明细投递，支持跨进程 worker 消费）：
+    1. TMDB Trending TV + Trending Movie 持久化入队；
+    2. 豆瓣热播榜 / Bangumi 新番榜中未入库作品自动调用 TMDB Search 精准匹配真实 tmdb_id 持久化入队；
+       暂未建 TMDB 词条的新剧自动跳过，待后续巡检外部源就绪后自然捕获。
+    """
+    from app.services.ingest_jobs import enqueue_system_enrich_in_tx, wake_local_worker_if_running
+
+    factory = get_session_factory()
+    high_targets: list[tuple[str, int]] = []
+    bulk_targets: list[tuple[str, int]] = []
+    tv_candidates: set[int] = set()
+    movie_candidates: set[int] = set()
+    external_candidates: set[int] = set()
+
+    async with factory() as session:
+        sources_cfg, _ = await _load_configs(session)
+        tmdb_ready = is_source_enabled(sources_cfg, "tmdb") and bool(sources_cfg["sources"]["tmdb"].get("api_key"))
+        if not tmdb_ready:
+            return {
+                "enqueued_tv": 0,
+                "enqueued_movie": 0,
+                "auto_matched_external": 0,
+                "persisted_count": 0,
+                "job_ids": [],
+                "note": "尚未配置 TMDB API Key",
+            }
+
+        tmdb = TMDBClient(sources_cfg)
+
+        # 1. TMDB 今日热门剧集与电影
+        try:
+            for item in (await tmdb.fetch_trending_tv(page=1))[:20]:
+                tid = item.get("id")
+                if tid and int(tid) > 0:
+                    tv_candidates.add(int(tid))
+                    high_targets.append(("tv", int(tid)))
+        except Exception:
+            pass
+
+        try:
+            for item in (await tmdb.fetch_trending_movies(page=1))[:15]:
+                tid = item.get("id")
+                if tid and int(tid) > 0:
+                    movie_candidates.add(int(tid))
+                    bulk_targets.append(("movie", int(tid)))
+        except Exception:
+            pass
+
+        # 2. 豆瓣热播榜自动匹配真实 TMDB ID 入库
+        if is_source_enabled(sources_cfg, "douban"):
+            try:
+                douban = DoubanClient(sources_cfg)
+                for it in (await douban.fetch_hot_tv(limit=15)):
+                    did = it["douban_id"]
+                    already = await session.scalar(
+                        select(ExternalLink.id).where(ExternalLink.source == "douban", ExternalLink.external_id == did).limit(1)
+                    )
+                    if already:
+                        continue
+                    yr = int(it["year"]) if str(it.get("year") or "").isdigit() else None
+                    sr = await tmdb.search(it["title"], media_type="tv", year=yr)
+                    results = sr.get("results") or []
+                    if results and results[0].get("id"):
+                        matched_tid = int(results[0]["id"])
+                        if matched_tid > 0:
+                            external_candidates.add(matched_tid)
+                            high_targets.append(("tv", matched_tid))
+            except Exception:
+                pass
+
+        # 3. Bangumi 新番放送榜自动匹配真实 TMDB ID 入库
+        if is_source_enabled(sources_cfg, "bangumi"):
+            try:
+                bgm = BangumiClient(sources_cfg)
+                for it in (await bgm.fetch_calendar())[:20]:
+                    sid = str(it.get("id") or "")
+                    if not sid:
+                        continue
+                    already = await session.scalar(
+                        select(ExternalLink.id).where(ExternalLink.source == "bangumi", ExternalLink.external_id == sid).limit(1)
+                    )
+                    if already:
+                        continue
+                    q_name = it.get("name_cn") or it.get("name") or ""
+                    if not q_name:
+                        continue
+                    air_d = parse_date_safe(it.get("air_date"))
+                    sr = await tmdb.search(q_name, media_type="tv", year=air_d.year if air_d else None)
+                    results = sr.get("results") or []
+                    if results and results[0].get("id"):
+                        matched_tid = int(results[0]["id"])
+                        if matched_tid > 0:
+                            external_candidates.add(matched_tid)
+                            high_targets.append(("tv", matched_tid))
+            except Exception:
+                pass
+
+        job_ids: list[int] = []
+        persisted_total = 0
+        wake_list: list[tuple[str, int, TaskPriority]] = []
+        if high_targets:
+            res_high = await enqueue_system_enrich_in_tx(
+                session,
+                items=high_targets,
+                source_origin="trending_auto",
+                priority="high",
+                job_name=f"热门榜单同步·剧集/新番 ({len(set(high_targets))}部)",
+            )
+            persisted_total += int(res_high["persisted_count"])
+            if res_high["job_id"] is not None:
+                job_ids.append(int(res_high["job_id"]))
+            wake_list.extend((mt, tid, TaskPriority.AIRING_HIGH) for mt, tid in res_high["targets"])
+        if bulk_targets:
+            res_bulk = await enqueue_system_enrich_in_tx(
+                session,
+                items=bulk_targets,
+                source_origin="trending_auto",
+                priority="bulk",
+                job_name=f"热门榜单同步·电影 ({len(set(bulk_targets))}部)",
+            )
+            persisted_total += int(res_bulk["persisted_count"])
+            if res_bulk["job_id"] is not None:
+                job_ids.append(int(res_bulk["job_id"]))
+            wake_list.extend((mt, tid, TaskPriority.BULK_IMPORT) for mt, tid in res_bulk["targets"])
+        if high_targets or bulk_targets:
+            await session.commit()
+
+    woken = await wake_local_worker_if_running(wake_list) if wake_list else 0
+    return {
+        "enqueued_tv": len(tv_candidates),
+        "enqueued_movie": len(movie_candidates),
+        "auto_matched_external": len(external_candidates),
+        "persisted_count": persisted_total,
+        "queue_woken": woken,
+        "job_ids": job_ids,
+    }
+
+
+async def _persist_demo_visuals(session: AsyncSession, work: Work, palette: tuple[tuple[int, int, int], tuple[int, int, int]]) -> None:
+    """为演示样本写入本地真实落盘的作品海报与演职员头像"""
+    raw_poster = generate_demo_card_bytes(palette[0], palette[1], width=360, height=540)
+    rel_poster, _ = save_poster_bytes(work.media_type, work.tmdb_id, raw_poster)
+    work.poster_local_path = rel_poster
+
+    persons = list(
+        (
+            await session.scalars(
+                select(Person).join(WorkCredit, WorkCredit.person_id == Person.id).where(WorkCredit.work_id == work.id)
+            )
+        ).all()
+    )
+    avatar_palettes = [
+        ((51, 65, 85), (30, 41, 59)),
+        ((30, 64, 175), (23, 37, 84)),
+        ((15, 118, 110), (19, 78, 74)),
+        ((126, 34, 206), (88, 28, 135)),
+        ((180, 83, 9), (120, 53, 15)),
+        ((190, 24, 93), (131, 24, 67)),
+    ]
+    for idx, p in enumerate(persons):
+        if not p.avatar_local_path:
+            pal = avatar_palettes[idx % len(avatar_palettes)]
+            raw_av = generate_demo_card_bytes(pal[0], pal[1], width=240, height=320)
+            rel_av, _ = save_person_avatar_bytes(p.id, raw_av)
+            p.avatar_local_path = rel_av
+
+
+async def load_demo_samples(session: AsyncSession) -> dict[str, Any]:
+    """载入覆盖「电影 / 国产剧 / 动漫剧 / 综艺」四大子分类的演示样本（含双源一致直通、MediaFlow PT 印证、五星评分分布及本地海报）"""
+    today = today_cst()
+    created_ids: list[str] = []
+
+    # 1. 电影 · 华语：《流浪地球2》(movie:842675)
+    w_movie = await session.scalar(select(Work).where(Work.media_type == "movie", Work.tmdb_id == 842675))
+    if w_movie is None:
+        w_movie = Work(
+            media_type="movie",
+            tmdb_id=842675,
+            category_group="movie",
+            sub_category="华语",
+            title="流浪地球2",
+            original_title="流浪地球2",
+            en_title="The Wandering Earth II",
+            aliases=["The Wandering Earth 2", "流浪地球前传"],
+            sort_title="liu lang di qiu 2",
+            is_anime=False,
+            first_air_date=date(2023, 1, 22),
+            release_year=2023,
+            work_status="ended",
+            overview="太阳即将毁灭，人类在地球表面建造出巨大的推进器，寻找新的家园。然而宇宙之路危机四伏，为了拯救地球，流浪地球时代的年轻人再次挺身而出，展开争分夺秒的生死之战。",
+            tagline="再见太阳系",
+            genres=["科幻", "冒险", "灾难"],
+            tags=["硬科幻", "太空", "刘慈欣"],
+            origin_country=["CN"],
+            original_language="zh",
+            episode_run_time=173,
+            community_rating=8.3,
+            multi_ratings={
+                "douban": {"score": 8.3, "votes": 1345000, "weights": [42.1, 38.4, 15.2, 3.1, 1.2]},
+                "tmdb": {"score": 7.6, "votes": 620},
+                "neodb": {"score": 8.2, "votes": 8900},
+            },
+            content_rating="PG-13",
+            studios=["中国电影股份有限公司", "郭帆影业"],
+            theatrical_date=date(2023, 1, 22),
+            digital_date=date(2023, 4, 14),
+            sync_status="ready",
+            is_demo=True,
+            last_synced_at=utcnow(),
+        )
+        session.add(w_movie)
+        await session.flush()
+
+        await upsert_external_link(session, w_movie.id, "imdb", "tt13527716", season_number=-1)
+        await upsert_external_link(session, w_movie.id, "douban", "35267208", season_number=-1)
+        movie_credits = [
+            {"tmdb_person_id": 932967, "name": "郭帆", "original_name": "Frant Gwo", "role_name": "导演", "credit_type": "director", "display_order": 0},
+            {"tmdb_person_id": 1460925, "name": "刘慈欣", "original_name": "Liu Cixin", "role_name": "编剧 / 原著", "credit_type": "writer", "display_order": 1},
+            {"tmdb_person_id": 78871, "name": "吴京", "original_name": "Wu Jing", "role_name": "刘培强", "credit_type": "cast", "display_order": 2},
+            {"tmdb_person_id": 25246, "name": "刘德华", "original_name": "Andy Lau", "role_name": "图恒宇", "credit_type": "cast", "display_order": 3},
+            {"tmdb_person_id": 143554, "name": "李雪健", "original_name": "Li Xuejian", "role_name": "周喆直", "credit_type": "cast", "display_order": 4},
+            {"tmdb_person_id": 1988123, "name": "沙溢", "original_name": "Sha Yi", "role_name": "张鹏", "credit_type": "cast", "display_order": 5},
+        ]
+        await upsert_source_snapshot(
+            session, w_movie.id, "tmdb",
+            {"title": "流浪地球2", "origin_country": ["CN"], "original_language": "zh", "genres": ["科幻", "冒险"], "episode_run_time": 173, "rating": {"score": 7.6, "votes": 620}, "credits": movie_credits},
+            {"demo": True}, season_number=-1, external_id="842675",
+        )
+        await upsert_source_snapshot(
+            session, w_movie.id, "douban",
+            {"title": "流浪地球2", "rating": {"score": 8.3, "votes": 1345000, "weights": [42.1, 38.4, 15.2, 3.1, 1.2]}},
+            {"demo": True}, season_number=-1, external_id="35267208",
+        )
+        await fuse_work_from_snapshots(session, w_movie)
+        await _persist_demo_visuals(session, w_movie, ((15, 23, 42), (29, 78, 216)))
+        await sync_search_document(session, w_movie)
+        await record_work_change(session, w_movie, "ingest", "载入演示样本：电影《流浪地球2》")
+        created_ids.append("movie:842675")
+
+    # 2. 动漫剧 · 日本番剧：《鬼灭之刃》(tv:85937)
+    w1 = await session.scalar(select(Work).where(Work.media_type == "tv", Work.tmdb_id == 85937))
+    if w1 is None:
+        w1 = Work(
+            media_type="tv",
+            tmdb_id=85937,
+            category_group="anime",
+            sub_category="日本番剧",
+            title="鬼灭之刃",
+            original_title="鬼滅の刃",
+            en_title="Demon Slayer: Kimetsu no Yaiba",
+            aliases=["鬼灭之刃 灶门炭治郎 立志篇", "鬼滅の刃", "Kimetsu no Yaiba"],
+            sort_title="gui mie zhi ren",
+            is_anime=True,
+            first_air_date=date(2019, 4, 6),
+            release_year=2019,
+            work_status="returning",
+            overview="大正时期，日本。心地善良的卖炭少年炭治郎，有一天他的家人被鬼杀死了。唯一幸存下来的妹妹祢豆子变成了鬼，为了寻找让妹妹变回人类的方法，炭治郎踏上了斩鬼之旅。",
+            tagline="斩断悲伤的连锁之刃",
+            genres=["动画", "动作", "奇幻"],
+            tags=["热血", "战斗", "ufotable", "漫改"],
+            origin_country=["JP"],
+            original_language="ja",
+            episode_run_time=24,
+            community_rating=9.1,
+            multi_ratings={
+                "douban": {"score": 9.1, "votes": 345200, "weights": [64.5, 27.2, 6.8, 1.0, 0.5]},
+                "bangumi": {"score": 8.0, "votes": 29800},
+                "tmdb": {"score": 8.7, "votes": 6420},
+                "neodb": {"score": 8.6, "votes": 4120},
+            },
+            content_rating="TV-14",
+            studios=["ufotable", "Aniplex"],
+            seasons_present=[1, 2],
+            sync_status="ready",
+            is_demo=True,
+            last_synced_at=utcnow(),
+        )
+        session.add(w1)
+        await session.flush()
+
+        for snum, src, eid in [
+            (-1, "imdb", "tt9335498"),
+            (-1, "bangumi", "245665"),
+            (-1, "douban", "30210221"),
+            (-1, "neodb", "demo-neodb-85937-s1"),
+            (1, "bangumi", "245665"),
+            (1, "douban", "30210221"),
+            (2, "bangumi", "328609"),
+            (2, "douban", "35364601"),
+        ]:
+            await upsert_external_link(session, w1.id, src, eid, season_number=snum)
+
+        anime_credits = [
+            {"bangumi_person_id": 1001, "name": "外崎春雄", "original_name": "外崎春雄", "role_name": "导演", "credit_type": "director", "display_order": 0},
+            {"bangumi_person_id": 1002, "name": "花江夏树", "original_name": "花江夏樹", "role_name": "灶门炭治郎", "credit_type": "cast", "display_order": 1},
+            {"bangumi_person_id": 1003, "name": "鬼头明里", "original_name": "鬼頭明里", "role_name": "灶门祢豆子", "credit_type": "cast", "display_order": 2},
+            {"bangumi_person_id": 1004, "name": "下野纮", "original_name": "下野紘", "role_name": "我妻善逸", "credit_type": "cast", "display_order": 3},
+            {"bangumi_person_id": 1005, "name": "松冈祯丞", "original_name": "松岡禎丞", "role_name": "嘴平伊之助", "credit_type": "cast", "display_order": 4},
+            {"bangumi_person_id": 1006, "name": "樱井孝宏", "original_name": "櫻井孝宏", "role_name": "富冈义勇", "credit_type": "cast", "display_order": 5},
+        ]
+        await upsert_source_snapshot(session, w1.id, "tmdb", {"title": "鬼灭之刃", "original_title": "鬼滅の刃", "origin_country": ["JP"], "original_language": "ja", "is_anime": True, "seasons": [{"season_number": 1, "season_name": "灶门炭治郎 立志篇", "episode_count": 26}, {"season_number": 2, "season_name": "游郭篇", "episode_count": 11}], "total_episodes": 26, "rating": {"score": 8.7, "votes": 6420}}, {"demo": True}, season_number=-1, external_id="85937")
+        await upsert_source_snapshot(session, w1.id, "bangumi", {"title": "鬼灭之刃", "total_episodes": 26, "rating": {"score": 8.0, "votes": 29800}, "credits": anime_credits}, {"demo": True}, season_number=-1, external_id="245665")
+        await upsert_source_snapshot(session, w1.id, "douban", {"title": "鬼灭之刃", "total_episodes": 26, "rating": {"score": 9.1, "votes": 345200, "weights": [64.5, 27.2, 6.8, 1.0, 0.5]}}, {"demo": True}, season_number=-1, external_id="30210221")
+        await upsert_source_snapshot(session, w1.id, "neodb", {"title": "鬼灭之刃", "total_episodes": 26, "rating": {"score": 8.6, "votes": 4120}}, {"demo": True}, season_number=-1, external_id="demo-neodb-85937-s1")
+
+        s1 = Season(work_id=w1.id, season_number=1, season_name="灶门炭治郎 立志篇", season_air_date=date(2019, 4, 6), season_year=2019, total_episodes=26, season_broadcast_status="finished")
+        s2 = Season(work_id=w1.id, season_number=2, season_name="游郭篇", season_air_date=date(2021, 12, 5), season_year=2021, total_episodes=11, season_broadcast_status="finished")
+        session.add_all([s1, s2])
+        await session.flush()
+
+        for i in range(1, 5):
+            session.add(Episode(work_id=w1.id, season_number=1, episode_number=i, episode_title=f"第 {i} 话：残酷", episode_en_title=f"Episode {i}", episode_air_date=date(2019, 4, 6) + timedelta(days=7 * (i - 1)), is_regular=True, episode_type="standard", episode_overview=f"鬼灭之刃第一季第 {i} 话剧情简介。", episode_runtime=24))
+        session.add(Episode(work_id=w1.id, season_number=1, episode_number=27, episode_title="第二季先导预告 PV", episode_en_title="Season 2 Teaser PV", episode_air_date=date(2019, 10, 1), is_regular=False, episode_type="trailer", episode_overview="非正片预告，自动剔除出正片总集数。"))
+
+        await upsert_source_snapshot(session, w1.id, "tmdb", {"total_episodes": 11}, {"demo": True}, season_number=2, external_id="85937:S2")
+        await upsert_source_snapshot(session, w1.id, "douban", {"total_episodes": 11}, {"demo": True}, season_number=2, external_id="35364601")
+
+        await fuse_work_from_snapshots(session, w1)
+        await _persist_demo_visuals(session, w1, ((19, 78, 74), (5, 150, 105)))
+        await sync_search_document(session, w1)
+        await record_work_change(session, w1, "ingest", "载入演示样本：动漫剧《鬼灭之刃》")
+        created_ids.append("tv:85937")
+
+    # 3. 电视剧 · 国产剧：《庆余年》(tv:95519) —— 演示 S1 双源一致直通 + S2 MediaFlow PT 搜索完结包智能印证采纳 36 集！
+    w2 = await session.scalar(select(Work).where(Work.media_type == "tv", Work.tmdb_id == 95519))
+    if w2 is None:
+        w2 = Work(
+            media_type="tv",
+            tmdb_id=95519,
+            category_group="tv",
+            sub_category="国产剧",
+            title="庆余年",
+            original_title="庆余年",
+            en_title="Joy of Life",
+            aliases=["庆余年 第一季", "慶餘年", "Joy of Life"],
+            sort_title="qing yu nian",
+            is_anime=False,
+            first_air_date=date(2019, 11, 26),
+            release_year=2019,
+            work_status="returning",
+            overview="身世神秘的少年范闲，自小跟随奶奶生活在海边小城澹州，随着一位老师的突然造访，他看似平静的生活开始直面重重危机与考验。在神秘老师和一位蒙眼守护者的指点下，范闲熟识药性药理，修炼霸道真气并精进武艺，而后接连化解了诸多危局，赴京都历经家族、江湖、庙堂的种种锤炼。",
+            genres=["剧情", "古装", "权谋"],
+            tags=["古装", "权谋", "网文改编"],
+            origin_country=["CN"],
+            original_language="zh",
+            episode_run_time=45,
+            community_rating=8.0,
+            multi_ratings={
+                "douban": {"score": 8.0, "votes": 1085000, "weights": [31.5, 42.8, 19.6, 4.3, 1.8]},
+                "tmdb": {"score": 8.2, "votes": 195},
+                "neodb": {"score": 7.9, "votes": 6800},
+            },
+            content_rating="TV-14",
+            studios=["新丽电视", "腾讯视频"],
+            seasons_present=[1, 2],
+            sync_status="ready",
+            is_demo=True,
+            last_synced_at=utcnow(),
+        )
+        session.add(w2)
+        await session.flush()
+
+        await upsert_external_link(session, w2.id, "imdb", "tt11306840", season_number=-1)
+        await upsert_external_link(session, w2.id, "douban", "25853071", season_number=-1)
+        await upsert_external_link(session, w2.id, "douban", "25853071", season_number=1)
+        await upsert_external_link(session, w2.id, "douban", "34937650", season_number=2)
+
+        qyn_credits = [
+            {"tmdb_person_id": 200101, "name": "孙皓", "original_name": "Sun Hao", "role_name": "导演", "credit_type": "director", "display_order": 0},
+            {"tmdb_person_id": 200102, "name": "王倦", "original_name": "Wang Juan", "role_name": "编剧", "credit_type": "writer", "display_order": 1},
+            {"tmdb_person_id": 1576341, "name": "张若昀", "original_name": "Zhang Ruoyun", "role_name": "范闲", "credit_type": "cast", "display_order": 2},
+            {"tmdb_person_id": 1852312, "name": "李沁", "original_name": "Li Qin", "role_name": "林婉儿", "credit_type": "cast", "display_order": 3},
+            {"tmdb_person_id": 131289, "name": "陈道明", "original_name": "Chen Daoming", "role_name": "庆帝", "credit_type": "cast", "display_order": 4},
+            {"tmdb_person_id": 1901231, "name": "吴刚", "original_name": "Wu Gang", "role_name": "陈萍萍", "credit_type": "cast", "display_order": 5},
+        ]
+        await upsert_source_snapshot(
+            session, w2.id, "tmdb",
+            {"title": "庆余年", "work_status": "returning", "origin_country": ["CN"], "original_language": "zh", "seasons": [{"season_number": 1, "season_name": "第一季", "episode_count": 46}, {"season_number": 2, "season_name": "第二季", "episode_count": 30}], "credits": qyn_credits},
+            {"demo": True}, season_number=-1, external_id="95519",
+        )
+        await upsert_source_snapshot(session, w2.id, "douban", {"title": "庆余年", "total_episodes": 46, "rating": {"score": 8.0, "votes": 1085000, "weights": [31.5, 42.8, 19.6, 4.3, 1.8]}}, {"demo": True}, season_number=1, external_id="25853071")
+        await upsert_source_snapshot(session, w2.id, "tmdb", {"season_name": "第一季", "total_episodes": 46}, {"demo": True}, season_number=1, external_id="95519:S1")
+        # S2: TMDB 误标 30 集 vs 豆瓣 36 集 -> 演示由 MediaFlow PT 搜索结果自动智能印证为 36 集！
+        await upsert_source_snapshot(session, w2.id, "douban", {"title": "庆余年 第二季", "total_episodes": 36, "rating": {"score": 7.3, "votes": 380000}}, {"demo": True}, season_number=2, external_id="34937650")
+        await upsert_source_snapshot(
+            session, w2.id, "tmdb",
+            {"season_name": "第二季", "total_episodes": 30, "episodes": [{"episode_number": i, "episode_title": f"第 {i} 集", "episode_air_date": (today - timedelta(days=40 - i)).isoformat(), "is_regular": True} for i in range(1, 37)]},
+            {"demo": True}, season_number=2, external_id="95519:S2",
+        )
+
+        s2_1 = Season(work_id=w2.id, season_number=1, season_name="第一季", season_air_date=date(2019, 11, 26), season_year=2019, total_episodes=46, season_broadcast_status="finished")
+        s2_2 = Season(work_id=w2.id, season_number=2, season_name="第二季", season_air_date=date(2024, 5, 16), season_year=2024, season_broadcast_status="finished")
+        session.add_all([s2_1, s2_2])
+        await session.flush()
+
+        await fuse_work_from_snapshots(
+            session,
+            w2,
+            pt_torrents_override={
+                2: [
+                    "Joy.of.Life.S02.Complete.2024.2160p.WEB-DL.H265-全36集",
+                    "庆余年 第二季 S02E01-E36 全集 4K高码",
+                ]
+            },
+        )
+        await _persist_demo_visuals(session, w2, ((124, 45, 18), (180, 83, 9)))
+        await sync_search_document(session, w2)
+        await record_work_change(session, w2, "ingest", "载入演示样本：国产剧《庆余年》（MediaFlow PT 智能印证 36 集）")
+        created_ids.append("tv:95519")
+
+    # 4. 电视剧 · 综艺：《大侦探》(tv:90001) —— 演示连载期暂未对齐自动暂定并排入延时自动复核（零人工审核）
+    w3 = await session.scalar(select(Work).where(Work.media_type == "tv", Work.tmdb_id == 90001))
+    if w3 is None:
+        w3 = Work(
+            media_type="tv",
+            tmdb_id=90001,
+            category_group="tv",
+            sub_category="综艺",
+            title="大侦探",
+            original_title="大侦探",
+            en_title="Who's the Murderer",
+            aliases=["明星大侦探", "明侦", "大侦探 第九季"],
+            sort_title="da zhen tan",
+            is_anime=False,
+            first_air_date=date(2024, 2, 14),
+            release_year=2024,
+            work_status="returning",
+            overview="角色扮演推理综艺节目，每期嘉宾根据案件线索展开搜证与逻辑推理，找出隐藏在众人之中的真凶。",
+            genres=["真人秀", "悬疑"],
+            tags=["推理", "综艺"],
+            origin_country=["CN"],
+            original_language="zh",
+            episode_run_time=90,
+            community_rating=8.4,
+            multi_ratings={
+                "douban": {"score": 8.4, "votes": 92000, "weights": [45.0, 35.2, 14.8, 3.5, 1.5]},
+                "tmdb": {"score": 8.0, "votes": 45},
+            },
+            studios=["芒果TV"],
+            seasons_present=[1],
+            sync_status="ready",
+            is_demo=True,
+            last_synced_at=utcnow(),
+        )
+        session.add(w3)
+        await session.flush()
+
+        await upsert_external_link(session, w3.id, "douban", "36512345", season_number=-1)
+        await upsert_external_link(session, w3.id, "douban", "36512345", season_number=1)
+        dzt_credits = [
+            {"tmdb_person_id": 300101, "name": "晏吉", "original_name": "Yan Ji", "role_name": "导演", "credit_type": "director", "display_order": 0},
+            {"tmdb_person_id": 300102, "name": "何炅", "original_name": "He Jiong", "role_name": "常驻嘉宾", "credit_type": "cast", "display_order": 1},
+            {"tmdb_person_id": 1576341, "name": "张若昀", "original_name": "Zhang Ruoyun", "role_name": "常驻嘉宾", "credit_type": "cast", "display_order": 2},
+            {"tmdb_person_id": 300104, "name": "大张伟", "original_name": "Wowkie Zhang", "role_name": "常驻嘉宾", "credit_type": "cast", "display_order": 3},
+        ]
+        await upsert_source_snapshot(session, w3.id, "tmdb", {"title": "大侦探", "origin_country": ["CN"], "genres": ["真人秀", "悬疑"], "seasons": [{"season_number": 1, "season_name": "第 1 季", "episode_count": 24}], "credits": dzt_credits}, {"demo": True}, season_number=-1, external_id="90001")
+        await upsert_source_snapshot(session, w3.id, "tmdb", {"season_name": "第 1 季", "total_episodes": 24, "episodes": [{"episode_number": i, "episode_title": f"第 {i} 期", "episode_air_date": (today - timedelta(days=20 - i)).isoformat(), "is_regular": True} for i in range(1, 7)]}, {"demo": True}, season_number=1, external_id="90001:S1")
+        await upsert_source_snapshot(session, w3.id, "douban", {"title": "大侦探", "total_episodes": 12, "rating": {"score": 8.4, "votes": 92000, "weights": [45.0, 35.2, 14.8, 3.5, 1.5]}}, {"demo": True}, season_number=1, external_id="36512345")
+
+        s3 = Season(work_id=w3.id, season_number=1, season_name="第 1 季", season_air_date=today - timedelta(days=30), season_year=today.year, season_broadcast_status="airing")
+        session.add(s3)
+        await session.flush()
+
+        await fuse_work_from_snapshots(
+            session,
+            w3,
+            pt_torrents_override={1: ["Whos.the.Murderer.S01E06.1080p.WEB-DL"]},
+        )
+        await _persist_demo_visuals(session, w3, ((88, 28, 135), (126, 34, 206)))
+        await sync_search_document(session, w3)
+        await record_work_change(session, w3, "ingest", "载入演示样本：综艺《大侦探》")
+        created_ids.append("tv:90001")
+
+    await session.commit()
+    await cache.clear()
+    return {"created": created_ids, "message": f"已载入 {len(created_ids)} 部全品类演示样本（电影 / 动漫剧 / 国产剧 / 综艺）"}
+
+
+async def clear_demo_samples(session: AsyncSession) -> int:
+    demo_works = list((await session.scalars(select(Work).where(Work.is_demo.is_(True)))).all())
+    count = len(demo_works)
+    poster_paths = [w.poster_local_path for w in demo_works if w.poster_local_path]
+    for w in demo_works:
+        await record_work_deleted(session, w, summary=f"清理演示样本 {w.media_type}:{w.tmdb_id}")
+        await session.delete(w)
+    await session.commit()
+    for rel_path in poster_paths:
+        delete_local_poster(rel_path)
+    await cache.clear()
+    return count

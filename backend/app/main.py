@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import logging
+import mimetypes
+import time
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select, text
+
+from app import APP_VERSION
+from app.api.admin import router as admin_router
+from app.api.v1 import router as v1_router
+from app.core.cache import cache
+from app.core.cluster_state import read_cluster_health, upsert_service_heartbeat
+from app.core.config import get_settings
+from app.core.queue import task_queue
+from app.core.usage_buffer import usage_buffer
+from app.db.init_db import CURRENT_SCHEMA_VERSION, init_database
+from app.db.models import SchemaMigration
+from app.db.session import close_engine, get_session_factory
+from app.services.ingest_jobs import recover_pending_ingest_items
+from app.services.poster_storage import resolve_local_poster_file
+from app.services.scheduler import patrol_scheduler
+
+logger = logging.getLogger("mediadb")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    for warn in settings.production_security_warnings():
+        logger.warning("[MediaDB 安全提示] %s", warn)
+    is_candidate = settings.normalized_app_role == "candidate"
+    await init_database(auto_migrate=settings.effective_auto_migrate, read_only_check=is_candidate)
+    patrol_scheduler.register_queue_handlers()
+    await usage_buffer.start_auto_flush(interval_seconds=30.0)
+    if settings.effective_enable_workers:
+        await task_queue.start(fast_workers=settings.fast_workers, bulk_workers=settings.bulk_workers)
+        await recover_pending_ingest_items(
+            reclaim_other_owners=not bool(settings.redis_url),
+            wake_queue=True,
+            check_legacy_jobs=True,
+        )
+    if settings.effective_enable_scheduler:
+        await patrol_scheduler.start()
+    if not is_candidate:
+        ident = settings.effective_build_identity()
+        svc_key = f"api-{ident['slot']}" if ident["slot"] else f"api-{settings.normalized_app_role}"
+        await upsert_service_heartbeat(
+            service_key=svc_key,
+            role=settings.normalized_app_role,
+            status="ok",
+            meta={"slot": ident["slot"], "release_tag": ident["release_tag"]},
+            mark_success=True,
+        )
+    try:
+        yield
+    finally:
+        await patrol_scheduler.stop()
+        await task_queue.stop()
+        await usage_buffer.stop_auto_flush()
+        await usage_buffer.flush()
+        await close_engine()
+
+
+_boot_settings = get_settings()
+app = FastAPI(
+    title="MediaDB 自建影视媒体资料平台",
+    version=APP_VERSION,
+    description="全自动免人工审核多源影视（电影 / 电视剧 / 动漫剧）权威资料中台：聚合 REST API + MediaFlow PT 印证 + 资料库管理控制台",
+    docs_url="/docs" if _boot_settings.enable_docs else None,
+    redoc_url="/redoc" if _boot_settings.enable_docs else None,
+    openapi_url="/openapi.json" if _boot_settings.enable_docs else None,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_boot_settings.parsed_cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(v1_router)
+app.include_router(admin_router)
+
+
+@app.get("/health", tags=["Health"])
+async def health() -> dict[str, Any]:
+    settings = get_settings()
+    ident = settings.effective_build_identity()
+    return {
+        "service": "mediadb",
+        "version": app.version,
+        "slot": ident["slot"],
+        "build_commit": ident["build_commit"],
+        "release_tag": ident["release_tag"],
+        "app_role": settings.normalized_app_role,
+        "env_mode": settings.env_mode,
+        "schema_version": CURRENT_SCHEMA_VERSION,
+        "status": "ok",
+        "db_mode": "sqlite_wal" if settings.is_sqlite else "postgresql",
+        "docs_enabled": bool(settings.enable_docs),
+        "queue_running": task_queue.status()["running"],
+        "scheduler_running": patrol_scheduler.status()["running"],
+    }
+
+
+@app.get("/readyz", tags=["Health"])
+async def readyz() -> JSONResponse:
+    """生产级就绪探针：严格校验数据库连通性、期望结构版本、缓存后端与本进程角色状态"""
+    settings = get_settings()
+    ident = settings.effective_build_identity()
+    t0 = time.perf_counter()
+    db_connected = False
+    schema_ok = False
+    db_error = ""
+    applied_schema = ""
+    try:
+        factory = get_session_factory()
+        async with factory() as session:
+            await session.execute(text("SELECT 1"))
+            db_connected = True
+            matched_ver = await session.scalar(
+                select(SchemaMigration.version).where(SchemaMigration.version == CURRENT_SCHEMA_VERSION).limit(1)
+            )
+            if matched_ver:
+                applied_schema = str(matched_ver)
+                schema_ok = True
+            else:
+                latest_ver = await session.scalar(
+                    select(SchemaMigration.version).order_by(SchemaMigration.applied_at.desc()).limit(1)
+                )
+                applied_schema = str(latest_ver or "")
+                db_error = f"数据库结构版本不达标（当前: {applied_schema or 'missing'}，期望: {CURRENT_SCHEMA_VERSION}）"
+    except Exception as exc:
+        db_error = str(exc)[:200]
+    db_ok = db_connected and schema_ok
+    db_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    redis_ok = True
+    redis_status = "disabled"
+    if settings.redis_url:
+        ping_ok, ping_msg = await cache.ping_backend()
+        redis_ok = ping_ok
+        redis_status = "ok" if ping_ok else f"error: {ping_msg}"
+
+    q_status = task_queue.status()
+    s_status = patrol_scheduler.status()
+    workers_required = settings.effective_enable_workers and settings.normalized_app_role in ("worker",)
+    scheduler_required = settings.effective_enable_scheduler and settings.normalized_app_role in ("scheduler",)
+    workers_ok = (not workers_required) or bool(q_status["running"])
+    scheduler_ok = (not scheduler_required) or bool(s_status["running"])
+
+    is_ready = db_ok and redis_ok and workers_ok and scheduler_ok
+    payload = {
+        "service": "mediadb",
+        "status": "ready" if is_ready else "not_ready",
+        "version": app.version,
+        "slot": ident["slot"],
+        "build_commit": ident["build_commit"],
+        "release_tag": ident["release_tag"],
+        "app_role": settings.normalized_app_role,
+        "env_mode": settings.env_mode,
+        "db_mode": "sqlite_wal" if settings.is_sqlite else "postgresql",
+        "checks": {
+            "database": {
+                "ok": db_ok,
+                "connected": db_connected,
+                "schema_ok": schema_ok,
+                "latency_ms": db_latency_ms,
+                "expected_schema_version": CURRENT_SCHEMA_VERSION,
+                "applied_schema_version": applied_schema,
+                "error": db_error,
+            },
+            "redis": {
+                "ok": redis_ok,
+                "status": redis_status,
+            },
+            "queue": {
+                "ok": workers_ok,
+                "running": q_status["running"],
+                "backlog": int(q_status["fast_queue_size"]) + int(q_status["bulk_queue_size"]),
+                "in_flight": int(q_status["in_flight_count"]),
+            },
+            "scheduler": {
+                "ok": scheduler_ok,
+                "running": s_status["running"],
+                "last_patrol_at": s_status["last_patrol_at"],
+                "oldest_overdue_seconds": s_status["oldest_overdue_seconds"],
+                "last_error": s_status.get("last_error", ""),
+            },
+        },
+    }
+    return JSONResponse(status_code=200 if is_ready else 503, content=payload)
+
+
+@app.get("/cluster-health", tags=["Health"])
+async def cluster_health() -> dict[str, Any]:
+    """整套服务状态探针：聚合 DB 持久化待处理队列、独立 worker / scheduler 共享心跳、最后成功时间与停滞检测"""
+    settings = get_settings()
+    ident = settings.effective_build_identity()
+    data = await read_cluster_health()
+    return {
+        "service": "mediadb",
+        "version": app.version,
+        "slot": ident["slot"],
+        "release_tag": ident["release_tag"],
+        "build_commit": ident["build_commit"],
+        **data,
+    }
+
+
+@app.get("/posters/{rel_path:path}", tags=["Local Posters"])
+async def serve_local_poster(rel_path: str) -> FileResponse:
+    """直出本地两级分桶永久落盘的作品海报与演职员海报（生产 Docker 可由 Nginx sendfile 直接托管）"""
+    try:
+        file_path = resolve_local_poster_file(rel_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="本地海报文件不存在")
+
+    mime, _ = mimetypes.guess_type(str(file_path))
+    return FileResponse(
+        path=file_path,
+        media_type=mime or "image/jpeg",
+        headers={"Cache-Control": "public, max-age=2592000"},
+    )
+
+
+# 挂载构建好的 Vue 3 管理控制台（SPA History Fallback，兼容源码目录与 wheel 安装定位）
+FRONTEND_DIST = _boot_settings.resolved_frontend_dist_dir
+if (FRONTEND_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="frontend-assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_spa(full_path: str):
+    if full_path.startswith(("api/", "posters/", "tmdb/", "img/", "docs", "redoc", "openapi.json")):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    candidate = FRONTEND_DIST / full_path
+    if full_path and candidate.exists() and candidate.is_file():
+        return FileResponse(candidate)
+
+    index_file = FRONTEND_DIST / "index.html"
+    if index_file.exists():
+        return FileResponse(index_file)
+
+    return {
+        "service": "MediaDB Backend API",
+        "docs": "/docs",
+        "hint": "前端静态文件尚未构建，请运行 frontend 构建或直接访问 /docs 调试接口。",
+    }

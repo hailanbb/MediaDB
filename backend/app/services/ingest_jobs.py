@@ -1,0 +1,1375 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+import os
+import random
+from typing import Any
+import uuid
+import weakref
+
+import httpx
+from sqlalchemy import and_, case, exists, func, or_, select, text, update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from app.core.config import get_settings
+from app.core.queue import QueuedTask, TaskPriority, task_queue
+from app.db.models import IngestJob, IngestJobItem, Work, utcnow
+from app.db.session import get_session_factory
+from app.services import ingest as ingest_mod
+from app.sources.base import CircuitOpenError, SourceFetchError
+
+PROCESS_LEASE_OWNER = f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+DEFAULT_LEASE_SECONDS = 300
+DEFAULT_MAX_ATTEMPTS = 3
+
+PRIORITY_STR_TO_ENUM: dict[str, TaskPriority] = {
+    "fast": TaskPriority.REALTIME_FAST,
+    "high": TaskPriority.AIRING_HIGH,
+    "bulk": TaskPriority.BULK_IMPORT,
+}
+
+
+class LeaseLostError(RuntimeError):
+    """当前 worker 持有的任务租约已失效、过期或被其他 worker 重领，禁止写入业务数据或结算"""
+
+
+# 按事件循环隔离的 SQLite 单进程高并发结算保护锁（避免跨 event loop 绑定冲突，配合数据库条件更新杜绝丢计数）
+_LOOP_WRITE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_sqlite_write_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _LOOP_WRITE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_WRITE_LOCKS[loop] = lock
+    return lock
+
+
+def _is_sqlite_locked_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg or "busy" in msg
+
+
+async def _run_db_write_with_retry(fn: Any, *args: Any, max_retries: int = 10, **kwargs: Any) -> Any:
+    lock = _get_sqlite_write_lock()
+    for attempt in range(max_retries):
+        try:
+            async with lock:
+                return await fn(*args, **kwargs)
+        except OperationalError as exc:
+            if _is_sqlite_locked_error(exc) and attempt + 1 < max_retries:
+                await asyncio.sleep(0.02 * (attempt + 1) + random.uniform(0.0, 0.03))
+                continue
+            raise
+
+
+def classify_ingest_error(exc: Exception) -> tuple[str, bool]:
+    """返回 (error_category, is_retryable)"""
+    msg = str(exc).lower()
+    if isinstance(exc, CircuitOpenError) or "429" in msg or "熔断" in msg or "冷却" in msg:
+        return "rate_limited", True
+    if "404" in msg or "not found" in msg or "不存在" in msg:
+        return "not_found", False
+    if isinstance(exc, (httpx.HTTPError, TimeoutError, asyncio.TimeoutError, SourceFetchError)) or "timeout" in msg:
+        return "network", True
+    return "internal", False
+
+
+def _normalize_priority(priority: str) -> tuple[str, TaskPriority]:
+    p_str = priority if priority in PRIORITY_STR_TO_ENUM else "bulk"
+    return p_str, PRIORITY_STR_TO_ENUM[p_str]
+
+
+def _can_wake_local_worker() -> bool:
+    """仅当当前进程承担 worker 消费角色且本地队列处于运行态时，才允许向内存队列推入唤醒事件"""
+    settings = get_settings()
+    return bool(settings.effective_enable_workers and task_queue.is_running)
+
+
+async def wake_local_worker_if_running(
+    targets: list[tuple[str, int, TaskPriority]],
+    *,
+    max_wake: int = 64,
+) -> int:
+    """
+    仅消费进程在有界容量内唤醒本地内存队列：
+    - API / scheduler / candidate 进程绝不往本地内存队列堆任务，杜绝内存无界增长与假派发；
+    - 单进程或独立 worker 进程受 available_capacity() 与 max_wake 双重背压限制。
+    """
+    if not targets or not _can_wake_local_worker():
+        return 0
+    budget = min(max(0, int(max_wake)), task_queue.available_capacity())
+    if budget <= 0:
+        return 0
+    woken = 0
+    for mt, tid, prio_enum in targets:
+        if woken >= budget:
+            break
+        ok = await task_queue.enqueue(
+            "ingest_target",
+            {"media_type": mt, "tmdb_id": int(tid)},
+            priority=prio_enum,
+            dedup_key=f"ingest_target:{mt}:{int(tid)}",
+            require_running=True,
+        )
+        if ok:
+            woken += 1
+    return woken
+
+
+async def _acquire_target_xact_lock(session: AsyncSession, media_type: str, tmdb_id: int) -> None:
+    """PostgreSQL 事务级目标互斥锁，杜绝跨容器同时抢领同一目标；SQLite 由首条写语句拿写锁串行化"""
+    if not get_settings().is_sqlite:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"mediadb:ingest:{media_type}:{int(tmdb_id)}"},
+        )
+
+
+async def enqueue_system_enrich_in_tx(
+    session: AsyncSession,
+    *,
+    items: list[tuple[str, int]],
+    source_origin: str,
+    priority: str = "fast",
+    job_name: str | None = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> dict[str, Any]:
+    """
+    在调用方当前数据库事务内持久化系统自动补齐任务（实时骨架 / 追更巡检 / 热门榜单 / 孤儿对账共用）：
+    - 不自行 commit，便于与骨架 Work、WorkChangeLog 在同一事务原子落盘；
+    - 与用户批量导入通过 job_kind='system_enrich' 清晰隔离；
+    - 按 (media_type, tmdb_id) 去重：若 DB 已有活跃 pending/claimed 项，不重复建行，仅按需提权 pending 项。
+    """
+    prio_str, prio_enum = _normalize_priority(priority)
+    seen: set[tuple[str, int]] = set()
+    unique_items: list[tuple[str, int]] = []
+    for mt, tid in items:
+        if mt not in ("tv", "movie") or not isinstance(tid, int) or isinstance(tid, bool) or tid <= 0:
+            continue
+        key = (mt, int(tid))
+        if key not in seen:
+            seen.add(key)
+            unique_items.append(key)
+
+    if not unique_items:
+        return {
+            "job_id": None,
+            "persisted_count": 0,
+            "deduplicated_count": 0,
+            "accepted_count": 0,
+            "targets": [],
+            "priority_enum": prio_enum,
+        }
+
+    now = utcnow()
+    tids = sorted({tid for _, tid in unique_items})
+    active_rows = list(
+        (
+            await session.scalars(
+                select(IngestJobItem).where(
+                    IngestJobItem.tmdb_id.in_(tids),
+                    IngestJobItem.status.in_(("pending", "claimed")),
+                )
+            )
+        ).all()
+    )
+    active_by_target: dict[tuple[str, int], list[IngestJobItem]] = {}
+    for row in active_rows:
+        tkey = (str(row.media_type), int(row.tmdb_id))
+        if tkey in seen:
+            active_by_target.setdefault(tkey, []).append(row)
+
+    to_insert: list[tuple[str, int]] = []
+    dedup_count = 0
+    for tkey in unique_items:
+        existing_list = active_by_target.get(tkey)
+        if existing_list:
+            dedup_count += 1
+            for ex in existing_list:
+                if ex.status == "pending":
+                    if int(ex.priority) > int(prio_enum):
+                        ex.priority = int(prio_enum)
+                        ex.updated_at = now
+                    if prio_enum == TaskPriority.REALTIME_FAST and ex.next_retry_at is not None:
+                        ex.next_retry_at = None
+                        ex.updated_at = now
+            continue
+        to_insert.append(tkey)
+
+    job_id: int | None = None
+    if to_insert:
+        types_set = {mt for mt, _ in to_insert}
+        job_mt = "mixed" if len(types_set) > 1 else next(iter(types_set))
+        origin_clean = (source_origin or "system_enrich")[:32]
+        job = IngestJob(
+            job_name=(job_name or f"系统补齐[{origin_clean}] ({len(to_insert)}部)")[:128],
+            job_kind="system_enrich",
+            media_type=job_mt,
+            source_format=origin_clean[:24],
+            priority=prio_str,
+            submitted_count=len(unique_items),
+            duplicate_count=dedup_count,
+            skipped_count=0,
+            total_count=len(to_insert),
+            processed_count=0,
+            success_count=0,
+            partial_count=0,
+            failed_count=0,
+            status="queued",
+            needs_reconciliation=False,
+            failed_items=[],
+            created_at=now,
+            updated_at=now,
+            finished_at=None,
+        )
+        session.add(job)
+        await session.flush()
+        job_id = int(job.id)
+        session.add_all(
+            [
+                IngestJobItem(
+                    job_id=job.id,
+                    media_type=mt,
+                    tmdb_id=tid,
+                    priority=int(prio_enum),
+                    status="pending",
+                    attempt_count=0,
+                    max_attempts=max(1, int(max_attempts)),
+                    lease_generation=0,
+                    source_origin=origin_clean,
+                    created_at=now,
+                    updated_at=now,
+                )
+                for mt, tid in to_insert
+            ]
+        )
+        await session.flush()
+
+    return {
+        "job_id": job_id,
+        "persisted_count": len(to_insert),
+        "deduplicated_count": dedup_count,
+        "accepted_count": len(unique_items),
+        "targets": unique_items,
+        "priority_enum": prio_enum,
+    }
+
+
+async def enqueue_system_enrich_persistent(
+    *,
+    items: list[tuple[str, int]],
+    source_origin: str,
+    priority: str = "high",
+    job_name: str | None = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    wake_queue: bool = True,
+) -> dict[str, Any]:
+    """独立事务持久化系统补齐任务并在当前进程为消费角色时唤醒有界本地队列"""
+
+    async def _tx() -> dict[str, Any]:
+        factory = get_session_factory()
+        async with factory() as session:
+            res = await enqueue_system_enrich_in_tx(
+                session,
+                items=items,
+                source_origin=source_origin,
+                priority=priority,
+                job_name=job_name,
+                max_attempts=max_attempts,
+            )
+            await session.commit()
+            return res
+
+    res = await _run_db_write_with_retry(_tx)
+    targets = res["targets"]
+    prio_enum: TaskPriority = res["priority_enum"]
+    woken = 0
+    if wake_queue and targets:
+        woken = await wake_local_worker_if_running([(mt, tid, prio_enum) for mt, tid in targets])
+    return {
+        "ok": True,
+        "job_id": res["job_id"],
+        "persisted_count": res["persisted_count"],
+        "deduplicated_count": res["deduplicated_count"],
+        "accepted_count": res["accepted_count"],
+        "queue_woken": woken,
+    }
+
+
+async def create_and_enqueue_ingest_job(
+    session: AsyncSession,
+    *,
+    job_name: str,
+    source_format: str,
+    items: list[tuple[str, int]],
+    priority: str = "bulk",
+    submitted_count: int | None = None,
+    skipped_count: int = 0,
+    extra_duplicate_count: int = 0,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    wake_queue: bool = True,
+    job_kind: str = "user_batch",
+    source_origin: str | None = None,
+) -> dict[str, Any]:
+    """
+    统一用户导入投递入口（API / 管理后台文本与文件上传 / Emby 差量同步共用）：
+    1. 保留原始接收数，精确区分重复、跳过、有效待处理数；
+    2. 同一事务原子写入 IngestJob 主表与 IngestJobItem 明细表（唯一键 job_id+media_type+tmdb_id）；
+    3. 仅消费进程在有界容量内唤醒内存队列，API / scheduler 进程绝不向本地内存队列堆任务。
+    """
+    prio_str, prio_enum = _normalize_priority(priority)
+    seen: set[tuple[str, int]] = set()
+    unique_items: list[tuple[str, int]] = []
+    invalid_skipped = 0
+    for mt, tid in items:
+        if mt not in ("tv", "movie") or not isinstance(tid, int) or isinstance(tid, bool) or tid <= 0:
+            invalid_skipped += 1
+            continue
+        key = (mt, int(tid))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_items.append(key)
+
+    valid_raw_count = len(items) - invalid_skipped
+    extra_dup = max(0, int(extra_duplicate_count))
+    duplicate_count = max(0, valid_raw_count - len(unique_items)) + extra_dup
+    total_skipped = max(0, int(skipped_count)) + invalid_skipped
+    raw_submitted = (
+        int(submitted_count)
+        if submitted_count is not None
+        else (len(items) + extra_dup + max(0, int(skipped_count)))
+    )
+
+    types_set = {mt for mt, _ in unique_items}
+    job_mt = "mixed" if len(types_set) > 1 else (next(iter(types_set)) if types_set else "tv")
+    movie_cnt = sum(1 for mt, _ in unique_items if mt == "movie")
+    tv_cnt = sum(1 for mt, _ in unique_items if mt == "tv")
+    origin_val = (source_origin or source_format or "batch_import")[:32]
+    kind_val = job_kind if job_kind in ("user_batch", "system_enrich") else "user_batch"
+
+    now = utcnow()
+    job = IngestJob(
+        job_name=job_name[:128],
+        job_kind=kind_val,
+        media_type=job_mt,
+        source_format=source_format[:24],
+        priority=prio_str,
+        submitted_count=raw_submitted,
+        duplicate_count=duplicate_count,
+        skipped_count=total_skipped,
+        total_count=len(unique_items),
+        processed_count=0,
+        success_count=0,
+        partial_count=0,
+        failed_count=0,
+        status="completed" if not unique_items else "queued",
+        needs_reconciliation=False,
+        failed_items=[],
+        created_at=now,
+        updated_at=now,
+        finished_at=now if not unique_items else None,
+    )
+    session.add(job)
+    await session.flush()
+
+    item_rows = [
+        IngestJobItem(
+            job_id=job.id,
+            media_type=mt,
+            tmdb_id=tid,
+            priority=int(prio_enum),
+            status="pending",
+            attempt_count=0,
+            max_attempts=max(1, int(max_attempts)),
+            lease_generation=0,
+            source_origin=origin_val,
+            created_at=now,
+            updated_at=now,
+        )
+        for mt, tid in unique_items
+    ]
+    if item_rows:
+        session.add_all(item_rows)
+
+    await session.commit()
+
+    enqueued = 0
+    if wake_queue and unique_items:
+        enqueued = await wake_local_worker_if_running([(mt, tid, prio_enum) for mt, tid in unique_items])
+
+    return {
+        "ok": True,
+        "job_id": job.id,
+        "job_kind": kind_val,
+        "source_format": source_format,
+        "media_type": job.media_type,
+        "status": job.status,
+        "submitted_count": raw_submitted,
+        "duplicate_count": duplicate_count,
+        "skipped_count": total_skipped,
+        "parsed_count": len(unique_items),
+        "total": len(unique_items),
+        "tv_count": tv_cnt,
+        "movie_count": movie_cnt,
+        "enqueued": len(unique_items),
+        "queue_woken": enqueued,
+    }
+
+
+async def recompute_ingest_job_summary(session: AsyncSession, job_id: int) -> IngestJob | None:
+    """按 ingest_job_items 明细表做数据库级聚合回算作业进度，杜绝并发覆盖计数"""
+    job = await session.get(IngestJob, job_id)
+    if job is None:
+        return None
+
+    rows = (
+        await session.execute(
+            select(IngestJobItem.status, func.count(IngestJobItem.id))
+            .where(IngestJobItem.job_id == job_id)
+            .group_by(IngestJobItem.status)
+        )
+    ).all()
+
+    if not rows:
+        if job.total_count > 0 and job.status in ("queued", "running"):
+            job.needs_reconciliation = True
+            job.status = "needs_reconciliation"
+            job.updated_at = utcnow()
+        return job
+
+    counts = {str(st): int(cnt) for st, cnt in rows}
+    total = sum(counts.values())
+    succeeded = counts.get("succeeded", 0)
+    partial = counts.get("partial", 0)
+    failed = counts.get("failed", 0)
+    skipped_items = counts.get("skipped", 0)
+    claimed = counts.get("claimed", 0)
+    pending = counts.get("pending", 0)
+    processed = succeeded + partial + failed + skipped_items
+
+    err_rows = list(
+        (
+            await session.scalars(
+                select(IngestJobItem)
+                .where(IngestJobItem.job_id == job_id, IngestJobItem.status.in_(("failed", "partial")))
+                .order_by(IngestJobItem.id.asc())
+                .limit(200)
+            )
+        ).all()
+    )
+
+    now = utcnow()
+    job.total_count = total
+    job.processed_count = processed
+    job.success_count = succeeded
+    job.partial_count = partial
+    job.failed_count = failed
+    job.needs_reconciliation = False
+    job.failed_items = [
+        {
+            "media_type": it.media_type,
+            "tmdb_id": it.tmdb_id,
+            "status": it.status,
+            "attempt_count": it.attempt_count,
+            "error_category": it.error_category,
+            "error": (it.error_message or "")[:200],
+            "failed_seasons_by_source": it.failed_seasons_by_source or {},
+        }
+        for it in err_rows
+    ]
+
+    if pending == 0 and claimed == 0:
+        job.status = "failed" if (total > 0 and failed == total) else "completed"
+        if job.finished_at is None:
+            job.finished_at = now
+    elif claimed > 0 or processed > 0:
+        job.status = "running"
+        job.finished_at = None
+    else:
+        job.status = "queued"
+        job.finished_at = None
+
+    job.updated_at = now
+    return job
+
+
+async def _claim_items_tx(
+    media_type: str,
+    tmdb_id: int,
+    *,
+    lease_owner: str,
+    lease_seconds: int,
+) -> list[dict[str, Any]]:
+    """
+    跨进程原子领取（SQLite 首条写锁 + PostgreSQL 事务级目标锁 + 条件 UPDATE + 领取代次自增）：
+    - 同一时刻最多只有一个 worker 能成功领取指定 (media_type, tmdb_id)；
+    - 仅当目标当前无未过期活跃租约时才允许领取，并递增 lease_generation；
+    - 超过 max_attempts 的超期/待重试项原子置 failed，防止无限重试循环。
+    """
+    factory = get_session_factory()
+    now = utcnow()
+    lease_until = now + timedelta(seconds=max(5, int(lease_seconds)))
+
+    async with factory() as session:
+        await _acquire_target_xact_lock(session, media_type, tmdb_id)
+
+        eligible_time_cond = or_(
+            and_(
+                IngestJobItem.status == "pending",
+                or_(IngestJobItem.next_retry_at.is_(None), IngestJobItem.next_retry_at <= now),
+            ),
+            and_(
+                IngestJobItem.status == "claimed",
+                IngestJobItem.lease_expires_at.is_not(None),
+                IngestJobItem.lease_expires_at <= now,
+            ),
+        )
+
+        # 1. 首条即执行原子 UPDATE：终结超过重试上限的项（SQLite 立即拿写锁，无读升级死锁）
+        exhausted_res = await session.execute(
+            update(IngestJobItem)
+            .where(
+                IngestJobItem.media_type == media_type,
+                IngestJobItem.tmdb_id == tmdb_id,
+                IngestJobItem.attempt_count >= IngestJobItem.max_attempts,
+                eligible_time_cond,
+            )
+            .values(
+                status="failed",
+                lease_owner=None,
+                lease_expires_at=None,
+                error_category=case(
+                    (IngestJobItem.error_category == "", "lease_exhausted"),
+                    else_=IngestJobItem.error_category,
+                ),
+                error_message=case(
+                    (IngestJobItem.error_message == "", "领取超时次数已达最大重试上限"),
+                    else_=IngestJobItem.error_message,
+                ),
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        exhausted_count = int(exhausted_res.rowcount or 0)
+
+        # 2. 原子领取：仅在目标不存在未过期活跃租约时，将所有可执行项统一领取并递增值 lease_generation
+        active_alias = aliased(IngestJobItem)
+        has_active_lease = exists(
+            select(1).where(
+                active_alias.media_type == media_type,
+                active_alias.tmdb_id == tmdb_id,
+                active_alias.status == "claimed",
+                active_alias.lease_expires_at.is_not(None),
+                active_alias.lease_expires_at > now,
+            )
+        )
+        claim_res = await session.execute(
+            update(IngestJobItem)
+            .where(
+                IngestJobItem.media_type == media_type,
+                IngestJobItem.tmdb_id == tmdb_id,
+                IngestJobItem.attempt_count < IngestJobItem.max_attempts,
+                eligible_time_cond,
+                ~has_active_lease,
+            )
+            .values(
+                status="claimed",
+                lease_owner=lease_owner,
+                lease_generation=IngestJobItem.lease_generation + 1,
+                claimed_at=now,
+                lease_expires_at=lease_until,
+                attempt_count=IngestJobItem.attempt_count + 1,
+                next_retry_at=None,
+                updated_at=now,
+            )
+        )
+        claimed_count = int(claim_res.rowcount or 0)
+
+        if claimed_count == 0 and exhausted_count == 0:
+            await session.rollback()
+            return []
+
+        claimed_rows = list(
+            (
+                await session.scalars(
+                    select(IngestJobItem)
+                    .where(
+                        IngestJobItem.media_type == media_type,
+                        IngestJobItem.tmdb_id == tmdb_id,
+                        IngestJobItem.status == "claimed",
+                        IngestJobItem.lease_owner == lease_owner,
+                        IngestJobItem.claimed_at == now,
+                    )
+                    .order_by(IngestJobItem.priority.asc(), IngestJobItem.id.asc())
+                )
+            ).all()
+        )
+
+        affected_jobs: set[int] = {int(it.job_id) for it in claimed_rows}
+        if exhausted_count > 0:
+            ex_jids = (
+                await session.scalars(
+                    select(IngestJobItem.job_id)
+                    .where(
+                        IngestJobItem.media_type == media_type,
+                        IngestJobItem.tmdb_id == tmdb_id,
+                        IngestJobItem.status == "failed",
+                        IngestJobItem.finished_at == now,
+                    )
+                    .distinct()
+                )
+            ).all()
+            affected_jobs.update(int(j) for j in ex_jids)
+
+        for jid in sorted(affected_jobs):
+            await recompute_ingest_job_summary(session, jid)
+        await session.commit()
+
+        return [
+            {
+                "id": int(it.id),
+                "job_id": int(it.job_id),
+                "lease_generation": int(it.lease_generation),
+                "claimed_at": it.claimed_at or now,
+                "attempt_count": int(it.attempt_count),
+                "max_attempts": int(it.max_attempts),
+            }
+            for it in claimed_rows
+        ]
+
+
+async def _renew_lease_tx(
+    claimed_tokens: list[tuple[int, int]],
+    *,
+    lease_owner: str,
+    lease_seconds: int,
+) -> bool:
+    """长任务续租：严格校验状态、持有者、代次和当前有效期"""
+    if not claimed_tokens:
+        return False
+    factory = get_session_factory()
+    now = utcnow()
+    lease_until = now + timedelta(seconds=max(5, int(lease_seconds)))
+    token_cond = or_(*[and_(IngestJobItem.id == iid, IngestJobItem.lease_generation == gen) for iid, gen in claimed_tokens])
+    async with factory() as session:
+        res = await session.execute(
+            update(IngestJobItem)
+            .where(
+                token_cond,
+                IngestJobItem.status == "claimed",
+                IngestJobItem.lease_owner == lease_owner,
+                IngestJobItem.lease_expires_at.is_not(None),
+                IngestJobItem.lease_expires_at > now,
+            )
+            .values(lease_expires_at=lease_until, updated_at=now)
+        )
+        updated = int(res.rowcount or 0)
+        if updated <= 0:
+            await session.rollback()
+            return False
+        await session.commit()
+        return True
+
+
+async def verify_lease_active_in_session(
+    session: AsyncSession,
+    claimed_tokens: list[tuple[int, int]],
+    *,
+    lease_owner: str,
+) -> bool:
+    """在提交业务数据与变更事件前核验租约仍有效且代次未被抢占"""
+    if not claimed_tokens:
+        return False
+    now = utcnow()
+    token_cond = or_(*[and_(IngestJobItem.id == iid, IngestJobItem.lease_generation == gen) for iid, gen in claimed_tokens])
+    cnt = int(
+        await session.scalar(
+            select(func.count(IngestJobItem.id)).where(
+                token_cond,
+                IngestJobItem.status == "claimed",
+                IngestJobItem.lease_owner == lease_owner,
+                IngestJobItem.lease_expires_at.is_not(None),
+                IngestJobItem.lease_expires_at > now,
+            )
+        )
+        or 0
+    )
+    return cnt > 0
+
+
+async def _settle_items_tx(
+    claimed_ids: list[int],
+    *,
+    media_type: str,
+    tmdb_id: int,
+    lease_owner: str,
+    outcome: str,
+    lease_generations: dict[int, int] | None = None,
+    claimed_at: datetime | None = None,
+    error_category: str = "",
+    error_message: str = "",
+    failed_seasons_by_source: dict[str, list[int]] | None = None,
+    result_summary: dict[str, Any] | None = None,
+    retryable: bool = False,
+    retry_delay_seconds: int = 60,
+) -> dict[str, Any]:
+    """
+    严格带租约代次与有效期的原子结算：
+    1. 仅校验并原子更新归属当前持有者、代次一致且尚未过期的 claimed 主项；
+    2. 若主项匹配数为 0（租约已过期、已回收、被他人重领或已完成），立即返回 settled_count=0，
+       严禁顺带结算任何同目标 pending 项；
+    3. 仅当主项有效结算成功且 outcome 为 succeeded/partial 时，才共享结算本次领取后新到达的同目标 pending 项。
+    """
+    if not claimed_ids:
+        return {"settled_count": 0, "rescheduled_count": 0, "affected_jobs": [], "lease_lost": True}
+
+    factory = get_session_factory()
+    now = utcnow()
+    affected_jobs: set[int] = set()
+    settled_count = 0
+    rescheduled_count = 0
+
+    if lease_generations:
+        id_gen_cond = or_(
+            *[
+                and_(IngestJobItem.id == int(iid), IngestJobItem.lease_generation == int(lease_generations[iid]))
+                for iid in claimed_ids
+                if iid in lease_generations
+            ]
+        )
+    else:
+        id_gen_cond = IngestJobItem.id.in_(claimed_ids)
+
+    primary_where = and_(
+        id_gen_cond,
+        IngestJobItem.media_type == media_type,
+        IngestJobItem.tmdb_id == tmdb_id,
+        IngestJobItem.status == "claimed",
+        IngestJobItem.lease_owner == lease_owner,
+        IngestJobItem.lease_expires_at.is_not(None),
+        IngestJobItem.lease_expires_at > now,
+    )
+
+    async with factory() as session:
+        await _acquire_target_xact_lock(session, media_type, tmdb_id)
+
+        # 第一步：首条写语句直接原子校验主租约（SQLite 立即拿写锁，无 TOCTOU）
+        if outcome == "succeeded":
+            res_primary = await session.execute(
+                update(IngestJobItem)
+                .where(primary_where)
+                .values(
+                    status="succeeded",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    error_category="",
+                    error_message="",
+                    failed_seasons_by_source={},
+                    result_summary=result_summary or {},
+                    finished_at=now,
+                    updated_at=now,
+                )
+            )
+            primary_matched = int(res_primary.rowcount or 0)
+            settled_count += primary_matched
+        elif outcome == "partial":
+            res_primary = await session.execute(
+                update(IngestJobItem)
+                .where(primary_where)
+                .values(
+                    status="partial",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    error_category=error_category or "partial_source",
+                    error_message=error_message[:500],
+                    failed_seasons_by_source=failed_seasons_by_source or {},
+                    result_summary=result_summary or {},
+                    finished_at=now,
+                    updated_at=now,
+                )
+            )
+            primary_matched = int(res_primary.rowcount or 0)
+            settled_count += primary_matched
+        else:
+            # failed：先用原子 touch 校验并持有写锁，再按每行 attempt_count 精确计算退避或终态
+            res_touch = await session.execute(
+                update(IngestJobItem).where(primary_where).values(updated_at=now)
+            )
+            primary_matched = int(res_touch.rowcount or 0)
+            if primary_matched > 0:
+                primary_rows = list((await session.scalars(select(IngestJobItem).where(primary_where))).all())
+                for item in primary_rows:
+                    affected_jobs.add(int(item.job_id))
+                    item.lease_owner = None
+                    item.lease_expires_at = None
+                    item.updated_at = now
+                    if retryable and int(item.attempt_count) < int(item.max_attempts):
+                        backoff = retry_delay_seconds * (2 ** max(0, int(item.attempt_count) - 1))
+                        item.status = "pending"
+                        item.next_retry_at = now + timedelta(seconds=backoff)
+                        item.error_category = error_category or "network"
+                        item.error_message = error_message[:500]
+                        item.failed_seasons_by_source = failed_seasons_by_source or {}
+                        item.finished_at = None
+                        rescheduled_count += 1
+                    else:
+                        item.status = "failed"
+                        item.next_retry_at = None
+                        item.error_category = error_category or "internal"
+                        item.error_message = error_message[:500]
+                        item.failed_seasons_by_source = failed_seasons_by_source or {}
+                        item.result_summary = result_summary or {}
+                        item.finished_at = now
+                        settled_count += 1
+
+        # 未持有有效租约：立即回滚退出，严禁顺带结算任何同目标 pending 项
+        if primary_matched == 0:
+            await session.rollback()
+            return {
+                "settled_count": 0,
+                "rescheduled_count": 0,
+                "affected_jobs": [],
+                "lease_lost": True,
+            }
+
+        # 收集主项受影响的 job_id
+        primary_jids = (
+            await session.scalars(
+                select(IngestJobItem.job_id).where(IngestJobItem.id.in_(claimed_ids)).distinct()
+            )
+        ).all()
+        affected_jobs.update(int(j) for j in primary_jids)
+
+        # 第二步：仅当主租约有效结算成功/部分成功时，共享结算「本次领取后新到达的」同目标 pending 项
+        if outcome in ("succeeded", "partial"):
+            extra_conds = [
+                IngestJobItem.media_type == media_type,
+                IngestJobItem.tmdb_id == tmdb_id,
+                IngestJobItem.status == "pending",
+                IngestJobItem.id.notin_(claimed_ids),
+                or_(IngestJobItem.next_retry_at.is_(None), IngestJobItem.next_retry_at <= now),
+            ]
+            if claimed_at is not None:
+                extra_conds.append(IngestJobItem.created_at >= claimed_at)
+            else:
+                extra_conds.append(IngestJobItem.attempt_count == 0)
+
+            extra_rows = list((await session.scalars(select(IngestJobItem).where(*extra_conds))).all())
+            for ep in extra_rows:
+                affected_jobs.add(int(ep.job_id))
+                ep.attempt_count = max(1, int(ep.attempt_count) + 1)
+                ep.lease_owner = None
+                ep.lease_expires_at = None
+                ep.updated_at = now
+                ep.finished_at = now
+                if outcome == "succeeded":
+                    ep.status = "succeeded"
+                    ep.error_category = ""
+                    ep.error_message = ""
+                    ep.failed_seasons_by_source = {}
+                    ep.result_summary = result_summary or {}
+                else:
+                    ep.status = "partial"
+                    ep.error_category = error_category or "partial_source"
+                    ep.error_message = error_message[:500]
+                    ep.failed_seasons_by_source = failed_seasons_by_source or {}
+                    ep.result_summary = result_summary or {}
+                settled_count += 1
+
+        for jid in sorted(affected_jobs):
+            await recompute_ingest_job_summary(session, jid)
+        await session.commit()
+
+    return {
+        "settled_count": settled_count,
+        "rescheduled_count": rescheduled_count,
+        "affected_jobs": sorted(affected_jobs),
+        "lease_lost": False,
+    }
+
+
+async def process_ingest_target(
+    media_type: str,
+    tmdb_id: int,
+    *,
+    lease_owner: str | None = None,
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+) -> dict[str, Any]:
+    """
+    执行单个 (media_type, tmdb_id) 的跨进程原子领取、租约续期、带代次守卫采集与原子结算：
+    - 多个作业同时包含同一目标时只抓取 1 次，并分别写入各自作业明细结果；
+    - 抓取期间定期续租；落库业务数据/变更事件前再次核验租约代次，租约失效时中止写入且零结算。
+    """
+    owner = lease_owner or f"{PROCESS_LEASE_OWNER}:{uuid.uuid4().hex[:6]}"
+    claimed = await _run_db_write_with_retry(
+        _claim_items_tx,
+        media_type,
+        tmdb_id,
+        lease_owner=owner,
+        lease_seconds=lease_seconds,
+    )
+    if not claimed:
+        return {"ok": True, "skipped": True, "media_type": media_type, "tmdb_id": tmdb_id, "claimed": 0}
+
+    claimed_ids = [int(c["id"]) for c in claimed]
+    lease_generations = {int(c["id"]): int(c["lease_generation"]) for c in claimed}
+    claimed_tokens = [(int(c["id"]), int(c["lease_generation"])) for c in claimed]
+    min_claimed_at = min((c["claimed_at"] for c in claimed if c.get("claimed_at") is not None), default=None)
+
+    renew_stop = asyncio.Event()
+    renew_interval = max(1.0, float(lease_seconds) / 3.0)
+
+    async def _lease_renewer() -> None:
+        while not renew_stop.is_set():
+            try:
+                await asyncio.wait_for(renew_stop.wait(), timeout=renew_interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                still_alive = await _run_db_write_with_retry(
+                    _renew_lease_tx,
+                    claimed_tokens,
+                    lease_owner=owner,
+                    lease_seconds=lease_seconds,
+                )
+                if not still_alive:
+                    return
+            except Exception:
+                return
+
+    async def _lease_guard(session: AsyncSession) -> bool:
+        return await verify_lease_active_in_session(session, claimed_tokens, lease_owner=owner)
+
+    renew_task = asyncio.create_task(_lease_renewer())
+    try:
+        try:
+            res = await ingest_mod.enrich_work_full(
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                lease_guard=_lease_guard,
+            )
+        except TypeError:
+            # 兼容单测中未声明 lease_guard 关键字参数的自定义 mock 函数
+            res = await ingest_mod.enrich_work_full(media_type=media_type, tmdb_id=tmdb_id)
+        errors = res.get("errors") or {}
+        failed_seasons = res.get("failed_seasons") or {}
+        enrichment_complete = bool(res.get("enrichment_complete", not errors and not failed_seasons))
+        summary_data = {
+            "fetched_sources": res.get("fetched_sources") or [],
+            "sync_status": res.get("sync_status"),
+            "data_version": res.get("data_version"),
+            "enrichment_complete": enrichment_complete,
+            "data_available": bool(res.get("data_available", True)),
+        }
+        if enrichment_complete:
+            settle_res = await _run_db_write_with_retry(
+                _settle_items_tx,
+                claimed_ids,
+                media_type=media_type,
+                tmdb_id=tmdb_id,
+                lease_owner=owner,
+                lease_generations=lease_generations,
+                claimed_at=min_claimed_at,
+                outcome="succeeded",
+                result_summary=summary_data,
+            )
+            return {
+                "ok": not bool(settle_res.get("lease_lost")),
+                "partial": False,
+                "media_type": media_type,
+                "tmdb_id": tmdb_id,
+                **settle_res,
+            }
+
+        err_cat = "partial_season" if failed_seasons else "partial_source"
+        err_msg = "; ".join(f"{k}: {v}" for k, v in errors.items())[:500]
+        settle_res = await _run_db_write_with_retry(
+            _settle_items_tx,
+            claimed_ids,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            lease_owner=owner,
+            lease_generations=lease_generations,
+            claimed_at=min_claimed_at,
+            outcome="partial",
+            error_category=err_cat,
+            error_message=err_msg,
+            failed_seasons_by_source=failed_seasons,
+            result_summary=summary_data,
+        )
+        return {
+            "ok": not bool(settle_res.get("lease_lost")),
+            "partial": True,
+            "media_type": media_type,
+            "tmdb_id": tmdb_id,
+            "error_category": err_cat,
+            "failed_seasons_by_source": failed_seasons,
+            **settle_res,
+        }
+    except LeaseLostError as exc:
+        return {
+            "ok": False,
+            "lease_lost": True,
+            "settled_count": 0,
+            "rescheduled_count": 0,
+            "affected_jobs": [],
+            "media_type": media_type,
+            "tmdb_id": tmdb_id,
+            "error_category": "lease_lost",
+            "error": str(exc)[:400],
+        }
+    except Exception as exc:
+        err_cat, retryable = classify_ingest_error(exc)
+        err_msg = str(exc)
+        settle_res = await _run_db_write_with_retry(
+            _settle_items_tx,
+            claimed_ids,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            lease_owner=owner,
+            lease_generations=lease_generations,
+            claimed_at=min_claimed_at,
+            outcome="failed",
+            error_category=err_cat,
+            error_message=err_msg,
+            retryable=retryable,
+        )
+        return {
+            "ok": False,
+            "media_type": media_type,
+            "tmdb_id": tmdb_id,
+            "error_category": err_cat,
+            "error": err_msg[:400],
+            **settle_res,
+        }
+    finally:
+        renew_stop.set()
+        renew_task.cancel()
+        try:
+            await renew_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def handle_ingest_target_task(task: QueuedTask) -> dict[str, Any]:
+    p = task.payload
+    return await process_ingest_target(
+        media_type=p.get("media_type", "tv"),
+        tmdb_id=int(p["tmdb_id"]),
+    )
+
+
+async def recover_pending_ingest_items(
+    *,
+    reclaim_other_owners: bool = False,
+    current_owner_prefix: str | None = None,
+    wake_queue: bool = True,
+    batch_limit: int = 64,
+    reclaim_limit: int = 200,
+    check_legacy_jobs: bool = True,
+) -> dict[str, Any]:
+    """
+    进程重启或定时轮询恢复未完成导入与系统补齐明细：
+    1. 仅在 check_legacy_jobs=True 时以单条 NOT EXISTS 识别缺明细历史作业并标记 needs_reconciliation；
+    2. 分批回收租约超期（或重启前死亡进程遗留）的 claimed 明细；
+    3. 按优先级和队列可用容量分批取回可执行 pending 目标，且仅消费进程才唤醒本地有界队列。
+    """
+    owner_prefix = current_owner_prefix or PROCESS_LEASE_OWNER
+    can_wake = bool(wake_queue and _can_wake_local_worker())
+    eff_limit = max(1, int(batch_limit))
+    if can_wake:
+        cap = task_queue.available_capacity()
+        eff_limit = min(eff_limit, cap) if cap > 0 else 0
+
+    async def _recover_tx() -> tuple[int, int, int, list[tuple[str, int, int]]]:
+        factory = get_session_factory()
+        now = utcnow()
+        reconciled_legacy = 0
+        reclaimed_leases = 0
+        exhausted_leases = 0
+        affected_jobs: set[int] = set()
+
+        async with factory() as session:
+            # 1. 单条 NOT EXISTS 识别缺少明细的历史未完成作业，避免轮询 N+1
+            if check_legacy_jobs:
+                has_items = exists(select(1).where(IngestJobItem.job_id == IngestJob.id))
+                legacy_jobs = list(
+                    (
+                        await session.scalars(
+                            select(IngestJob)
+                            .where(
+                                IngestJob.status.in_(("queued", "running")),
+                                IngestJob.total_count > 0,
+                                ~has_items,
+                            )
+                            .limit(200)
+                        )
+                    ).all()
+                )
+                for j in legacy_jobs:
+                    j.needs_reconciliation = True
+                    j.status = "needs_reconciliation"
+                    j.updated_at = now
+                    reconciled_legacy += 1
+
+            # 2. 分批回收租约超期或前序死亡进程的 claimed 明细
+            stale_conds = [
+                and_(
+                    IngestJobItem.status == "claimed",
+                    IngestJobItem.lease_expires_at.is_not(None),
+                    IngestJobItem.lease_expires_at <= now,
+                )
+            ]
+            if reclaim_other_owners:
+                stale_conds.append(
+                    and_(
+                        IngestJobItem.status == "claimed",
+                        or_(
+                            IngestJobItem.lease_owner.is_(None),
+                            ~IngestJobItem.lease_owner.startswith(owner_prefix),
+                        ),
+                    )
+                )
+
+            stale_items = list(
+                (
+                    await session.scalars(
+                        select(IngestJobItem)
+                        .where(or_(*stale_conds))
+                        .order_by(IngestJobItem.lease_expires_at.asc(), IngestJobItem.id.asc())
+                        .limit(max(1, int(reclaim_limit)))
+                    )
+                ).all()
+            )
+            for it in stale_items:
+                affected_jobs.add(int(it.job_id))
+                it.lease_owner = None
+                it.lease_expires_at = None
+                it.updated_at = now
+                if int(it.attempt_count) >= int(it.max_attempts):
+                    it.status = "failed"
+                    it.error_category = it.error_category or "lease_exhausted"
+                    it.error_message = it.error_message or "重启恢复时发现该项已达最大重试上限"
+                    it.finished_at = now
+                    exhausted_leases += 1
+                else:
+                    it.status = "pending"
+                    it.next_retry_at = None
+                    reclaimed_leases += 1
+
+            for jid in sorted(affected_jobs):
+                await recompute_ingest_job_summary(session, jid)
+
+            # 3. 按优先级与时间顺序有界取回可执行 pending 目标（跳过当前已有活跃有效租约的目标）
+            targets: list[tuple[str, int, int]] = []
+            query_limit = eff_limit if can_wake else max(1, int(batch_limit))
+            if query_limit > 0:
+                active_alias = aliased(IngestJobItem)
+                target_busy = exists(
+                    select(1).where(
+                        active_alias.media_type == IngestJobItem.media_type,
+                        active_alias.tmdb_id == IngestJobItem.tmdb_id,
+                        active_alias.status == "claimed",
+                        active_alias.lease_expires_at.is_not(None),
+                        active_alias.lease_expires_at > now,
+                    )
+                )
+                pending_targets_rows = (
+                    await session.execute(
+                        select(
+                            IngestJobItem.media_type,
+                            IngestJobItem.tmdb_id,
+                            func.min(IngestJobItem.priority).label("min_prio"),
+                            func.min(IngestJobItem.id).label("min_id"),
+                        )
+                        .where(
+                            IngestJobItem.status == "pending",
+                            or_(IngestJobItem.next_retry_at.is_(None), IngestJobItem.next_retry_at <= now),
+                            ~target_busy,
+                        )
+                        .group_by(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+                        .order_by(func.min(IngestJobItem.priority).asc(), func.min(IngestJobItem.id).asc())
+                        .limit(query_limit)
+                    )
+                ).all()
+                targets = [(str(mt), int(tid), int(prio)) for mt, tid, prio, _ in pending_targets_rows]
+
+            await session.commit()
+            return reconciled_legacy, reclaimed_leases, exhausted_leases, targets
+
+    reconciled_legacy, reclaimed_leases, exhausted_leases, targets = await _run_db_write_with_retry(_recover_tx)
+
+    enqueued = 0
+    if can_wake and targets:
+        wake_list: list[tuple[str, int, TaskPriority]] = []
+        for mt, tid, prio_int in targets:
+            try:
+                prio_enum = TaskPriority(prio_int)
+            except ValueError:
+                prio_enum = TaskPriority.BULK_IMPORT
+            wake_list.append((mt, tid, prio_enum))
+        enqueued = await wake_local_worker_if_running(wake_list, max_wake=eff_limit)
+
+    return {
+        "reconciled_legacy_jobs": reconciled_legacy,
+        "reclaimed_leases": reclaimed_leases,
+        "exhausted_leases": exhausted_leases,
+        "pending_targets": len(targets),
+        "enqueued": enqueued,
+    }
+
+
+async def reconcile_orphaned_enriching_works(
+    session: AsyncSession,
+    *,
+    min_age_seconds: int = 300,
+    enqueue: bool = False,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """
+    升级前只读对账与精准补投：
+    找出长期处于 sync_status='enriching'、next_check_at IS NULL 且无活跃 IngestJobItem 的孤儿作品；
+    默认只读返回清单；enqueue=True 时按 (media_type, tmdb_id) 去重补投持久化补齐任务，避免重跑全库。
+    """
+    now = utcnow()
+    cutoff = now - timedelta(seconds=max(0, int(min_age_seconds)))
+    has_active_item = exists(
+        select(1).where(
+            IngestJobItem.media_type == Work.media_type,
+            IngestJobItem.tmdb_id == Work.tmdb_id,
+            IngestJobItem.status.in_(("pending", "claimed")),
+        )
+    )
+    rows = list(
+        (
+            await session.scalars(
+                select(Work)
+                .where(
+                    Work.is_demo.is_(False),
+                    Work.sync_status == "enriching",
+                    Work.next_check_at.is_(None),
+                    or_(Work.last_synced_at.is_(None), Work.last_synced_at <= cutoff),
+                    ~has_active_item,
+                )
+                .order_by(Work.id.asc())
+                .limit(max(1, int(limit)))
+            )
+        ).all()
+    )
+    orphans = [
+        {
+            "work_id": int(w.id),
+            "media_type": w.media_type,
+            "tmdb_id": int(w.tmdb_id),
+            "title": w.title,
+            "sync_status": w.sync_status,
+            "last_synced_at": w.last_synced_at.isoformat() if w.last_synced_at else None,
+        }
+        for w in rows
+    ]
+    enqueued_res: dict[str, Any] | None = None
+    if enqueue and orphans:
+        enqueued_res = await enqueue_system_enrich_in_tx(
+            session,
+            items=[(o["media_type"], o["tmdb_id"]) for o in orphans],
+            source_origin="orphan_reconcile",
+            priority="high",
+            job_name=f"孤儿作品对账补投 ({len(orphans)}部)",
+        )
+        await session.commit()
+        await wake_local_worker_if_running(
+            [(mt, tid, TaskPriority.AIRING_HIGH) for mt, tid in enqueued_res["targets"]]
+        )
+
+    return {
+        "orphan_count": len(orphans),
+        "min_age_seconds": max(0, int(min_age_seconds)),
+        "applied": bool(enqueue and orphans),
+        "job_id": enqueued_res["job_id"] if enqueued_res else None,
+        "persisted_count": enqueued_res["persisted_count"] if enqueued_res else 0,
+        "orphans": orphans,
+    }
+
+
+async def serialize_ingest_job(
+    session: AsyncSession,
+    job: IngestJob,
+    *,
+    include_items: bool = False,
+    items_limit: int = 200,
+) -> dict[str, Any]:
+    counts_rows = (
+        await session.execute(
+            select(IngestJobItem.status, func.count(IngestJobItem.id))
+            .where(IngestJobItem.job_id == job.id)
+            .group_by(IngestJobItem.status)
+        )
+    ).all()
+    counts = {str(st): int(cnt) for st, cnt in counts_rows}
+
+    payload: dict[str, Any] = {
+        "id": job.id,
+        "job_id": job.id,
+        "job_name": job.job_name,
+        "job_kind": getattr(job, "job_kind", "user_batch") or "user_batch",
+        "media_type": job.media_type,
+        "source_format": job.source_format,
+        "priority": job.priority,
+        "status": job.status,
+        "needs_reconciliation": bool(job.needs_reconciliation),
+        "submitted_count": int(job.submitted_count or job.total_count),
+        "duplicate_count": int(job.duplicate_count or 0),
+        "skipped_count": int(job.skipped_count or 0),
+        "total_count": int(job.total_count),
+        "processed_count": int(job.processed_count),
+        "success_count": int(job.success_count),
+        "partial_count": int(job.partial_count or 0),
+        "failed_count": int(job.failed_count),
+        "pending_count": counts.get("pending", 0),
+        "running_count": counts.get("claimed", 0),
+        "failed_items": (job.failed_items or [])[:50],
+        "created_at": job.created_at.isoformat(),
+        "updated_at": job.updated_at.isoformat() if job.updated_at else job.created_at.isoformat(),
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+
+    if include_items:
+        item_rows = list(
+            (
+                await session.scalars(
+                    select(IngestJobItem)
+                    .where(IngestJobItem.job_id == job.id)
+                    .order_by(IngestJobItem.id.asc())
+                    .limit(max(1, min(items_limit, 1000)))
+                )
+            ).all()
+        )
+        payload["items"] = [
+            {
+                "id": it.id,
+                "media_type": it.media_type,
+                "tmdb_id": it.tmdb_id,
+                "source_origin": getattr(it, "source_origin", "batch_import"),
+                "status": it.status,
+                "attempt_count": it.attempt_count,
+                "max_attempts": it.max_attempts,
+                "lease_generation": int(getattr(it, "lease_generation", 0) or 0),
+                "next_retry_at": it.next_retry_at.isoformat() if it.next_retry_at else None,
+                "lease_expires_at": it.lease_expires_at.isoformat() if it.lease_expires_at else None,
+                "error_category": it.error_category,
+                "error_message": it.error_message,
+                "failed_seasons_by_source": it.failed_seasons_by_source or {},
+                "result_summary": it.result_summary or {},
+                "updated_at": it.updated_at.isoformat() if it.updated_at else None,
+                "finished_at": it.finished_at.isoformat() if it.finished_at else None,
+            }
+            for it in item_rows
+        ]
+    return payload

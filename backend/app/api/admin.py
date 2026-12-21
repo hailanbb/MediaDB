@@ -1,0 +1,1750 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app import APP_VERSION
+from app.api.deps import get_runtime_context, require_admin
+from app.core.cache import cache
+from app.core.config import get_settings
+from app.core.limiter import rate_circuit_manager
+from app.core.queue import TaskPriority, task_queue
+from app.core.security import (
+    create_access_token,
+    generate_api_key,
+    hash_password,
+    is_masked_secret,
+    mask_runtime_config,
+    mask_secret_value,
+    mask_sources_config,
+    merge_runtime_config_secrets,
+    merge_sources_config_secrets,
+    verify_password,
+)
+from app.core.taxonomy import CATEGORY_TREE, apply_work_classification, is_valid_category
+from app.core.text_utils import TZ_CST, make_sort_title, parse_date_safe, parse_datetime_cst, to_cst_datetime
+from app.db.init_db import (
+    ALLOWED_SOURCES,
+    apply_rate_policies_from_db,
+    build_default_runtime_config,
+    build_default_sources_config,
+    get_setting_value,
+    set_setting_value,
+)
+from app.db.models import (
+    AdminUser,
+    ApiKey,
+    Episode,
+    ExternalLink,
+    IngestJob,
+    Person,
+    Season,
+    SourceSnapshot,
+    Work,
+    utcnow,
+)
+from app.db.session import get_db
+from app.services.bulk_parser import (
+    IMPORT_PARSER_VERSION,
+    compute_import_preview_digest,
+    generate_import_template,
+    parse_single_tmdb_input,
+    parse_smart_text_report,
+    parse_uploaded_import_report,
+)
+from app.services.emby_sync import (
+    scan_emby_inventory_delta,
+    sync_from_emby_server,
+    test_emby_connection_and_libraries,
+)
+from app.services.fusion import (
+    compute_next_check_at,
+    recalculate_season_aggregates,
+    record_work_change,
+    record_work_deleted,
+    upsert_external_link,
+)
+from app.services.ingest import (
+    clear_demo_samples,
+    enrich_work_full,
+    fast_fetch_tmdb_skeleton,
+    load_demo_samples,
+    sync_trending_auto,
+)
+from app.services.ingest_jobs import create_and_enqueue_ingest_job, serialize_ingest_job
+from app.services.mediaflow_pt import test_mediaflow_connection
+from app.services.poster_storage import (
+    build_local_poster_url,
+    delete_local_poster,
+    get_storage_stats,
+    save_person_avatar_bytes,
+    save_poster_bytes,
+)
+from app.services.scheduler import patrol_scheduler
+from app.services.search import search_works_local, sync_search_document
+from app.services.serializer import serialize_episode, serialize_work_full, serialize_works_batch
+from app.sources.bangumi import BangumiClient
+from app.sources.base import CircuitOpenError, SourceFetchError
+from app.sources.douban import DoubanClient
+from app.sources.neodb import NeoDBClient
+from app.sources.tmdb import TMDBClient
+
+router = APIRouter(prefix="/api/admin", tags=["Admin Console API"])
+
+
+# ==================== 请求模型 ====================
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class FetchWorkRequest(BaseModel):
+    media_type: str = Field(default="auto", pattern="^(auto|tv|movie)$")
+    tmdb_id: int | None = Field(default=None, ge=1)
+    raw_input: str = Field(default="", description="支持直接填正整数 TMDB ID 或粘贴 TMDB 电影/剧集网址")
+    wait_full: bool = Field(default=False)
+    on_conflict: str = Field(default="prompt", pattern="^(prompt|auto)$")
+
+
+class WorkPatchRequest(BaseModel):
+    updates: dict[str, Any] = Field(default_factory=dict)
+    lock_updated_fields: bool = True
+    unlock_fields: list[str] = Field(default_factory=list)
+
+
+class SeasonPatchRequest(BaseModel):
+    updates: dict[str, Any] = Field(default_factory=dict)
+    lock_updated_fields: bool = True
+    unlock_fields: list[str] = Field(default_factory=list)
+
+
+class EpisodePatchRequest(BaseModel):
+    updates: dict[str, Any] = Field(default_factory=dict)
+    lock_updated_fields: bool = True
+    unlock_fields: list[str] = Field(default_factory=list)
+    preserve_time_of_day: bool = False
+
+
+class ExternalLinkBindRequest(BaseModel):
+    season_number: int = Field(default=-1, description="-1 表示作品级，>=0 表示特定单季级")
+    source: str = Field(..., pattern="^(imdb|douban|neodb|bangumi)$")
+    external_id: str = Field(..., min_length=1)
+    external_url: str = ""
+    lock: bool = True
+
+
+class BulkImportIdsRequest(BaseModel):
+    job_name: str = "存量清单批量导入"
+    media_type: str = Field(default="tv", pattern="^(tv|movie)$")
+    raw_text: str = Field(..., min_length=1, description="支持换行/逗号/空格分隔的 TMDB ID 或 TMDB 网址清单")
+
+
+class CreateApiKeyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=64)
+    scopes: list[str] = Field(default_factory=lambda: ["v1"])
+
+
+class RefreshWorkRequest(BaseModel):
+    sources: list[str] | None = None
+    force_download_posters: bool = False
+
+
+class EmbyScanRequest(BaseModel):
+    library_ids: list[str] | None = None
+
+
+class EmbySyncRequest(BaseModel):
+    mode: str = Field(default="delta", pattern="^(delta|all)$")
+    library_ids: list[str] | None = None
+    job_name: str = ""
+
+
+async def _compute_category_breakdown(session: AsyncSession) -> dict[str, Any]:
+    """统计电影 / 电视剧 / 动漫剧三大类及各自全部子分类的收录量"""
+    rows = (
+        await session.execute(
+            select(Work.category_group, Work.sub_category, func.count(Work.id))
+            .group_by(Work.category_group, Work.sub_category)
+        )
+    ).all()
+
+    raw_map: dict[tuple[str, str], int] = {(str(cg), str(sub)): int(cnt) for cg, sub, cnt in rows}
+    breakdown: dict[str, Any] = {}
+
+    for cg_key, meta in CATEGORY_TREE.items():
+        sub_list = []
+        cg_total = 0
+        for sub_name in meta["sub_categories"]:
+            c = raw_map.get((cg_key, sub_name), 0)
+            cg_total += c
+            sub_list.append({"name": sub_name, "count": c})
+        # 兜底未命名的历史值归入其他
+        for (k_cg, k_sub), c in raw_map.items():
+            if k_cg == cg_key and k_sub not in meta["sub_categories"]:
+                cg_total += c
+                for item in sub_list:
+                    if item["name"] == "其他":
+                        item["count"] += c
+                        break
+        breakdown[cg_key] = {
+            "key": cg_key,
+            "label": meta["label"],
+            "total": cg_total,
+            "sub_categories": sub_list,
+        }
+    return breakdown
+
+
+# ==================== 1. 认证 ====================
+
+@router.post("/auth/login")
+async def admin_login(body: LoginRequest, session: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    user = await session.scalar(select(AdminUser).where(AdminUser.username == body.username.strip()))
+    if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    user.last_login_at = utcnow()
+    await session.commit()
+    token = create_access_token(user.username)
+    return {"access_token": token, "token_type": "bearer", "username": user.username}
+
+
+@router.get("/auth/me")
+async def admin_me(user: AdminUser = Depends(require_admin)) -> dict[str, Any]:
+    return {"username": user.username, "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None}
+
+
+@router.post("/auth/change-password")
+async def admin_change_password(
+    body: ChangePasswordRequest,
+    user: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if not verify_password(body.old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    if verify_password(body.new_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="新密码不能与当前密码相同")
+    user.password_hash = hash_password(body.new_password)
+    await session.commit()
+    new_token = create_access_token(user.username)
+    return {"ok": True, "username": user.username, "access_token": new_token}
+
+
+# ==================== 2. 平台运行总览（三级分类看板） ====================
+
+@router.get("/dashboard")
+async def get_dashboard(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    breakdown = await _compute_category_breakdown(session)
+    movie_count = breakdown["movie"]["total"]
+    tv_count = breakdown["tv"]["total"]
+    anime_count = breakdown["anime"]["total"]
+    works_total = movie_count + tv_count + anime_count
+
+    demo_count = int(await session.scalar(select(func.count(Work.id)).where(Work.is_demo.is_(True))) or 0)
+    recheck_count = int(await session.scalar(select(func.count(Work.id)).where(Work.needs_recheck.is_(True))) or 0)
+    seasons_total = int(await session.scalar(select(func.count(Season.id))) or 0)
+    episodes_total = int(await session.scalar(select(func.count(Episode.id))) or 0)
+    airing_seasons = int(
+        await session.scalar(select(func.count(Season.id)).where(Season.season_broadcast_status == "airing")) or 0
+    )
+
+    sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    tmdb_configured = bool(((sources_cfg.get("sources") or {}).get("tmdb") or {}).get("api_key"))
+    mf_cfg = runtime_cfg.get("mediaflow") or {}
+    mediaflow_enabled = bool(mf_cfg.get("enabled") and mf_cfg.get("base_url"))
+    emby_cfg = runtime_cfg.get("emby") or {}
+    emby_configured = bool(emby_cfg.get("enabled") and emby_cfg.get("base_url") and emby_cfg.get("api_key"))
+    emby_auto_sync = bool(emby_configured and emby_cfg.get("auto_sync_enabled"))
+
+    all_health = rate_circuit_manager.snapshot_status()
+    filtered_health = {k: all_health[k] for k in ALLOWED_SOURCES if k in all_health}
+
+    return {
+        "counts": {
+            "works_total": works_total,
+            "movie_count": movie_count,
+            "tv_count": tv_count,
+            "anime_count": anime_count,
+            "seasons_total": seasons_total,
+            "episodes_total": episodes_total,
+            "airing_seasons": airing_seasons,
+            "recheck_count": recheck_count,
+            "demo_count": demo_count,
+        },
+        "category_breakdown": breakdown,
+        "tmdb_configured": tmdb_configured,
+        "mediaflow_enabled": mediaflow_enabled,
+        "emby_configured": emby_configured,
+        "emby_auto_sync": emby_auto_sync,
+        "sources_health": filtered_health,
+        "queue": task_queue.status(),
+        "scheduler": patrol_scheduler.status(),
+        "cache": cache.stats(),
+        "storage": get_storage_stats(),
+    }
+
+
+# ==================== 3. 影视资料库检索、豆瓣风详情与按需维护 ====================
+
+@router.get("/works")
+async def admin_list_works(
+    q: str = Query(default=""),
+    category_group: str | None = Query(default=None),
+    sub_category: str | None = Query(default=None),
+    media_type: str | None = Query(default=None),
+    work_status: str | None = Query(default=None),
+    year_band: str | None = Query(default=None),
+    sort_by: str = Query(default="updated_desc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=24, ge=1, le=100),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    public_base, _ = await get_runtime_context(session)
+    rows, total = await search_works_local(
+        session,
+        q,
+        media_type=media_type,
+        category_group=category_group,
+        sub_category=sub_category,
+        work_status=work_status,
+        year_band=year_band,
+        sort_by=sort_by,
+        page=page,
+        page_size=page_size,
+    )
+    breakdown = await _compute_category_breakdown(session)
+    items = await serialize_works_batch(session, rows, public_base, include_seasons=True)
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "category_breakdown": breakdown,
+        "items": items,
+    }
+
+
+@router.post("/works/fetch")
+async def admin_fetch_work(
+    body: FetchWorkRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """输入真实 TMDB ID 或粘贴 TMDB 链接即时拉取建档（自动识别电影/剧集，免预先手选类型）"""
+    mt = body.media_type
+    tid = body.tmdb_id
+    raw_s = body.raw_input.strip()
+    if raw_s:
+        parsed_one = parse_single_tmdb_input(raw_s, media_type_hint=mt)
+        if not parsed_one:
+            if "http://" in raw_s.lower() or "https://" in raw_s.lower():
+                raise HTTPException(
+                    status_code=400,
+                    detail="仅支持粘贴 TMDB 官方链接（如 https://www.themoviedb.org/tv/304083 或 /movie/129）或直接输入正整数 TMDB ID",
+                )
+            raise HTTPException(status_code=400, detail="未识别到有效的正整数 TMDB ID 或 TMDB 链接")
+        mt, tid = parsed_one
+    if not tid or tid < 1:
+        raise HTTPException(status_code=400, detail="请输入有效的正整数 TMDB ID 或粘贴 TMDB 链接")
+
+    try:
+        if mt == "auto":
+            sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
+            existing_rows = list(
+                (await session.scalars(select(Work.media_type).where(Work.tmdb_id == tid))).all()
+            )
+            existing_types = set(existing_rows)
+            await session.commit()  # 释放数据库事务再发起外部探测
+
+            tmdb_client = TMDBClient(sources_cfg)
+            candidates = await tmdb_client.probe_media_candidates(tid)
+            if not candidates:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"TMDB 未找到 ID={tid} 对应的电影或剧集，请核对 TMDB ID 或直接粘贴 TMDB 链接",
+                )
+            for c in candidates:
+                c["already_in_db"] = c["media_type"] in existing_types
+
+            if len(candidates) == 1:
+                mt = candidates[0]["media_type"]
+            else:
+                c0, c1 = candidates[0], candidates[1]
+                c1_is_empty_stub = c1["vote_count"] == 0 and not c1["overview"] and not c1["poster_url"]
+                c0_has_substance = c0["vote_count"] >= 3 or bool(c0["overview"] and c0["poster_url"])
+                if body.on_conflict == "auto" or (c1_is_empty_stub and c0_has_substance):
+                    mt = c0["media_type"]
+                else:
+                    return {
+                        "ok": False,
+                        "ambiguous": True,
+                        "tmdb_id": tid,
+                        "candidates": candidates,
+                    }
+
+        if body.wait_full:
+            await session.commit()
+            res = await enrich_work_full(mt, tid)
+            work = await session.scalar(select(Work).where(Work.media_type == mt, Work.tmdb_id == tid))
+            return {"ok": True, "work_id": work.id if work else None, "media_type": mt, "tmdb_id": tid, "result": res}
+
+        work = await fast_fetch_tmdb_skeleton(session, mt, tid, enqueue_enrich=True)
+        return {"ok": True, "work_id": work.id, "media_type": mt, "tmdb_id": work.tmdb_id, "sync_status": work.sync_status}
+    except SourceFetchError as exc:
+        if exc.status_code == 404:
+            kind_label = "电影 (movie)" if mt == "movie" else "电视剧/动漫 (tv)"
+            raise HTTPException(
+                status_code=404,
+                detail=f"TMDB 未找到该{kind_label} ID={tid}，请核对 TMDB ID 或直接粘贴 TMDB 链接",
+            ) from exc
+        if exc.status_code == 429 or exc.is_blocked:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=f"抓取外部源失败: {exc}") from exc
+    except CircuitOpenError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """分块限流读取上传文件，超限时立即返回 HTTP 413 防内存耗尽"""
+    buf = bytearray()
+    chunk_size = 65536
+    while True:
+        chunk = await upload.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            raise HTTPException(
+                status_code=413,
+                detail=f"上传文件体积超出安全上限（最大 {limit_mb} MB）",
+            )
+    return bytes(buf)
+
+
+async def _serialize_work_snapshots(session: AsyncSession, work: Work) -> list[dict[str, Any]]:
+    anime_flag = bool(work.is_anime or work.category_group == "anime")
+    snaps = list((await session.scalars(select(SourceSnapshot).where(SourceSnapshot.work_id == work.id))).all())
+    return [
+        {
+            "season_number": s.season_number,
+            "source": s.source,
+            "external_id": s.external_id,
+            "normalized_data": s.normalized_data,
+            "fetched_at": s.fetched_at.isoformat(),
+            "last_checked_at": s.last_checked_at.isoformat(),
+        }
+        for s in snaps
+        if anime_flag or s.source != "bangumi"
+    ]
+
+
+@router.get("/works/{work_id}")
+async def admin_get_work_detail(
+    work_id: int,
+    include_episodes: Literal["all", "current", "none"] = Query(default="all"),
+    season_number: int | None = Query(default=None),
+    include_snapshots: bool = Query(default=True),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    public_base, _ = await get_runtime_context(session)
+
+    load_episodes = include_episodes != "none"
+    target_ep_season: int | None = None
+    if include_episodes == "current":
+        if season_number is not None:
+            target_ep_season = season_number
+        elif work.media_type == "tv":
+            s_nums = list(
+                (
+                    await session.scalars(
+                        select(Season.season_number)
+                        .where(Season.work_id == work.id)
+                        .order_by(Season.season_number.asc())
+                    )
+                ).all()
+            )
+            if s_nums:
+                target_ep_season = next((n for n in s_nums if n >= 1), s_nums[0])
+            else:
+                load_episodes = False
+        else:
+            load_episodes = False
+
+    data = await serialize_work_full(
+        session,
+        work,
+        public_base,
+        include_seasons=True,
+        include_episodes=load_episodes,
+        episodes_season_number=target_ep_season,
+        include_cast=True,
+        include_episode_groups=True,
+    )
+
+    if include_episodes == "all":
+        data["loaded_episode_seasons"] = [s["season_number"] for s in data.get("seasons") or []]
+    elif load_episodes and target_ep_season is not None:
+        data["loaded_episode_seasons"] = [target_ep_season]
+    else:
+        data["loaded_episode_seasons"] = []
+
+    if include_snapshots:
+        data["source_snapshots"] = await _serialize_work_snapshots(session, work)
+        data["source_snapshots_loaded"] = True
+    else:
+        data["source_snapshots_loaded"] = False
+    return data
+
+
+@router.get("/works/{work_id}/seasons/{season_number}/episodes")
+async def admin_get_season_episodes(
+    work_id: int,
+    season_number: int,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    season = await session.scalar(
+        select(Season).where(Season.work_id == work_id, Season.season_number == season_number)
+    )
+    if season is None:
+        raise HTTPException(status_code=404, detail="单季不存在")
+    eps = list(
+        (
+            await session.scalars(
+                select(Episode)
+                .where(Episode.work_id == work_id, Episode.season_number == season_number)
+                .order_by(Episode.episode_number.asc())
+            )
+        ).all()
+    )
+    return {
+        "work_id": work_id,
+        "season_number": season_number,
+        "episodes": [serialize_episode(e) for e in eps],
+    }
+
+
+@router.get("/works/{work_id}/snapshots")
+async def admin_get_work_snapshots(
+    work_id: int,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    return {
+        "work_id": work_id,
+        "source_snapshots": await _serialize_work_snapshots(session, work),
+    }
+
+
+@router.patch("/works/{work_id}")
+async def admin_patch_work(
+    work_id: int,
+    body: WorkPatchRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    editable = {
+        "title", "original_title", "en_title", "aliases", "sort_title", "is_anime",
+        "category_group", "sub_category",
+        "first_air_date", "work_status", "end_date", "overview", "tagline",
+        "genres", "tags", "origin_country", "original_language", "episode_run_time",
+        "community_rating", "content_rating", "studios", "seasons_present",
+        "theatrical_date", "digital_date", "physical_date",
+    }
+    valid_statuses = {"ended", "returning", "upcoming", "unknown"}
+    date_fields = {"first_air_date", "end_date", "theatrical_date", "digital_date", "physical_date"}
+    str_fields = {"original_title", "en_title", "sort_title", "overview", "tagline", "original_language", "content_rating"}
+    str_list_fields = {"aliases", "genres", "tags", "origin_country", "studios"}
+
+    unknown_fields = [k for k in body.updates if k not in editable]
+    if unknown_fields:
+        raise HTTPException(status_code=422, detail=f"包含不支持编辑的字段: {', '.join(sorted(unknown_fields))}")
+
+    locks = dict(work.field_locks or {})
+    effective_locks = {k: v for k, v in locks.items() if k not in body.unlock_fields}
+
+    # 先完整校验与规范化所有输入，任何非法输入直接返回 422，绝不落库或增加版本
+    normalized: dict[str, Any] = {}
+    for k, v in body.updates.items():
+        if k == "title":
+            if not isinstance(v, str) or not v.strip():
+                raise HTTPException(status_code=422, detail="简体中文主标题不能为空")
+            normalized[k] = v.strip()
+        elif k in str_fields:
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(status_code=422, detail=f"字段 {k} 必须为字符串")
+            normalized[k] = (v or "").strip()
+        elif k == "is_anime":
+            if not isinstance(v, bool):
+                raise HTTPException(status_code=422, detail="字段 is_anime 必须为布尔值")
+            normalized[k] = v
+        elif k == "work_status":
+            if not isinstance(v, str) or v not in valid_statuses:
+                raise HTTPException(status_code=422, detail=f"无效的 work_status: {v!r}，可选值: {sorted(valid_statuses)}")
+            normalized[k] = v
+        elif k == "category_group":
+            if not isinstance(v, str) or v not in CATEGORY_TREE:
+                raise HTTPException(status_code=422, detail=f"无效的一级分类 category_group: {v!r}")
+            normalized[k] = v
+        elif k == "sub_category":
+            if not isinstance(v, str) or not v.strip():
+                raise HTTPException(status_code=422, detail="二级子分类 sub_category 不能为空")
+            normalized[k] = v.strip()
+        elif k in date_fields:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                normalized[k] = None
+            else:
+                if not isinstance(v, str):
+                    raise HTTPException(status_code=422, detail=f"日期字段 {k} 必须为 YYYY-MM-DD 字符串")
+                parsed = parse_date_safe(v)
+                if parsed is None:
+                    raise HTTPException(status_code=422, detail=f"日期字段 {k} 格式无效: {v!r}")
+                normalized[k] = parsed
+        elif k == "episode_run_time":
+            if v is None or v == "":
+                normalized[k] = None
+            elif isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v > 1440:
+                raise HTTPException(status_code=422, detail="片长 episode_run_time 必须为 1~1440 的整数或留空")
+            else:
+                normalized[k] = v
+        elif k == "community_rating":
+            if v is None or v == "":
+                normalized[k] = None
+            elif isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) < 0.0 or float(v) > 10.0:
+                raise HTTPException(status_code=422, detail="评分 community_rating 必须在 0~10 之间或留空")
+            else:
+                normalized[k] = round(float(v), 2)
+        elif k in str_list_fields:
+            if not isinstance(v, list):
+                raise HTTPException(status_code=422, detail=f"字段 {k} 必须为字符串数组")
+            cleaned_list: list[str] = []
+            for item in v:
+                if not isinstance(item, str):
+                    raise HTTPException(status_code=422, detail=f"字段 {k} 列表元素必须为字符串")
+                s = item.strip()
+                if not s:
+                    continue
+                if k == "origin_country":
+                    s = s.upper()
+                if s not in cleaned_list:
+                    cleaned_list.append(s)
+            normalized[k] = cleaned_list
+        elif k == "seasons_present":
+            if not isinstance(v, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in v):
+                raise HTTPException(status_code=422, detail="seasons_present 必须为非负整数数组")
+            normalized[k] = sorted(set(v))
+
+    target_cg = normalized.get("category_group", work.category_group)
+    target_sub = normalized.get("sub_category", work.sub_category)
+    if "sub_category" in normalized and not is_valid_category(target_cg, target_sub):
+        raise HTTPException(
+            status_code=422,
+            detail=f"二级子分类 {target_sub!r} 不属于一级分类 {target_cg!r}",
+        )
+    if "category_group" in normalized and "sub_category" not in normalized:
+        if not is_valid_category(target_cg, work.sub_category) and effective_locks.get("sub_category"):
+            raise HTTPException(
+                status_code=422,
+                detail="当前 sub_category 已锁定且不属于新的一级分类，请同时修改或先解锁 sub_category",
+            )
+    if "category_group" in normalized and "is_anime" in normalized:
+        if normalized["category_group"] == "anime" and not normalized["is_anime"]:
+            raise HTTPException(status_code=422, detail="category_group=anime 与 is_anime=false 存在矛盾")
+        if normalized["category_group"] == "tv" and normalized["is_anime"]:
+            raise HTTPException(status_code=422, detail="category_group=tv 与 is_anime=true 存在矛盾")
+
+    changed_fields: list[str] = []
+    for k, val in normalized.items():
+        if getattr(work, k) != val:
+            setattr(work, k, val)
+            changed_fields.append(k)
+            if k == "first_air_date":
+                work.release_year = val.year if val else None
+        if body.lock_updated_fields:
+            locks[k] = True
+
+    for uf in body.unlock_fields:
+        locks.pop(uf, None)
+    locks_changed = locks != dict(work.field_locks or {})
+    work.field_locks = locks
+
+    if "category_group" in changed_fields and "is_anime" not in normalized and not locks.get("is_anime"):
+        if work.category_group == "anime" and not work.is_anime:
+            work.is_anime = True
+            changed_fields.append("is_anime")
+        elif work.category_group == "tv" and work.is_anime:
+            work.is_anime = False
+            changed_fields.append("is_anime")
+
+    if "title" in changed_fields and "sort_title" not in normalized and not locks.get("sort_title"):
+        new_sort = make_sort_title(work.title)
+        if work.sort_title != new_sort:
+            work.sort_title = new_sort
+            changed_fields.append("sort_title")
+
+    # 仅在分类依赖字段变化时按统一入口重算分类，且严格尊重已锁定分类字段
+    classification_inputs = {"is_anime", "origin_country", "original_language", "genres", "tags", "episode_run_time"}
+    should_reclassify = (
+        any(k in classification_inputs for k in changed_fields)
+        or ("category_group" in changed_fields and "sub_category" not in normalized)
+    )
+    if should_reclassify:
+        prev_cg, prev_sub = work.category_group, work.sub_category
+        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+        new_cg, new_sub = apply_work_classification(work, runtime_cfg=runtime_cfg, respect_locks=True)
+        if new_cg != prev_cg and "category_group" not in changed_fields:
+            changed_fields.append("category_group")
+        if new_sub != prev_sub and "sub_category" not in changed_fields:
+            changed_fields.append("sub_category")
+
+    # 若当前作品变为非动漫，同步清理遗留的 Bangumi 评分、链接与快照
+    if not (work.is_anime or work.category_group == "anime") and any(
+        k in changed_fields for k in ("is_anime", "category_group", "genres")
+    ):
+        if isinstance(work.multi_ratings, dict) and "bangumi" in work.multi_ratings:
+            work.multi_ratings = {k: v for k, v in work.multi_ratings.items() if k != "bangumi"}
+        await session.execute(
+            delete(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "bangumi")
+        )
+        await session.execute(
+            delete(SourceSnapshot).where(SourceSnapshot.work_id == work.id, SourceSnapshot.source == "bangumi")
+        )
+
+    if changed_fields:
+        await sync_search_document(session, work)
+        await record_work_change(session, work, "manual_edit", f"更新作品资料: {changed_fields}")
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    elif locks_changed:
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+
+    return {
+        "ok": True,
+        "changed_fields": changed_fields,
+        "field_locks": work.field_locks,
+        "data_version": work.data_version,
+    }
+
+
+@router.delete("/works/{work_id}")
+async def admin_delete_work(
+    work_id: int,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    mt, tid = work.media_type, work.tmdb_id
+    poster_rel = work.poster_local_path
+    seq = await record_work_deleted(session, work)
+    await session.delete(work)
+    await session.commit()
+    delete_local_poster(poster_rel)
+    await cache.delete_prefix(f"work:{mt}:{tid}")
+    return {"ok": True, "deleted_seq": seq}
+
+
+@router.patch("/works/{work_id}/seasons/{season_number}")
+async def admin_patch_season(
+    work_id: int,
+    season_number: int,
+    body: SeasonPatchRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    season = await session.scalar(select(Season).where(Season.work_id == work_id, Season.season_number == season_number))
+    if season is None:
+        raise HTTPException(status_code=404, detail="单季不存在")
+
+    editable = {
+        "season_name", "season_overview", "season_air_date", "total_episodes",
+        "season_broadcast_status", "continuing_announcement",
+    }
+    valid_broadcast_statuses = {"finished", "airing", "upcoming", "unknown"}
+    unknown_fields = [k for k in body.updates if k not in editable]
+    if unknown_fields:
+        raise HTTPException(status_code=422, detail=f"包含不支持编辑的单季字段: {', '.join(sorted(unknown_fields))}")
+
+    normalized: dict[str, Any] = {}
+    for k, v in body.updates.items():
+        if k in ("season_name", "season_overview"):
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(status_code=422, detail=f"字段 {k} 必须为字符串")
+            normalized[k] = (v or "").strip()
+        elif k == "season_air_date":
+            if v is None or (isinstance(v, str) and not v.strip()):
+                normalized[k] = None
+            else:
+                if not isinstance(v, str):
+                    raise HTTPException(status_code=422, detail="season_air_date 必须为 YYYY-MM-DD 字符串")
+                dp = parse_date_safe(v)
+                if dp is None:
+                    raise HTTPException(status_code=422, detail=f"无效的单季播出日期: {v!r}")
+                normalized[k] = dp
+        elif k == "total_episodes":
+            if v is None or v == "":
+                normalized[k] = None
+            elif isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 10000:
+                raise HTTPException(status_code=422, detail="total_episodes 必须为 0~10000 的整数或留空")
+            else:
+                normalized[k] = v
+        elif k == "season_broadcast_status":
+            if not isinstance(v, str) or v not in valid_broadcast_statuses:
+                raise HTTPException(status_code=422, detail=f"无效的播期状态: {v!r}")
+            normalized[k] = v
+        elif k == "continuing_announcement":
+            if not isinstance(v, bool):
+                raise HTTPException(status_code=422, detail="continuing_announcement 必须为布尔值")
+            normalized[k] = v
+
+    locks = dict(season.field_locks or {})
+    changed_fields: list[str] = []
+    for k, val in normalized.items():
+        if getattr(season, k) != val:
+            setattr(season, k, val)
+            changed_fields.append(k)
+            if k == "season_air_date":
+                season.season_year = val.year if val else None
+        if body.lock_updated_fields:
+            locks[k] = True
+
+    for uf in body.unlock_fields:
+        locks.pop(uf, None)
+    locks_changed = locks != dict(season.field_locks or {})
+    season.field_locks = locks
+
+    if changed_fields:
+        await recalculate_season_aggregates(session, work, season)
+        await record_work_change(session, work, "season", f"更新第 {season_number} 季: {changed_fields}")
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    elif locks_changed:
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+
+    return {
+        "ok": True,
+        "changed_fields": changed_fields,
+        "field_locks": season.field_locks,
+        "data_version": work.data_version,
+        "season": {
+            "season_number": season.season_number,
+            "season_name": season.season_name,
+            "total_episodes": season.total_episodes,
+            "season_broadcast_status": season.season_broadcast_status,
+            "aired_regular_count": season.aired_regular_count,
+            "regular_episode_count": season.regular_episode_count,
+            "last_episode_air_date": season.last_episode_air_date.isoformat() if season.last_episode_air_date else None,
+            "next_episode_air_date": (
+                to_cst_datetime(season.next_episode_air_date).isoformat() if season.next_episode_air_date else None
+            ),
+            "field_locks": season.field_locks or {},
+        },
+    }
+
+
+@router.patch("/works/{work_id}/episodes/{season_number}/{episode_number}")
+async def admin_patch_episode(
+    work_id: int,
+    season_number: int,
+    episode_number: int,
+    body: EpisodePatchRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    ep = await session.scalar(
+        select(Episode).where(
+            Episode.work_id == work_id,
+            Episode.season_number == season_number,
+            Episode.episode_number == episode_number,
+        )
+    )
+    if ep is None:
+        raise HTTPException(status_code=404, detail="分集不存在")
+
+    editable = {
+        "episode_title", "episode_en_title", "episode_air_date", "episode_air_timestamp",
+        "is_regular", "episode_type", "episode_overview", "episode_runtime",
+    }
+    regular_types = {"standard", "finale"}
+    non_regular_types = {"special", "trailer"}
+    valid_ep_types = regular_types | non_regular_types
+
+    unknown_fields = [k for k in body.updates if k not in editable]
+    if unknown_fields:
+        raise HTTPException(status_code=422, detail=f"包含不支持编辑的分集字段: {', '.join(sorted(unknown_fields))}")
+
+    normalized: dict[str, Any] = {}
+    for k, v in body.updates.items():
+        if k in ("episode_title", "episode_en_title", "episode_overview"):
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(status_code=422, detail=f"字段 {k} 必须为字符串")
+            normalized[k] = (v or "").strip()
+        elif k == "episode_air_date":
+            if v is None or (isinstance(v, str) and not v.strip()):
+                normalized[k] = None
+            else:
+                if not isinstance(v, str):
+                    raise HTTPException(status_code=422, detail="episode_air_date 必须为 YYYY-MM-DD 字符串")
+                dp = parse_date_safe(v)
+                if dp is None:
+                    raise HTTPException(status_code=422, detail=f"无效的分集播出日期: {v!r}")
+                normalized[k] = dp
+        elif k == "episode_air_timestamp":
+            if v is None or (isinstance(v, str) and not v.strip()):
+                normalized[k] = None
+            else:
+                if not isinstance(v, str):
+                    raise HTTPException(status_code=422, detail="episode_air_timestamp 必须为 ISO 日期时间字符串")
+                parsed_ts = parse_datetime_cst(v)
+                if parsed_ts is None:
+                    raise HTTPException(status_code=422, detail=f"无效的分集精确播出时间: {v!r}")
+                normalized[k] = parsed_ts
+        elif k == "episode_runtime":
+            if v is None or v == "":
+                normalized[k] = None
+            elif isinstance(v, bool) or not isinstance(v, int) or v <= 0 or v > 1440:
+                raise HTTPException(status_code=422, detail="episode_runtime 必须为 1~1440 的整数或留空")
+            else:
+                normalized[k] = v
+        elif k == "is_regular":
+            if not isinstance(v, bool):
+                raise HTTPException(status_code=422, detail="is_regular 必须为布尔值")
+            normalized[k] = v
+        elif k == "episode_type":
+            if not isinstance(v, str) or v not in valid_ep_types:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"无效的 episode_type: {v!r}，可选值: {sorted(valid_ep_types)}",
+                )
+            normalized[k] = v
+
+    # R3：把日期、精确时间与精度作为同一播出计划联动校验与同步
+    schedule_auto_aligned: dict[str, Any] = {}
+    has_date_upd = "episode_air_date" in normalized
+    has_ts_upd = "episode_air_timestamp" in normalized
+    if has_ts_upd:
+        new_ts = normalized["episode_air_timestamp"]
+        if new_ts is not None:
+            new_ts_cst = to_cst_datetime(new_ts)
+            assert new_ts_cst is not None
+            if has_date_upd and normalized["episode_air_date"] is not None and normalized["episode_air_date"] != new_ts_cst.date():
+                raise HTTPException(
+                    status_code=422,
+                    detail="episode_air_date 与 episode_air_timestamp 东八区日期不一致，请修正后提交",
+                )
+            if not has_date_upd:
+                schedule_auto_aligned["episode_air_date"] = new_ts_cst.date()
+            schedule_auto_aligned["episode_air_time_precision"] = "exact"
+        else:
+            final_date = normalized["episode_air_date"] if has_date_upd else ep.episode_air_date
+            schedule_auto_aligned["episode_air_time_precision"] = "date" if final_date is not None else "none"
+    elif has_date_upd:
+        new_date = normalized["episode_air_date"]
+        old_ts_cst = to_cst_datetime(ep.episode_air_timestamp)
+        if new_date is None:
+            # 清空日期时一并清空旧精确时间戳
+            schedule_auto_aligned["episode_air_timestamp"] = None
+            schedule_auto_aligned["episode_air_time_precision"] = "none"
+        elif old_ts_cst is not None and old_ts_cst.date() != new_date:
+            if body.preserve_time_of_day:
+                rebuilt_ts = datetime(
+                    new_date.year,
+                    new_date.month,
+                    new_date.day,
+                    old_ts_cst.hour,
+                    old_ts_cst.minute,
+                    old_ts_cst.second,
+                    tzinfo=TZ_CST,
+                )
+                schedule_auto_aligned["episode_air_timestamp"] = rebuilt_ts
+                schedule_auto_aligned["episode_air_time_precision"] = "exact"
+            else:
+                # 跨日改期默认清除与新日期冲突的旧精确时间戳
+                schedule_auto_aligned["episode_air_timestamp"] = None
+                schedule_auto_aligned["episode_air_time_precision"] = "date"
+        else:
+            schedule_auto_aligned["episode_air_time_precision"] = "exact" if old_ts_cst is not None else "date"
+
+    locks = dict(ep.field_locks or {})
+    effective_locks = {k: v for k, v in locks.items() if k not in body.unlock_fields}
+
+    # 校验 episode_type 与 is_regular 组合一致性
+    auto_aligned: dict[str, Any] = dict(schedule_auto_aligned)
+    if "is_regular" in normalized and "episode_type" in normalized:
+        expected_reg = normalized["episode_type"] in regular_types
+        if normalized["is_regular"] != expected_reg:
+            raise HTTPException(
+                status_code=422,
+                detail="episode_type 与 is_regular 存在矛盾：standard/finale 必须为正片(is_regular=true)，special/trailer 必须为非正片(is_regular=false)",
+            )
+    elif "episode_type" in normalized:
+        implied_reg = normalized["episode_type"] in regular_types
+        if ep.is_regular != implied_reg:
+            if effective_locks.get("is_regular"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="is_regular 已锁定且与目标 episode_type 矛盾，请同时修改或先解锁 is_regular",
+                )
+            auto_aligned["is_regular"] = implied_reg
+    elif "is_regular" in normalized:
+        new_reg = normalized["is_regular"]
+        cur_type_is_reg = ep.episode_type in regular_types
+        if cur_type_is_reg != new_reg:
+            if effective_locks.get("episode_type"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="episode_type 已锁定且与目标 is_regular 矛盾，请同时修改或先解锁 episode_type",
+                )
+            auto_aligned["episode_type"] = "standard" if new_reg else ("special" if season_number == 0 else "trailer")
+
+    changed_fields: list[str] = []
+    for k, val in normalized.items():
+        if getattr(ep, k) != val:
+            setattr(ep, k, val)
+            changed_fields.append(k)
+        if body.lock_updated_fields:
+            locks[k] = True
+    for k, val in auto_aligned.items():
+        if getattr(ep, k) != val:
+            setattr(ep, k, val)
+            changed_fields.append(k)
+    if body.lock_updated_fields and (has_date_upd or has_ts_upd):
+        # 日期锁与精确时间锁作为播出计划联动保护
+        locks["episode_air_date"] = True
+        if has_ts_upd or body.preserve_time_of_day or ep.episode_air_timestamp is None:
+            locks["episode_air_timestamp"] = True
+
+    for uf in body.unlock_fields:
+        locks.pop(uf, None)
+        if uf == "episode_air_date" and not has_ts_upd:
+            locks.pop("episode_air_timestamp", None)
+        elif uf == "episode_air_timestamp" and not has_date_upd:
+            locks.pop("episode_air_date", None)
+    locks_changed = locks != dict(ep.field_locks or {})
+    ep.field_locks = locks
+
+    season_obj: Season | None = None
+    if changed_fields:
+        all_seasons = list((await session.scalars(select(Season).where(Season.work_id == work_id))).all())
+        season_obj = next((s for s in all_seasons if s.season_number == season_number), None)
+        if season_obj:
+            await recalculate_season_aggregates(session, work, season_obj)
+        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+        work.next_check_at = compute_next_check_at(work, all_seasons, runtime_cfg.get("scheduler") or {})
+        await record_work_change(session, work, "episodes", f"更新 S{season_number}E{episode_number}: {changed_fields}")
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    elif locks_changed:
+        await session.commit()
+        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+
+    season_summary: dict[str, Any] | None = None
+    if season_obj is not None:
+        season_summary = {
+            "season_number": season_obj.season_number,
+            "aired_regular_count": season_obj.aired_regular_count,
+            "dated_regular_count": season_obj.dated_regular_count,
+            "regular_episode_count": season_obj.regular_episode_count,
+            "season_broadcast_status": season_obj.season_broadcast_status,
+            "last_episode_air_date": season_obj.last_episode_air_date.isoformat() if season_obj.last_episode_air_date else None,
+            "next_episode_air_date": (
+                to_cst_datetime(season_obj.next_episode_air_date).isoformat() if season_obj.next_episode_air_date else None
+            ),
+        }
+
+    return {
+        "ok": True,
+        "changed_fields": changed_fields,
+        "field_locks": ep.field_locks,
+        "data_version": work.data_version,
+        "next_check_at": work.next_check_at.isoformat() if work.next_check_at else None,
+        "episode": serialize_episode(ep),
+        "season": season_summary,
+    }
+
+
+@router.post("/works/{work_id}/external-links")
+async def admin_bind_external_link(
+    work_id: int,
+    body: ExternalLinkBindRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    if body.source == "bangumi" and not (work.is_anime or work.category_group == "anime"):
+        raise HTTPException(status_code=400, detail="非动漫作品不支持绑定或展示 Bangumi 信息")
+    link = await upsert_external_link(
+        session,
+        work.id,
+        body.source,
+        body.external_id.strip(),
+        season_number=body.season_number,
+        external_url=body.external_url.strip(),
+        confidence=1.0,
+        lock=body.lock,
+    )
+    await record_work_change(session, work, "metadata", f"绑定外部 ID {body.source}={body.external_id} (S{body.season_number})")
+    await session.commit()
+    await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    return {"ok": True, "link_id": link.id if link else None}
+
+
+@router.post("/works/{work_id}/poster")
+async def admin_upload_work_poster(
+    work_id: int,
+    file: UploadFile = File(...),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """上传本地高清图片替换作品主海报（强制两级分桶本地持久化并加锁）"""
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    raw = await _read_upload_bounded(file, get_settings().max_import_upload_bytes)
+    try:
+        rel_path, size = save_poster_bytes(
+            work.media_type,
+            work.tmdb_id,
+            raw,
+            previous_rel_path=work.poster_local_path,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效的图片文件: {exc}") from exc
+
+    work.poster_local_path = rel_path
+    locks = dict(work.field_locks or {})
+    locks["poster_source_url"] = True
+    work.field_locks = locks
+
+    await record_work_change(session, work, "metadata", f"上传作品主海报 ({rel_path})")
+    await session.commit()
+    await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
+    public_base, _ = await get_runtime_context(session)
+    return {
+        "ok": True,
+        "local_path": rel_path,
+        "dimensions": size,
+        "poster_url": build_local_poster_url(public_base, rel_path),
+    }
+
+
+@router.post("/people/{person_id}/avatar")
+async def admin_upload_person_avatar(
+    person_id: int,
+    file: UploadFile = File(...),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """上传本地高清图片替换演职员海报（头像）"""
+    person = await session.get(Person, person_id)
+    if person is None:
+        raise HTTPException(status_code=404, detail="演职员不存在")
+    raw = await _read_upload_bounded(file, get_settings().max_import_upload_bytes)
+    try:
+        rel_path, size = save_person_avatar_bytes(
+            person.id,
+            raw,
+            previous_rel_path=person.avatar_local_path,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效的图片文件: {exc}") from exc
+
+    person.avatar_local_path = rel_path
+    await session.commit()
+    await cache.clear()
+    public_base, _ = await get_runtime_context(session)
+    return {
+        "ok": True,
+        "person_id": person.id,
+        "local_path": rel_path,
+        "dimensions": size,
+        "avatar_url": build_local_poster_url(public_base, rel_path),
+    }
+
+
+@router.post("/works/{work_id}/refresh")
+async def admin_refresh_work(
+    work_id: int,
+    body: RefreshWorkRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    work = await session.get(Work, work_id)
+    if work is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    req_sources = body.sources
+    if req_sources and not (work.is_anime or work.category_group == "anime"):
+        req_sources = [s for s in req_sources if s != "bangumi"]
+        if not req_sources:
+            raise HTTPException(status_code=400, detail="非动漫作品不抓取 Bangumi 数据源")
+    try:
+        res = await enrich_work_full(
+            work.media_type,
+            work.tmdb_id,
+            sources_filter=req_sources,
+            force_download_posters=body.force_download_posters,
+        )
+    except SourceFetchError as exc:
+        raise HTTPException(status_code=502, detail=f"刷新外部源失败: {exc}") from exc
+    except CircuitOpenError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    return {"ok": True, "result": res}
+
+
+# ==================== 4. 多格式批量导入（Excel / CSV / JSON / 文本）与热门同步 ====================
+
+async def _enqueue_parsed_import_items(
+    session: AsyncSession,
+    *,
+    job_name: str,
+    source_format: str,
+    items: list[tuple[str, int]],
+    duplicate_count: int = 0,
+    rejected_count: int = 0,
+    rejected_samples: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    dup_cnt = max(0, int(duplicate_count))
+    rej_cnt = max(0, int(rejected_count))
+    rej_list = list(rejected_samples or [])[:20]
+    if not items:
+        hint = ""
+        if rej_cnt > 0 and rej_list:
+            hint = f"（已拒收 {rej_cnt} 项，示例：{rej_list[0].get('reason', '')}）"
+        raise HTTPException(
+            status_code=400,
+            detail=f"未解析出有效的正整数 TMDB ID（请检查文件内容或使用标准模板）{hint}",
+        )
+
+    res = await create_and_enqueue_ingest_job(
+        session,
+        job_name=job_name,
+        source_format=source_format,
+        items=items,
+        priority="bulk",
+        submitted_count=len(items) + dup_cnt + rej_cnt,
+        skipped_count=rej_cnt,
+        extra_duplicate_count=dup_cnt,
+    )
+    res["rejected_count"] = rej_cnt
+    res["rejected_samples"] = rej_list
+    return res
+
+
+@router.post("/imports/tmdb-ids")
+async def admin_bulk_import_ids(
+    body: BulkImportIdsRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    settings = get_settings()
+    try:
+        rep = parse_smart_text_report(
+            body.raw_text,
+            default_media_type=body.media_type,
+            max_rows=settings.max_import_rows,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _enqueue_parsed_import_items(
+        session,
+        job_name=body.job_name,
+        source_format="text",
+        items=rep["items"],
+        duplicate_count=rep["duplicate_count"],
+        rejected_count=rep["rejected_count"],
+        rejected_samples=rep["rejected"],
+    )
+
+
+@router.post("/imports/preview")
+async def admin_preview_import(
+    file: UploadFile | None = File(default=None),
+    raw_text: str = Form(default=""),
+    default_media_type: str = Form(default="tv"),
+    _admin: AdminUser = Depends(require_admin),
+) -> dict[str, Any]:
+    """预解析上传文件或文本清单（不入库、不入队），返回有效 / 重复 / 拒收明细与防漂移预览摘要"""
+    if default_media_type not in ("tv", "movie"):
+        default_media_type = "tv"
+    settings = get_settings()
+    fname = ""
+    raw_bytes = b""
+    try:
+        if file is not None:
+            raw_bytes = await _read_upload_bounded(file, settings.max_import_upload_bytes)
+            fname = file.filename or "import.txt"
+            fmt, rep = parse_uploaded_import_report(
+                fname,
+                raw_bytes,
+                default_media_type=default_media_type,
+                max_upload_bytes=settings.max_import_upload_bytes,
+                max_xlsx_uncompressed_bytes=settings.max_import_xlsx_uncompressed_bytes,
+                max_rows=settings.max_import_rows,
+            )
+        elif raw_text.strip():
+            raw_bytes = raw_text.encode("utf-8")
+            fmt = "text"
+            rep = parse_smart_text_report(
+                raw_text,
+                default_media_type=default_media_type,
+                max_rows=settings.max_import_rows,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="请提供待预览的文件或文本清单")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    file_sha256, preview_digest = compute_import_preview_digest(raw_bytes, default_media_type)
+    items = rep["items"]
+    return {
+        "ok": True,
+        "source_format": fmt,
+        "filename": fname,
+        "default_media_type": default_media_type,
+        "parser_version": IMPORT_PARSER_VERSION,
+        "file_sha256": file_sha256,
+        "preview_digest": preview_digest,
+        "valid_count": rep["valid_count"],
+        "duplicate_count": rep["duplicate_count"],
+        "rejected_count": rep["rejected_count"],
+        "tv_count": sum(1 for mt, _ in items if mt == "tv"),
+        "movie_count": sum(1 for mt, _ in items if mt == "movie"),
+        "sample_items": [{"media_type": mt, "tmdb_id": tid} for mt, tid in items[:20]],
+        "rejected_samples": rep["rejected"][:20],
+    }
+
+
+@router.post("/imports/upload")
+async def admin_bulk_import_file(
+    file: UploadFile = File(...),
+    job_name: str = Form(default=""),
+    default_media_type: str = Form(default="tv"),
+    expected_preview_digest: str = Form(default=""),
+    expected_media_type: str = Form(default=""),
+    expected_parser_version: str = Form(default=""),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """上传 Excel (.xlsx)、CSV (.csv)、JSON (.json/.jsonl) 或 TXT 文件批量导入 TMDB ID（支持防漂移摘要校验）"""
+    if default_media_type not in ("tv", "movie"):
+        default_media_type = "tv"
+    settings = get_settings()
+    raw = await _read_upload_bounded(file, settings.max_import_upload_bytes)
+    fname = file.filename or "import.txt"
+
+    _file_sha, actual_digest = compute_import_preview_digest(raw, default_media_type)
+    if expected_parser_version.strip() and expected_parser_version.strip() != IMPORT_PARSER_VERSION:
+        raise HTTPException(
+            status_code=409,
+            detail="导入解析规则版本已变更，请重新预览确认后再提交导入",
+        )
+    if expected_media_type.strip() and expected_media_type.strip() != default_media_type:
+        raise HTTPException(
+            status_code=409,
+            detail=f"提交的默认类型({default_media_type})与预览类型({expected_media_type})不一致，请重新预览后再提交",
+        )
+    if expected_preview_digest.strip() and expected_preview_digest.strip() != actual_digest:
+        raise HTTPException(
+            status_code=409,
+            detail="文件内容或默认类型与上次预览摘要不匹配，请重新预览后再确认导入",
+        )
+
+    try:
+        fmt, rep = parse_uploaded_import_report(
+            fname,
+            raw,
+            default_media_type=default_media_type,
+            max_upload_bytes=settings.max_import_upload_bytes,
+            max_xlsx_uncompressed_bytes=settings.max_import_xlsx_uncompressed_bytes,
+            max_rows=settings.max_import_rows,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    final_name = job_name.strip() or f"文件导入：{fname}"
+    return await _enqueue_parsed_import_items(
+        session,
+        job_name=final_name,
+        source_format=fmt,
+        items=rep["items"],
+        duplicate_count=rep["duplicate_count"],
+        rejected_count=rep["rejected_count"],
+        rejected_samples=rep["rejected"],
+    )
+
+
+@router.get("/imports/template")
+async def admin_download_import_template(
+    fmt: str = Query(default="xlsx", pattern="^(xlsx|csv|json)$"),
+    _admin: AdminUser = Depends(require_admin),
+) -> Response:
+    content, media_type, filename = generate_import_template(fmt)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/imports/jobs")
+async def admin_list_import_jobs(
+    include_system: bool = Query(default=False, description="是否包含系统自动补齐任务（默认仅展示用户批次）"),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(IngestJob)
+    if not include_system:
+        stmt = stmt.where(IngestJob.job_kind == "user_batch")
+    rows = list((await session.scalars(stmt.order_by(IngestJob.created_at.desc()).limit(30))).all())
+    return [await serialize_ingest_job(session, j, include_items=False) for j in rows]
+
+
+@router.get("/imports/jobs/{job_id}")
+async def admin_get_import_job_detail(
+    job_id: int,
+    include_items: bool = Query(default=True),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    job = await session.get(IngestJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"导入任务 #{job_id} 不存在")
+    return await serialize_ingest_job(session, job, include_items=include_items)
+
+
+@router.post("/imports/sync-trending")
+async def admin_sync_trending_now(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
+    res = await sync_trending_auto()
+    return {"ok": True, **res}
+
+
+@router.post("/imports/emby/scan")
+async def admin_scan_emby_inventory(
+    body: EmbyScanRequest | None = None,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """扫描 Emby 服务器顶层电影与剧集，返回与本地资料库的差量对比报告"""
+    try:
+        scan = await scan_emby_inventory_delta(
+            session,
+            library_ids_override=body.library_ids if body else None,
+        )
+        return {"ok": True, **{k: v for k, v in scan.items() if not k.startswith("_")}}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/imports/emby/sync")
+async def admin_sync_emby_inventory(
+    body: EmbySyncRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """一键将 Emby 新增存量（delta）或全量（all）投递至后台批量采集队列"""
+    try:
+        return await sync_from_emby_server(
+            session,
+            mode=body.mode,
+            library_ids_override=body.library_ids,
+            job_name=body.job_name,
+            triggered_by="manual",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/demo/load")
+async def admin_load_demo(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await load_demo_samples(session)
+
+
+@router.delete("/demo/clear")
+async def admin_clear_demo(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    removed = await clear_demo_samples(session)
+    return {"ok": True, "removed": removed}
+
+
+# ==================== 5. 四大核心数据源、MediaFlow PT 联动与 API Key 管理 ====================
+
+@router.get("/settings")
+async def admin_get_settings(
+    admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    settings = get_settings()
+    sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    all_health = rate_circuit_manager.snapshot_status()
+    db_public_base = str((runtime_cfg or {}).get("public_base_url") or "").strip()
+    env_public_base = str(settings.public_base_url or "").strip()
+    return {
+        "admin_username": admin.username,
+        "version": APP_VERSION,
+        "app_role": settings.normalized_app_role,
+        "env_mode": settings.env_mode,
+        "sources_config": mask_sources_config(sources_cfg),
+        "runtime_config": mask_runtime_config(runtime_cfg),
+        "effective_sources": {
+            "public_base_url": {
+                "effective_value": db_public_base or env_public_base,
+                "source": "db_runtime_config" if db_public_base else "env",
+                "env_value": env_public_base,
+                "db_override": bool(db_public_base and db_public_base != env_public_base),
+            },
+        },
+        "security_warnings": settings.production_security_warnings(),
+        "sources_health": {k: all_health[k] for k in ALLOWED_SOURCES if k in all_health},
+    }
+
+
+@router.get("/config/effective")
+async def admin_get_effective_config(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """返回非敏感运行时生效值及来源（供管理端与 Ubuntu 运维脚本回读核验）"""
+    settings = get_settings()
+    runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    db_public_base = str((runtime_cfg or {}).get("public_base_url") or "").strip()
+    env_public_base = str(settings.public_base_url or "").strip()
+    effective_public_base = db_public_base or env_public_base
+    return {
+        "version": APP_VERSION,
+        "build_commit": settings.build_commit,
+        "app_role": settings.normalized_app_role,
+        "env_mode": settings.env_mode,
+        "db_mode": "sqlite_wal" if settings.is_sqlite else "postgresql",
+        "redis_enabled": bool(settings.redis_url),
+        "meilisearch_enabled": bool(settings.meilisearch_url),
+        "docs_enabled": bool(settings.enable_docs),
+        "public_base_url": effective_public_base,
+        "public_base_url_source": "db_runtime_config" if db_public_base else "env",
+        "env_public_base_url": env_public_base,
+        "db_override_detected": bool(db_public_base and db_public_base != env_public_base),
+        "poster_bucket_depth": settings.poster_bucket_depth,
+        "fast_workers": settings.fast_workers,
+        "bulk_workers": settings.bulk_workers,
+        "enable_workers": settings.effective_enable_workers,
+        "enable_scheduler": settings.effective_enable_scheduler,
+    }
+
+
+@router.put("/settings/sources")
+async def admin_update_sources_settings(
+    payload: dict[str, Any],
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    existing = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    merged = merge_sources_config_secrets(payload, existing)
+    if isinstance(merged.get("sources"), dict):
+        merged["sources"] = {k: v for k, v in merged["sources"].items() if k in ALLOWED_SOURCES}
+    await set_setting_value(session, "sources_config", merged)
+    await session.commit()
+    await apply_rate_policies_from_db(session)
+    return {"ok": True}
+
+
+@router.put("/settings/runtime")
+async def admin_update_runtime_settings(
+    payload: dict[str, Any],
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    existing = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    merged = merge_runtime_config_secrets(payload, existing)
+    await set_setting_value(session, "runtime_config", merged)
+    await session.commit()
+    await cache.clear()
+    return {"ok": True}
+
+
+@router.post("/mediaflow/test")
+async def admin_test_mediaflow(
+    payload: dict[str, Any] | None = None,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    existing = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    if payload and "mediaflow" in payload:
+        runtime_cfg = merge_runtime_config_secrets(payload, existing)
+    else:
+        runtime_cfg = existing
+    return await test_mediaflow_connection(runtime_cfg)
+
+
+@router.post("/emby/test")
+async def admin_test_emby(
+    payload: dict[str, Any] | None = None,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """测试 Emby 服务器连通性并返回媒体库（VirtualFolders）列表供勾选过滤"""
+    existing = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    existing_emby = existing.get("emby") or {}
+    if payload and "emby" in payload and isinstance(payload["emby"], dict):
+        emby_cfg = dict(payload["emby"])
+    elif payload and "base_url" in payload:
+        emby_cfg = dict(payload)
+    else:
+        emby_cfg = dict(existing_emby)
+    incoming_key = str(emby_cfg.get("api_key") or "").strip()
+    if not incoming_key or is_masked_secret(incoming_key):
+        emby_cfg["api_key"] = str(existing_emby.get("api_key") or "")
+    return await test_emby_connection_and_libraries(emby_cfg)
+
+
+@router.post("/sources/{source}/test")
+async def admin_test_source(
+    source: str,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    sources_cfg = await get_setting_value(session, "sources_config") or build_default_sources_config()
+    client_map = {
+        "tmdb": TMDBClient,
+        "douban": DoubanClient,
+        "bangumi": BangumiClient,
+        "neodb": NeoDBClient,
+    }
+    cls = client_map.get(source)
+    if cls is None:
+        raise HTTPException(status_code=400, detail="未知数据源")
+    client = cls(sources_cfg, timeout=12.0)
+    try:
+        res = await client.health_check()
+        return {"ok": True, "source": source, "proxy": client.proxy or "direct", "detail": res}
+    except Exception as exc:
+        return {"ok": False, "source": source, "proxy": client.proxy or "direct", "error": str(exc)}
+
+
+@router.post("/sources/{source}/reset-circuit")
+async def admin_reset_circuit(
+    source: str,
+    _admin: AdminUser = Depends(require_admin),
+) -> dict[str, Any]:
+    rate_circuit_manager.reset_circuit(source)
+    return {"ok": True, "status": rate_circuit_manager.snapshot_status().get(source)}
+
+
+@router.post("/scheduler/run-now")
+async def admin_run_scheduler_now(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
+    return await patrol_scheduler.run_once(include_trending=False)
+
+
+@router.get("/api-keys")
+async def admin_list_api_keys(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """列表只返回标识、状态、用途与掩码，绝不暴露完整明文 key_value"""
+    rows = list((await session.scalars(select(ApiKey).order_by(ApiKey.created_at.desc()))).all())
+    return [
+        {
+            "id": k.id,
+            "name": k.name,
+            "key_masked": mask_secret_value(k.key_value),
+            "scopes": k.scopes,
+            "is_active": k.is_active,
+            "request_count": k.request_count,
+            "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None,
+            "created_at": k.created_at.isoformat(),
+        }
+        for k in rows
+    ]
+
+
+@router.post("/api-keys")
+async def admin_create_api_key(
+    body: CreateApiKeyRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    key = ApiKey(name=body.name.strip(), key_value=generate_api_key(), scopes=body.scopes, is_active=True)
+    session.add(key)
+    await session.commit()
+    return {
+        "id": key.id,
+        "name": key.name,
+        "key_value": key.key_value,
+        "key_masked": mask_secret_value(key.key_value),
+        "scopes": key.scopes,
+        "is_active": key.is_active,
+        "one_time_plaintext": True,
+    }
+
+
+@router.patch("/api-keys/{key_id}")
+async def admin_toggle_api_key(
+    key_id: int,
+    is_active: bool = Query(...),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    key = await session.get(ApiKey, key_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    key.is_active = is_active
+    await session.commit()
+    return {"ok": True, "is_active": key.is_active}
+
+
+@router.delete("/api-keys/{key_id}")
+async def admin_delete_api_key(
+    key_id: int,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    key = await session.get(ApiKey, key_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="API Key 不存在")
+    await session.delete(key)
+    await session.commit()
+    return {"ok": True}

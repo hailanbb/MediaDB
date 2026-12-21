@@ -1,0 +1,84 @@
+# MediaDB 生产基础设施叠加编排（PostgreSQL 17 + Redis 7 + 可选 Meilisearch）
+# 使用方式：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: mediadb-postgres
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      POSTGRES_DB: ${POSTGRES_DB:-mediadb}
+      POSTGRES_USER: ${POSTGRES_USER:-mediadb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_PG_PASSWORD}
+    volumes:
+      - ${MEDIADB_PG_DATA_DIR:-./data/postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mediadb} -d ${POSTGRES_DB:-mediadb}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - mediadb-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: mediadb-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ${MEDIADB_REDIS_DATA_DIR:-./data/redis}:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - mediadb-net
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: mediadb-meilisearch
+    restart: unless-stopped
+    profiles: ["search"]
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEDIADB_MEILISEARCH_KEY:-CHANGE_ME_MEILI_MASTER_KEY}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - ${MEDIADB_MEILI_DATA_DIR:-./data/meilisearch}:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7700/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - mediadb-net
+
+  app-blue:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  app-green:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

@@ -1,0 +1,123 @@
+name: mediadb
+
+x-mediadb-common: &mediadb-common
+  env_file:
+    - .env
+  environment:
+    TZ: Asia/Shanghai
+    MEDIADB_HOST: 0.0.0.0
+    MEDIADB_PORT: "8000"
+    MEDIADB_DATA_DIR: /app/data
+    MEDIADB_BACKUP_DIR: /app/backups
+    MEDIADB_PROJECT_ROOT: /app
+    MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
+  volumes:
+    - ${MEDIADB_DATA_DIR:-./data}:/app/data
+    - ${MEDIADB_BACKUP_DIR:-./data/backups}:/app/backups
+  restart: unless-stopped
+  networks:
+    - mediadb-net
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: mediadb-nginx
+    restart: unless-stopped
+    ports:
+      - "${MEDIADB_BIND_HOST:-0.0.0.0}:${MEDIADB_PORT:-5217}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/upstreams:/etc/nginx/upstreams:ro
+      - ${MEDIADB_DATA_DIR:-./data}/posters:/var/www/mediadb/posters:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - mediadb-net
+
+  app-blue:
+    <<: *mediadb-common
+    image: ${MEDIADB_BLUE_IMAGE:-mediadb-app:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MEDIADB_BUILD_COMMIT: ${MEDIADB_BUILD_COMMIT:-}
+        MEDIADB_RELEASE_TAG: ${MEDIADB_RELEASE_TAG:-}
+    container_name: mediadb-app-blue
+    environment:
+      TZ: Asia/Shanghai
+      MEDIADB_HOST: 0.0.0.0
+      MEDIADB_PORT: "8000"
+      MEDIADB_DATA_DIR: /app/data
+      MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_PROJECT_ROOT: /app
+      MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
+      MEDIADB_APP_ROLE: ${MEDIADB_BLUE_ROLE:-api}
+      MEDIADB_AUTO_MIGRATE: ${MEDIADB_BLUE_AUTO_MIGRATE:-false}
+      MEDIADB_SLOT_NAME: blue
+      MEDIADB_SLOT_RELEASE_TAG: ${MEDIADB_BLUE_RELEASE_TAG:-}
+      MEDIADB_SLOT_BUILD_COMMIT: ${MEDIADB_BLUE_BUILD_COMMIT:-}
+
+  app-green:
+    <<: *mediadb-common
+    image: ${MEDIADB_GREEN_IMAGE:-mediadb-app:latest}
+    container_name: mediadb-app-green
+    profiles: ["green"]
+    environment:
+      TZ: Asia/Shanghai
+      MEDIADB_HOST: 0.0.0.0
+      MEDIADB_PORT: "8000"
+      MEDIADB_DATA_DIR: /app/data
+      MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_PROJECT_ROOT: /app
+      MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
+      MEDIADB_APP_ROLE: ${MEDIADB_GREEN_ROLE:-candidate}
+      MEDIADB_AUTO_MIGRATE: "false"
+      MEDIADB_SLOT_NAME: green
+      MEDIADB_SLOT_RELEASE_TAG: ${MEDIADB_GREEN_RELEASE_TAG:-}
+      MEDIADB_SLOT_BUILD_COMMIT: ${MEDIADB_GREEN_BUILD_COMMIT:-}
+
+  worker:
+    <<: *mediadb-common
+    image: ${MEDIADB_WORKER_IMAGE:-mediadb-app:latest}
+    container_name: mediadb-worker
+    command: ["python", "-m", "app.worker_main", "--role", "worker", "--poll-interval", "3", "--drain-timeout", "30"]
+    stop_grace_period: 35s
+    environment:
+      TZ: Asia/Shanghai
+      MEDIADB_DATA_DIR: /app/data
+      MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_PROJECT_ROOT: /app
+      MEDIADB_APP_ROLE: worker
+      MEDIADB_AUTO_MIGRATE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import time, pathlib; t=int(pathlib.Path(\"/tmp/mediadb-worker.heartbeat\").read_text()); assert time.time()-t < 30'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  scheduler:
+    <<: *mediadb-common
+    image: ${MEDIADB_SCHEDULER_IMAGE:-mediadb-app:latest}
+    container_name: mediadb-scheduler
+    command: ["python", "-m", "app.worker_main", "--role", "scheduler"]
+    stop_grace_period: 20s
+    environment:
+      TZ: Asia/Shanghai
+      MEDIADB_DATA_DIR: /app/data
+      MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_PROJECT_ROOT: /app
+      MEDIADB_APP_ROLE: scheduler
+      MEDIADB_AUTO_MIGRATE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import time, pathlib; t=int(pathlib.Path(\"/tmp/mediadb-scheduler.heartbeat\").read_text()); assert time.time()-t < 40'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+networks:
+  mediadb-net:
+    driver: bridge
