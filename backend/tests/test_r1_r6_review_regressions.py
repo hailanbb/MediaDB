@@ -1005,7 +1005,9 @@ def test_r5_r6_infra_and_mediadb_sh_review_fixes():
     assert "ports:" not in compose.split("  app-green:", 1)[1]
     assert "--no-proxy-headers" in compose and "--no-access-log" in compose
     assert "MEDIADB_BLUE_RELEASE_TAG" in compose and "MEDIADB_GREEN_RELEASE_TAG" in compose
-    assert "MEDIADB_BACKUP_DIR:-./data/backups}:/app/backups" in compose
+    assert "MEDIADB_POSTER_DIR:-/mnt/nasvideo/MediaDB/posters}:/app/posters" in compose
+    assert "MEDIADB_LOG_DIR:-/mnt/nasvideo/MediaDB/logs}:/app/logs" in compose
+    assert "MEDIADB_BACKUP_DIR:-/mnt/nasvideo/MediaDB/backups}:/app/backups" in compose
     # R6 & 菜单修复：移除 your-org 伪默认、消除 /app/data/backups 硬编码、接入 verify-backup / diff-backup / cluster-health
     assert "https://github.com/your-org/mediadb.git" not in sh_text
     assert "/app/data/backups" not in sh_text
@@ -1207,3 +1209,125 @@ async def test_cross_process_dashboard_telemetry_and_emby_queue_dedup(review_env
     r_cancel = await client.post(f"/api/admin/imports/jobs/{j2['job_id']}/cancel", headers=headers)
     assert r_cancel.status_code == 200
     assert r_cancel.json()["cancelled_pending_items"] == 1 and r_cancel.json()["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_weekly_log_archiver_redaction_nas_poster_dir_and_adjudication_progress(
+    review_env,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """
+    回归：
+    1. 按周脱敏日志归档自动落盘到 YYYY-Www/<role>.log 与 warnings-errors-<role>.jsonl，敏感凭据（api_key/Bearer/PG密码/代理账密）全部脱敏，且自动清理过期周目录；
+    2. MEDIADB_POSTER_DIR 与 MEDIADB_LOG_DIR 可独立指向 NAS 共享路径，与本机 MEDIADB_DATA_DIR 解耦；
+    3. /api/admin/dashboard 返回全自动裁决与周期自愈实时进度（adjudication_healing）及本周日志归档标识。
+    """
+    from datetime import timedelta
+    import logging
+
+    from app.core.config import Settings
+    from app.core.log_archiver import (
+        WeeklyRoleFileHandler,
+        current_cst_week_key,
+        list_weekly_log_archives,
+        prune_expired_week_dirs,
+        write_weekly_diagnostic_summary,
+    )
+    from app.db.models import Season, Work, utcnow
+
+    # 1. 验证 MEDIADB_POSTER_DIR / MEDIADB_LOG_DIR 独立路径解析
+    nas_posters = tmp_path / "nas_mount" / "posters"
+    nas_logs = tmp_path / "nas_mount" / "logs"
+    local_data = tmp_path / "local_ssd_data"
+    s_nas = Settings(
+        data_dir=str(local_data),
+        poster_dir=str(nas_posters),
+        log_dir=str(nas_logs),
+        log_retention_weeks=4,
+    )
+    s_nas.ensure_dirs()
+    assert s_nas.posters_dir == nas_posters.resolve()
+    assert s_nas.logs_dir == nas_logs.resolve()
+    assert s_nas.resolved_data_dir == local_data.resolve()
+
+    # 2. 验证按周日志写入、敏感字段全脱敏、JSONL 告警流与过期周目录清理
+    old_week_dir = nas_logs / "2025-W01"
+    old_week_dir.mkdir(parents=True, exist_ok=True)
+    (old_week_dir / "worker.log").write_text("legacy week log\n", encoding="utf-8")
+
+    test_logger = logging.getLogger("mediadb.test_weekly_nas")
+    test_logger.setLevel(logging.INFO)
+    handler = WeeklyRoleFileHandler(logs_root=nas_logs, role_label="worker", retention_weeks=4)
+    test_logger.addHandler(handler)
+    try:
+        test_logger.info("Worker connected db=postgresql+asyncpg://mediadb:SuperSecretPg99@postgres:5432/mediadb")
+        test_logger.warning(
+            "Upstream failed url=https://api.themoviedb.org/3/tv/1?api_key=TMDB_SECRET_12345 "
+            "Authorization: Bearer JWT_SECRET_TOKEN_999 proxy=http://nasuser:NasPass888@192.168.66.1:7890"
+        )
+    finally:
+        test_logger.removeHandler(handler)
+        handler.close()
+
+    assert not old_week_dir.exists(), "超过保留周数的历史目录应自动清理"
+    wk = current_cst_week_key()
+    wk_dir = nas_logs / wk
+    log_text = (wk_dir / "worker.log").read_text(encoding="utf-8")
+    jsonl_text = (wk_dir / "warnings-errors-worker.jsonl").read_text(encoding="utf-8")
+    for secret_str in ("SuperSecretPg99", "TMDB_SECRET_12345", "JWT_SECRET_TOKEN_999", "NasPass888"):
+        assert secret_str not in log_text
+        assert secret_str not in jsonl_text
+    assert "***REDACTED***" in log_text and "***REDACTED***" in jsonl_text
+
+    diag_path = write_weekly_diagnostic_summary(
+        {"sample_note": "api_key=SHOULD_HIDE_777", "works": 1411},
+        logs_root=nas_logs,
+    )
+    assert diag_path is not None and diag_path.exists()
+    assert "SHOULD_HIDE_777" not in diag_path.read_text(encoding="utf-8")
+
+    listing = list_weekly_log_archives(nas_logs)
+    assert listing["current_week"] == wk
+    assert any(w["week"] == wk for w in listing["weeks"])
+    assert prune_expired_week_dirs(nas_logs, 4) == []
+
+    # 3. 验证 /api/admin/dashboard 中的 adjudication_healing 与 /api/admin/logs/weekly
+    client, _, _, _ = review_env
+    headers = await _login_admin(client)
+    now_utc = utcnow()
+    async with get_session_factory()() as db:
+        w_heal = Work(
+            media_type="tv",
+            tmdb_id=9088123,
+            category_group="tv",
+            sub_category="国产剧",
+            title="周期自愈进度验证剧",
+            needs_recheck=True,
+            next_check_at=now_utc - timedelta(minutes=10),
+            sync_status="partial",
+        )
+        db.add(w_heal)
+        await db.flush()
+        db.add_all(
+            [
+                Season(work_id=w_heal.id, season_number=1, total_episodes=24, adjudication_source="tmdb_douban_consensus"),
+                Season(work_id=w_heal.id, season_number=2, total_episodes=12, adjudication_source="mediaflow_pt_verified"),
+                Season(work_id=w_heal.id, season_number=3, total_episodes=16, adjudication_source="auto_priority_recheck"),
+            ]
+        )
+        await db.commit()
+
+    r_dash = await client.get("/api/admin/dashboard", headers=headers)
+    assert r_dash.status_code == 200
+    ah = r_dash.json()["adjudication_healing"]
+    assert ah["dual_consensus_seasons"] >= 1
+    assert ah["pt_verified_seasons"] >= 1
+    assert ah["pending_recheck_seasons"] >= 1
+    assert ah["recheck_works_total"] >= 1
+    assert ah["due_recheck_works"] >= 1
+    assert r_dash.json()["weekly_logs"]["current_week"] == wk
+
+    r_logs = await client.get("/api/admin/logs/weekly", headers=headers)
+    assert r_logs.status_code == 200
+    assert r_logs.json()["current_week"] == wk

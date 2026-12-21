@@ -16,7 +16,7 @@ from app.core.limiter import rate_circuit_manager
 from app.core.queue import task_queue
 from app.core.text_utils import today_cst
 from app.db.init_db import get_setting_value, set_setting_value
-from app.db.models import IngestJob, IngestJobItem, ServiceHeartbeat, SourceDailyUsage, utcnow
+from app.db.models import IngestJob, IngestJobItem, Season, ServiceHeartbeat, SourceDailyUsage, Work, utcnow
 from app.db.session import get_session_factory
 
 
@@ -482,8 +482,76 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
+    # 全自动裁决与周期自愈进度聚合（季级裁决分布 + 待复核作品到期态势 + 系统自愈重抓队列）
+    adj_rows = (
+        await session.execute(
+            select(Season.adjudication_source, func.count(Season.id))
+            .where(Season.season_number >= 1)
+            .group_by(Season.adjudication_source)
+        )
+    ).all()
+    dual_consensus_seasons = 0
+    pt_verified_seasons = 0
+    single_authority_seasons = 0
+    pending_recheck_seasons = 0
+    for adj_src, cnt in adj_rows:
+        c = int(cnt or 0)
+        key = str(adj_src or "")
+        if key == "tmdb_douban_consensus":
+            dual_consensus_seasons += c
+        elif key in ("mediaflow_pt_verified", "mediaflow_pt_tentative_lower_bound"):
+            pt_verified_seasons += c
+        elif key == "auto_priority_recheck":
+            pending_recheck_seasons += c
+        else:
+            single_authority_seasons += c
+
+    recheck_works_total = int(
+        await session.scalar(select(func.count(Work.id)).where(Work.needs_recheck.is_(True))) or 0
+    )
+    due_recheck_works = int(
+        await session.scalar(
+            select(func.count(Work.id)).where(
+                Work.needs_recheck.is_(True),
+                Work.next_check_at.is_not(None),
+                Work.next_check_at <= now,
+            )
+        )
+        or 0
+    )
+    next_recheck_dt = await session.scalar(
+        select(func.min(Work.next_check_at)).where(
+            Work.needs_recheck.is_(True),
+            Work.next_check_at.is_not(None),
+        )
+    )
+    sys_heal_rows = (
+        await session.execute(
+            select(IngestJobItem.status, func.count(IngestJobItem.id))
+            .join(IngestJob, IngestJob.id == IngestJobItem.job_id)
+            .where(IngestJob.job_kind == "system_enrich")
+            .group_by(IngestJobItem.status)
+        )
+    ).all()
+    sys_heal_counts = {str(st): int(cnt or 0) for st, cnt in sys_heal_rows}
+
+    adjudication_healing = {
+        "dual_consensus_seasons": dual_consensus_seasons,
+        "pt_verified_seasons": pt_verified_seasons,
+        "single_authority_seasons": single_authority_seasons,
+        "pending_recheck_seasons": pending_recheck_seasons,
+        "recheck_works_total": recheck_works_total,
+        "due_recheck_works": due_recheck_works,
+        "next_recheck_at": next_recheck_dt.isoformat() if next_recheck_dt else None,
+        "healing_pending": sys_heal_counts.get("pending", 0),
+        "healing_running": sys_heal_counts.get("claimed", 0),
+        "healing_completed": sys_heal_counts.get("succeeded", 0) + sys_heal_counts.get("partial", 0),
+        "healing_failed": sys_heal_counts.get("failed", 0),
+    }
+
     return {
         "sources_health": merged_sources,
         "queue": eff_q,
         "scheduler": eff_sched,
+        "adjudication_healing": adjudication_healing,
     }

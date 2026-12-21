@@ -8,12 +8,21 @@ x-mediadb-common: &mediadb-common
     MEDIADB_HOST: 0.0.0.0
     MEDIADB_PORT: "8000"
     MEDIADB_DATA_DIR: /app/data
+    MEDIADB_POSTER_DIR: /app/posters
     MEDIADB_BACKUP_DIR: /app/backups
+    MEDIADB_LOG_DIR: /app/logs
     MEDIADB_PROJECT_ROOT: /app
     MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
+  # 存储与日志挂载分工（PostgreSQL / Redis 数据卷在 docker-compose.prod.yml 中保持本机 ./data/ 下，避免远程 NAS 文件锁问题）：
+  # - /app/data    : 本机运行状态与元数据缓存（./data）
+  # - /app/posters : 海量作品主海报与演职员写真海报（默认挂载至 /mnt/nasvideo/MediaDB/posters）
+  # - /app/logs    : 按周脱敏系统日志与每周诊断报告（默认挂载至 /mnt/nasvideo/MediaDB/logs）
+  # - /app/backups : 数据库在线备份归档（默认挂载至 /mnt/nasvideo/MediaDB/backups）
   volumes:
     - ${MEDIADB_DATA_DIR:-./data}:/app/data
-    - ${MEDIADB_BACKUP_DIR:-./data/backups}:/app/backups
+    - ${MEDIADB_POSTER_DIR:-/mnt/nasvideo/MediaDB/posters}:/app/posters
+    - ${MEDIADB_LOG_DIR:-/mnt/nasvideo/MediaDB/logs}:/app/logs
+    - ${MEDIADB_BACKUP_DIR:-/mnt/nasvideo/MediaDB/backups}:/app/backups
   restart: unless-stopped
   networks:
     - mediadb-net
@@ -37,7 +46,9 @@ services:
       MEDIADB_HOST: 0.0.0.0
       MEDIADB_PORT: "8000"
       MEDIADB_DATA_DIR: /app/data
+      MEDIADB_POSTER_DIR: /app/posters
       MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_LOG_DIR: /app/logs
       MEDIADB_PROJECT_ROOT: /app
       MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
       MEDIADB_APP_ROLE: ${MEDIADB_BLUE_ROLE:-api}
@@ -56,7 +67,9 @@ services:
       MEDIADB_HOST: 0.0.0.0
       MEDIADB_PORT: "8000"
       MEDIADB_DATA_DIR: /app/data
+      MEDIADB_POSTER_DIR: /app/posters
       MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_LOG_DIR: /app/logs
       MEDIADB_PROJECT_ROOT: /app
       MEDIADB_FRONTEND_DIST_DIR: /app/frontend/dist
       MEDIADB_APP_ROLE: ${MEDIADB_GREEN_ROLE:-candidate}
@@ -74,7 +87,9 @@ services:
     environment:
       TZ: Asia/Shanghai
       MEDIADB_DATA_DIR: /app/data
+      MEDIADB_POSTER_DIR: /app/posters
       MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_LOG_DIR: /app/logs
       MEDIADB_PROJECT_ROOT: /app
       MEDIADB_APP_ROLE: worker
       MEDIADB_AUTO_MIGRATE: "false"
@@ -93,7 +108,9 @@ services:
     environment:
       TZ: Asia/Shanghai
       MEDIADB_DATA_DIR: /app/data
+      MEDIADB_POSTER_DIR: /app/posters
       MEDIADB_BACKUP_DIR: /app/backups
+      MEDIADB_LOG_DIR: /app/logs
       MEDIADB_PROJECT_ROOT: /app
       MEDIADB_APP_ROLE: scheduler
       MEDIADB_AUTO_MIGRATE: "false"

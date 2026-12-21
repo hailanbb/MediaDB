@@ -56,7 +56,10 @@ class Settings(BaseSettings):
     meilisearch_key: str = ""
 
     data_dir: str = "./data"
-    backup_dir: str = ""  # 可选独立备份挂载路径（如 /app/backups），为空时默认使用 data_dir/backups
+    poster_dir: str = ""  # 可选独立海量海报挂载路径（如 /app/posters -> /mnt/nasvideo/MediaDB/posters），为空时默认 data_dir/posters
+    backup_dir: str = ""  # 可选独立备份挂载路径（如 /app/backups -> /mnt/nasvideo/MediaDB/backups），为空时默认 data_dir/backups
+    log_dir: str = ""  # 可选独立按周日志归档路径（如 /app/logs -> /mnt/nasvideo/MediaDB/logs），为空时默认 data_dir/logs
+    log_retention_weeks: int = 12  # 按周日志归档保留周数（默认 12 周 ≈ 3 个月）
     frontend_dist_dir: str = ""  # 可选显式前端静态目录，wheel 安装后默认从 PROJECT_ROOT/frontend/dist 定位
     build_manifest_path: str = ""  # 镜像只读构建清单（防止共享 .env 覆盖槽位真实构建身份）
 
@@ -111,6 +114,12 @@ class Settings(BaseSettings):
 
     @property
     def posters_dir(self) -> Path:
+        raw = (self.poster_dir or "").strip()
+        if raw:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (PROJECT_ROOT / p).resolve()
+            return p
         return self.resolved_data_dir / "posters"
 
     @property
@@ -122,6 +131,16 @@ class Settings(BaseSettings):
                 p = (PROJECT_ROOT / p).resolve()
             return p
         return self.resolved_data_dir / "backups"
+
+    @property
+    def logs_dir(self) -> Path:
+        raw = (self.log_dir or "").strip()
+        if raw:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = (PROJECT_ROOT / p).resolve()
+            return p
+        return self.resolved_data_dir / "logs"
 
     @property
     def resolved_frontend_dist_dir(self) -> Path:
@@ -230,6 +249,7 @@ class Settings(BaseSettings):
         self.resolved_data_dir.mkdir(parents=True, exist_ok=True)
         self.posters_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache

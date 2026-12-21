@@ -2,6 +2,13 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.3] - 2026-12-21
+
+### Added
+- **按周脱敏系统日志与每周诊断快照（`MEDIADB_LOG_DIR`）**：支持独立挂载 `/mnt/nasvideo/MediaDB/logs`，按北京时间 ISO 周自动归档 `YYYY-Www/api.log`、`worker.log`、`scheduler.log`、`warnings-errors-<role>.jsonl` 与 `weekly-diagnostic-summary.json`；落盘前自动脱敏所有 API Key、Token、密码、数据库与代理凭据，默认保留最近 12 周并自动清理过期周目录。
+- **海量海报目录独立挂载（`MEDIADB_POSTER_DIR`）**：支持将 PostgreSQL/Redis 运行数据保留在本机磁盘（`MEDIADB_DATA_DIR=./data`），而将海量海报、备份与按周日志分别独立挂载至远程 SMB/NFS NAS（`/mnt/nasvideo/MediaDB/{posters,backups,logs}`），且不在 `mediadb.sh` 菜单内置停写迁移流程。
+- **全自动裁决与周期自愈实时进度**：在「平台运行总览 -> 数据处理进度、异步采集队列与定时巡检」卡片中新增季级智能裁决分布（双源一致直通 / MediaFlow PT 印证 / 单权威源 / 分歧暂定待复核）、待周期自愈作品数、已到期待派发数、自愈重抓队列执行中/排队中/累计完成次数与下次最近复核时间。
+
 ## [v1.2.2] - 2026-12-21
 
 ### Fixed
@@ -12,7 +19,6 @@ All notable changes to MediaDB are documented in this file.
 ### Added
 - 左上角 `MediaDB` 品牌栏及登录卡片增加当前运行版本号徽标（动态同步 `/health` 版本）。
 - 「平台运行总览」增加实时数据处理总进度条、待处理去重作品数、正在抓取数及 8 秒自动轮询；「批量导入与同步」增加百分比进度条、5 秒自动轮询、**一键清理跨任务重复排队项**与单任务取消剩余排队按钮。
-- `mediadb.sh` 默认数据与备份目录更新为 `/mnt/nasvideo/MediaDB/data` 与 `/mnt/nasvideo/MediaDB/backups`，并在菜单 `3 -> 5` 新增一键安全停写迁移现有数据/海报/备份目录流程（含 SMB/NFS 网络文件系统风险预检与失败自动回滚）。
 
 ## [v1.2.1] - 2026-12-21
 

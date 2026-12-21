@@ -6,7 +6,7 @@ import mimetypes
 import time
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +18,7 @@ from app.api.v1 import router as v1_router
 from app.core.cache import cache
 from app.core.cluster_state import read_cluster_health, upsert_service_heartbeat
 from app.core.config import get_settings
+from app.core.log_archiver import redact_sensitive_text, setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import CURRENT_SCHEMA_VERSION, init_database
@@ -33,6 +34,14 @@ logger = logging.getLogger("mediadb")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
+    week_log_dir = setup_weekly_file_logging(settings.normalized_app_role)
+    logger.info(
+        "MediaDB v%s starting (role=%s, slot=%s, week_log_dir=%s)",
+        APP_VERSION,
+        settings.normalized_app_role,
+        settings.slot_name or "-",
+        week_log_dir,
+    )
     for warn in settings.production_security_warnings():
         logger.warning("[MediaDB 安全提示] %s", warn)
     is_candidate = settings.normalized_app_role == "candidate"
@@ -61,6 +70,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        logger.info("MediaDB v%s stopping (role=%s)", APP_VERSION, settings.normalized_app_role)
         await patrol_scheduler.stop()
         await task_queue.stop()
         await usage_buffer.stop_auto_flush()
@@ -89,6 +99,32 @@ app.add_middleware(
 
 app.include_router(v1_router)
 app.include_router(admin_router)
+
+
+@app.middleware("http")
+async def weekly_audit_log_middleware(request: Request, call_next):
+    """记录 HTTP 异常响应（>=400）与慢请求（>=1500ms）到按周脱敏日志，方便后续排障分析"""
+    t0 = time.perf_counter()
+    path = request.url.path
+    raw_target = f"{path}?{request.url.query}" if request.url.query else path
+    safe_target = redact_sensitive_text(raw_target)
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        logger.exception("HTTP 500 unhandled exception: %s %s (%.1fms)", request.method, safe_target, elapsed_ms)
+        raise
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    status_code = response.status_code
+    is_routine_unauth_probe = status_code == 401 and path == "/api/admin/auth/me"
+    if status_code >= 500:
+        logger.error("HTTP %d: %s %s (%.1fms)", status_code, request.method, safe_target, elapsed_ms)
+    elif status_code >= 400 and not is_routine_unauth_probe:
+        logger.warning("HTTP %d: %s %s (%.1fms)", status_code, request.method, safe_target, elapsed_ms)
+    elif elapsed_ms >= 1500.0 and not path.startswith("/posters/"):
+        logger.warning("HTTP slow request %d: %s %s (%.1fms)", status_code, request.method, safe_target, elapsed_ms)
+    return response
 
 
 @app.get("/health", tags=["Health"])

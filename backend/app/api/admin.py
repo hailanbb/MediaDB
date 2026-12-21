@@ -14,6 +14,7 @@ from app.core.cache import cache
 from app.core.cluster_state import build_aggregated_runtime_telemetry, record_circuit_reset_signal
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
+from app.core.log_archiver import current_cst_week_key, list_weekly_log_archives
 from app.core.queue import TaskPriority, task_queue
 from app.core.security import (
     create_access_token,
@@ -302,6 +303,11 @@ async def get_dashboard(
         "sources_health": telemetry["sources_health"],
         "queue": telemetry["queue"],
         "scheduler": telemetry["scheduler"],
+        "adjudication_healing": telemetry["adjudication_healing"],
+        "weekly_logs": {
+            "logs_root": str(get_settings().logs_dir),
+            "current_week": current_cst_week_key(),
+        },
         "cache": cache.stats(),
         "storage": get_storage_stats(),
     }
@@ -1708,6 +1714,12 @@ async def admin_reset_circuit(
 @router.post("/scheduler/run-now")
 async def admin_run_scheduler_now(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
     return await patrol_scheduler.run_once(include_trending=False)
+
+
+@router.get("/logs/weekly")
+async def admin_list_weekly_logs(_admin: AdminUser = Depends(require_admin)) -> dict[str, Any]:
+    """查询按周归档的脱敏系统日志与每周诊断快照清单"""
+    return list_weekly_log_archives()
 
 
 @router.get("/api-keys")

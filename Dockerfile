@@ -26,7 +26,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MEDIADB_HOST=0.0.0.0 \
     MEDIADB_PORT=8000 \
     MEDIADB_DATA_DIR=/app/data \
+    MEDIADB_POSTER_DIR=/app/posters \
     MEDIADB_BACKUP_DIR=/app/backups \
+    MEDIADB_LOG_DIR=/app/logs \
     MEDIADB_BUILD_COMMIT=${MEDIADB_BUILD_COMMIT} \
     MEDIADB_RELEASE_TAG=${MEDIADB_RELEASE_TAG}
 
@@ -48,7 +50,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && python -c "import app, json, os, pathlib; pathlib.Path('/app/build-manifest.json').write_text(json.dumps({'version': app.APP_VERSION, 'release_tag': os.environ.get('MEDIADB_RELEASE_TAG', ''), 'build_commit': os.environ.get('MEDIADB_BUILD_COMMIT', ''), 'built_at': '${MEDIADB_BUILD_TIME}'}, ensure_ascii=False, indent=2), encoding='utf-8')" \
     && chmod 444 /app/build-manifest.json \
     && rm -rf /app/backend /app/pyproject.toml \
-    && mkdir -p /app/data/posters /app/data/backups /app/backups
+    && mkdir -p /app/data/posters /app/data/backups /app/posters /app/backups /app/logs
 
 EXPOSE 8000
 

@@ -10,6 +10,7 @@ import time
 from app.core.cluster_state import apply_pending_circuit_resets, upsert_service_heartbeat
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
+from app.core.log_archiver import setup_weekly_file_logging
 from app.core.queue import task_queue
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import init_database
@@ -37,6 +38,7 @@ async def _wait_inflight_drain(timeout_sec: float = 30.0) -> None:
 
 
 async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.0) -> None:
+    setup_weekly_file_logging("worker")
     settings = get_settings()
     hb_path = Path("/tmp/mediadb-worker.heartbeat")
     stop_event = asyncio.Event()
@@ -122,6 +124,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
 
 
 async def run_scheduler_role() -> None:
+    setup_weekly_file_logging("scheduler")
     hb_path = Path("/tmp/mediadb-scheduler.heartbeat")
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

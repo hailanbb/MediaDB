@@ -260,9 +260,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div
+        v-if="data.adjudication_healing"
+        style="background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; font-size: 13px;"
+      >
+        <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+          <strong>全自动裁决与周期自愈实时进度</strong>
+          <span class="muted">
+            下次最近自愈复核：{{ formatDateTimeCST(data.adjudication_healing.next_recheck_at) || '当前无待复核计划' }}
+          </span>
+        </div>
+        <div class="row" style="gap: 16px; margin-bottom: 4px;">
+          <span>双源一致直通：<strong>{{ data.adjudication_healing.dual_consensus_seasons }}</strong> 季</span>
+          <span>MediaFlow PT 印证：<strong>{{ data.adjudication_healing.pt_verified_seasons }}</strong> 季</span>
+          <span>单权威源采纳：<strong>{{ data.adjudication_healing.single_authority_seasons }}</strong> 季</span>
+          <span>分歧暂定待复核：<strong>{{ data.adjudication_healing.pending_recheck_seasons }}</strong> 季</span>
+        </div>
+        <div class="muted">
+          待周期自愈作品：<strong>{{ data.adjudication_healing.recheck_works_total }}</strong> 部
+          （已到期待巡检派发 <strong>{{ data.adjudication_healing.due_recheck_works }}</strong> 部
+          · 自愈队列执行中 <strong>{{ data.adjudication_healing.healing_running }}</strong> / 排队中 <strong>{{ data.adjudication_healing.healing_pending }}</strong>
+          · 累计已完成自愈/追更重抓 <strong>{{ data.adjudication_healing.healing_completed }}</strong> 次）
+        </div>
+      </div>
+
       <div class="muted">
         缓存后端：{{ data.cache.backend }}（条目 {{ data.cache.entries }}，命中 {{ data.cache.hits }} / 未命中 {{ data.cache.misses }}）
         · 上次自动巡检：{{ formatDateTimeCST(data.scheduler.last_patrol_at) || '等待首次调度' }}
+        <template v-if="data.weekly_logs?.current_week">
+          · 本周系统日志归档：<code class="mono">{{ data.weekly_logs.current_week }}</code>
+        </template>
       </div>
     </div>
 

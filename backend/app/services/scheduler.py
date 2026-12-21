@@ -10,9 +10,10 @@ from typing import Any
 from sqlalchemy import case, func, select, text
 
 from app.core.cache import cache
-from app.core.cluster_state import get_shared_source_daily_usage, upsert_service_heartbeat
+from app.core.cluster_state import build_aggregated_runtime_telemetry, get_shared_source_daily_usage, upsert_service_heartbeat
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
+from app.core.log_archiver import write_weekly_diagnostic_summary
 from app.core.queue import TaskPriority, task_queue
 from app.core.text_utils import today_cst
 from app.core.usage_buffer import usage_buffer
@@ -519,6 +520,38 @@ class PatrolScheduler:
                 pass
 
         self._last_patrol_at = now.isoformat()
+        logger.info(
+            "Patrol cycle finished: dispatched=%d, airtime_refreshed=%d, airtime_changed=%d, oldest_overdue=%ds",
+            dispatched,
+            airtime_refreshed,
+            airtime_changed,
+            self._oldest_overdue_seconds,
+        )
+        try:
+            async with get_session_factory()() as diag_session:
+                tele = await build_aggregated_runtime_telemetry(
+                    diag_session,
+                    ALLOWED_SOURCES,
+                    local_scheduler_status=self.status(),
+                )
+            write_weekly_diagnostic_summary(
+                {
+                    "last_patrol_result": {
+                        "dispatched": dispatched,
+                        "airtime_refreshed": airtime_refreshed,
+                        "airtime_changed": airtime_changed,
+                        "oldest_overdue_seconds": self._oldest_overdue_seconds,
+                        "budget_exhausted_sources": list(exhausted_sources),
+                    },
+                    "adjudication_healing": tele["adjudication_healing"],
+                    "queue": tele["queue"],
+                    "sources_health": tele["sources_health"],
+                    "scheduler": tele["scheduler"],
+                }
+            )
+        except Exception as diag_exc:
+            logger.warning("Failed to refresh weekly diagnostic summary: %s", diag_exc)
+
         return {
             "dispatched": dispatched,
             "airtime_refreshed": airtime_refreshed,
