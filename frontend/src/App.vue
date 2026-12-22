@@ -7,7 +7,7 @@ import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
-const appVersion = ref('1.2.6')
+const appVersion = ref('1.2.7')
 const docsEnabled = ref<boolean | null>(null)
 const healthLoadFailed = ref(false)
 const username = ref('admin')
@@ -111,8 +111,11 @@ onMounted(() => {
 
   <div v-if="!loggedIn" class="login-page">
     <form class="login-card" @submit.prevent="handleLogin">
-      <div class="row" style="justify-content: space-between; margin-bottom: 4px;">
-        <h1 style="margin: 0; font-size: 22px;">MediaDB 媒体资料平台</h1>
+      <div class="login-brand-row">
+        <div class="login-brand-head">
+          <img class="login-brand-logo" src="/favicon.svg" alt="" width="30" height="30" decoding="async" aria-hidden="true" />
+          <h1 style="margin: 0; font-size: 20px;">MediaDB 媒体资料平台</h1>
+        </div>
         <span class="badge badge-info mono">v{{ appVersion }}</span>
       </div>
       <p class="muted" style="margin: 0 0 20px;">电影 · 电视剧 · 动漫剧 全自动权威数据中台</p>
@@ -153,6 +156,7 @@ onMounted(() => {
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-title-row">
+          <img class="brand-logo" src="/favicon.svg" alt="" width="26" height="26" decoding="async" aria-hidden="true" />
           <h1>MediaDB</h1>
           <span class="brand-version mono">v{{ appVersion }}</span>
         </div>

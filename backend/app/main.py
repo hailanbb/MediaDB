@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import mimetypes
+from pathlib import Path
 import time
 from typing import Any
 
@@ -18,7 +19,7 @@ from app.api.admin import router as admin_router
 from app.api.v1 import router as v1_router
 from app.core.cache import cache
 from app.core.cluster_state import read_cluster_health, upsert_service_heartbeat
-from app.core.config import get_settings
+from app.core.config import PROJECT_ROOT, get_settings
 from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import flush_weekly_logs, redact_sensitive_text, setup_weekly_file_logging
 from app.core.queue import task_queue
@@ -313,18 +314,92 @@ async def serve_local_poster(rel_path: str) -> FileResponse:
 
 # 挂载构建好的 Vue 3 管理控制台（SPA History Fallback，兼容源码目录与 wheel 安装定位）
 FRONTEND_DIST = _boot_settings.resolved_frontend_dist_dir
+FRONTEND_PUBLIC_FALLBACK = PROJECT_ROOT / "frontend" / "public"
 if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="frontend-assets")
 
+# 公开品牌图标与 Web Manifest 路由映射（无鉴权、兼容 GET/HEAD、带准确 MIME 与 CORS，便于第三方导航站/工具直接通过网页链接抓取）
+_BRAND_PUBLIC_ASSETS: dict[str, tuple[str, str]] = {
+    "favicon.ico": ("favicon.ico", "image/x-icon"),
+    "favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "favicon-16x16.png": ("favicon-16x16.png", "image/png"),
+    "favicon-32x32.png": ("favicon-32x32.png", "image/png"),
+    "apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+    "apple-touch-icon-precomposed.png": ("apple-touch-icon.png", "image/png"),
+    "icon-192.png": ("icon-192.png", "image/png"),
+    "icon-512.png": ("icon-512.png", "image/png"),
+    "icon-512-maskable.png": ("icon-512-maskable.png", "image/png"),
+    "logo.svg": ("favicon.svg", "image/svg+xml"),
+    "icon.svg": ("favicon.svg", "image/svg+xml"),
+    "logo.png": ("icon-512.png", "image/png"),
+    "icon.png": ("icon-512.png", "image/png"),
+    "site.webmanifest": ("site.webmanifest", "application/manifest+json"),
+    "manifest.json": ("site.webmanifest", "application/manifest+json"),
+}
+_STATIC_NON_HTML_EXTS = (
+    ".ico",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".svg",
+    ".webmanifest",
+    ".json",
+    ".xml",
+    ".txt",
+    ".js",
+    ".css",
+    ".map",
+)
 
-@app.get("/{full_path:path}", include_in_schema=False)
+
+def _resolve_brand_asset(rel_path: str) -> tuple[Path, str] | None:
+    clean = rel_path.lstrip("/")
+    if not clean or "/" in clean:
+        return None
+    lowered = clean.lower()
+    mapped = _BRAND_PUBLIC_ASSETS.get(lowered)
+    if mapped is None and lowered.startswith("apple-touch-icon") and lowered.endswith(".png"):
+        mapped = ("apple-touch-icon.png", "image/png")
+    if mapped is None:
+        return None
+
+    filename, media_type = mapped
+    for base_dir in (FRONTEND_DIST, FRONTEND_PUBLIC_FALLBACK):
+        candidate = base_dir / filename
+        if candidate.exists() and candidate.is_file():
+            return candidate, media_type
+    return None
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 async def serve_spa(full_path: str):
     if full_path.startswith(("api/", "posters/", "tmdb/", "img/", "docs", "redoc", "openapi.json")):
         raise HTTPException(status_code=404, detail="Not Found")
 
-    candidate = FRONTEND_DIST / full_path
-    if full_path and candidate.exists() and candidate.is_file():
-        return FileResponse(candidate)
+    brand_asset = _resolve_brand_asset(full_path)
+    if brand_asset is not None:
+        asset_path, media_type = brand_asset
+        return FileResponse(
+            path=asset_path,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    if full_path:
+        try:
+            dist_root = FRONTEND_DIST.resolve()
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.exists() and candidate.is_file():
+                return FileResponse(candidate)
+        except OSError:
+            pass
+        if full_path.lower().endswith(_STATIC_NON_HTML_EXTS):
+            raise HTTPException(status_code=404, detail="Not Found")
 
     index_file = FRONTEND_DIST / "index.html"
     if index_file.exists():

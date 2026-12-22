@@ -125,4 +125,35 @@ assert.ok(settingsVue.includes('step="0.05"') && settingsVue.includes('targeted_
 assert.ok(settingsVue.includes('exit_mode') && !settingsVue.includes('res.proxy'), 'SettingsTab 连通测试反馈仅展示脱敏 exit_mode，不得渲染原始代理地址')
 assert.ok(dashVue.includes('net_healing_today') && dashVue.includes('risk_block_count') && dashVue.includes('p95_latency_ms_5m') && dashVue.includes('silentRefreshing'), 'DashboardTab 必须展示今日净消化指标、独立风控拦截、P95 延迟与防重叠刷新')
 
+// 9. 验证系统图标多规格资产、index.html 第三方抓取标签及主页 MediaDB 左侧图标展示
+const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8')
+for (const asset of [
+  'favicon.svg',
+  'favicon.ico',
+  'favicon-16x16.png',
+  'favicon-32x32.png',
+  'apple-touch-icon.png',
+  'icon-192.png',
+  'icon-512.png',
+  'icon-512-maskable.png',
+  'site.webmanifest',
+]) {
+  assert.ok(fs.existsSync(path.join(root, 'public', asset)), `frontend/public 缺少系统图标资产: ${asset}`)
+}
+for (const tag of [
+  'href="/favicon.ico"',
+  'href="/favicon.svg"',
+  'href="/favicon-32x32.png"',
+  'href="/icon-192.png"',
+  'href="/apple-touch-icon.png"',
+  'href="/site.webmanifest"',
+  'content="/icon-512.png"',
+]) {
+  assert.ok(indexHtml.includes(tag), `index.html 缺少标准图标声明: ${tag}`)
+}
+const brandLogoIdx = appVue.indexOf('class="brand-logo"')
+const brandH1Idx = appVue.indexOf('<h1>MediaDB</h1>')
+assert.ok(brandLogoIdx > 0 && brandH1Idx > brandLogoIdx, 'App.vue 主页侧边栏图标必须显示在 MediaDB 左侧')
+assert.ok(appVue.includes('class="login-brand-logo"') && appVue.includes('src="/favicon.svg"'), 'App.vue 登录页也应复用系统图标 /favicon.svg')
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

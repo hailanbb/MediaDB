@@ -965,3 +965,72 @@ async def test_v126_settings_partial_merge_validation_and_revision_lock(v126_env
         json={"expected_revision": rev0, "source_config": {"rate_per_sec": 1.0}},
     )
     assert r_conflict.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# 13. 系统公开图标、Web Manifest 与第三方通过网页链接自动抓取兼容性验证
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_v126_public_system_icons_and_manifest_discovery(v126_env):
+    client, _ = v126_env
+
+    # 13.1 全部常用图标路径与别名无需登录鉴权即可 GET/HEAD 获取，且具备准确 MIME 与 CORS
+    expected_assets = [
+        ("/favicon.ico", "image/x-icon", b"\x00\x00\x01\x00"),
+        ("/favicon.svg", "image/svg+xml", b"<svg"),
+        ("/favicon-16x16.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/favicon-32x32.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/apple-touch-icon.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/apple-touch-icon-precomposed.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/apple-touch-icon-120x120.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/icon-192.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/icon-512.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/icon-512-maskable.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/logo.svg", "image/svg+xml", b"<svg"),
+        ("/icon.svg", "image/svg+xml", b"<svg"),
+        ("/logo.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ("/icon.png", "image/png", b"\x89PNG\r\n\x1a\n"),
+    ]
+    for path, mime_prefix, magic in expected_assets:
+        r_get = await client.get(path)
+        assert r_get.status_code == 200, f"GET {path} 失败: {r_get.status_code}"
+        assert r_get.headers.get("content-type", "").startswith(mime_prefix), f"{path} MIME 错误: {r_get.headers.get('content-type')}"
+        assert r_get.headers.get("access-control-allow-origin") == "*"
+        assert "public" in (r_get.headers.get("cache-control") or "")
+        assert r_get.content.startswith(magic), f"{path} 文件头签名异常"
+
+        r_head = await client.head(path)
+        assert r_head.status_code == 200, f"HEAD {path} 必须返回 200 供第三方探测"
+        assert r_head.headers.get("content-type", "").startswith(mime_prefix)
+
+    # 13.2 site.webmanifest 与 manifest.json 均返回合法 JSON 与多规格图标声明
+    for m_path in ("/site.webmanifest", "/manifest.json"):
+        r_m = await client.get(m_path)
+        assert r_m.status_code == 200
+        assert "application/manifest+json" in (r_m.headers.get("content-type") or "")
+        assert r_m.headers.get("access-control-allow-origin") == "*"
+        manifest = r_m.json()
+        assert manifest.get("short_name") == "MediaDB"
+        srcs = {it.get("src") for it in manifest.get("icons", [])}
+        assert {"/favicon.svg", "/icon-192.png", "/icon-512.png", "/icon-512-maskable.png"}.issubset(srcs)
+
+    # 13.3 未知图片/图标后缀必须返回 404，绝不能回退到 index.html 误导第三方图标抓取器
+    for missing in ("/nonexistent-icon.png", "/unknown.ico", "/missing.svg"):
+        r_404 = await client.get(missing)
+        assert r_404.status_code == 404, f"{missing} 应返回 404 而非回退 HTML"
+
+    # 13.4 首页 HTML (GET/HEAD) 无鉴权可访问，包含完整图标标签供网页抓取工具自动发现
+    r_home_head = await client.head("/")
+    assert r_home_head.status_code == 200
+    r_home = await client.get("/")
+    assert r_home.status_code == 200
+    if "text/html" in (r_home.headers.get("content-type") or ""):
+        html = r_home.text
+        for marker in (
+            'href="/favicon.ico"',
+            'href="/favicon.svg"',
+            'href="/apple-touch-icon.png"',
+            'href="/site.webmanifest"',
+            'content="/icon-512.png"',
+        ):
+            assert marker in html, f"首页 HTML 缺少 {marker}"

@@ -2,6 +2,13 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.7] - 2026-12-22
+
+### Added
+- **MediaDB 品牌系统图标与多规格 Web 图标资产**：设计「银幕播放核心 × 四源胶片齿孔 × 阶梯数据基座」深蓝渐变圆角徽标，提供矢量 `favicon.svg`、多尺寸 `favicon.ico`（16/32/48/64）、标准 PNG（16/32/192/512）、全出血 `apple-touch-icon.png`（180×180）与 `icon-512-maskable.png` 及 `site.webmanifest`。
+- **主页左侧与登录页品牌展示**：主页左侧栏 `MediaDB` 标题左侧与登录卡片标题左侧统一展示系统图标。
+- **第三方工具网页链接自动抓取支持**：在 `index.html` 补齐标准 `icon`、`apple-touch-icon`、`manifest`、`theme-color` 与 `og:image` 标签；后端免鉴权开放常用图标与清单路径（含 `/apple-touch-icon-precomposed.png`、`/apple-touch-icon-*.png`、`/logo.svg`、`/logo.png`、`/icon.png`、`/manifest.json` 等别名），全面支持 `GET`/`HEAD`、准确 MIME、`Cache-Control` 与 `Access-Control-Allow-Origin: *`，并对未知图标/静态后缀严格返回 `404` 避免回退 HTML 误导第三方抓取器。
+
 ## [v1.2.6] - 2026-12-22
 
 ### Fixed

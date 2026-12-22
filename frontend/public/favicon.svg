@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="MediaDB">
+  <defs>
+    <linearGradient id="bgGrad" x1="40" y1="16" x2="480" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1224" />
+      <stop offset="52%" stop-color="#152b66" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </linearGradient>
+    <radialGradient id="topGlow" cx="396" cy="84" r="296" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.36" />
+      <stop offset="55%" stop-color="#2563eb" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#0b1224" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="rimGrad" x1="28" y1="16" x2="484" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#93c5fd" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.26" />
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="256" y1="88" x2="256" y2="306" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#dbeafe" />
+    </linearGradient>
+    <linearGradient id="playGrad" x1="214" y1="142" x2="316" y2="254" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3a8a" />
+      <stop offset="55%" stop-color="#1d4ed8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+    <linearGradient id="bar1Grad" x1="120" y1="344" x2="392" y2="344" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#60a5fa" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="bar2Grad" x1="160" y1="400" x2="352" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.74" />
+      <stop offset="50%" stop-color="#bae6fd" stop-opacity="0.86" />
+      <stop offset="100%" stop-color="#7dd3fc" stop-opacity="0.74" />
+    </linearGradient>
+    <filter id="cardShadow" x="56" y="64" width="400" height="284" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#020617" flood-opacity="0.38" />
+    </filter>
+  </defs>
+
+  <!-- Rounded-square backdrop -->
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#bgGrad)" />
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="url(#topGlow)" />
+  <rect x="10" y="10" width="492" height="492" rx="110" fill="none" stroke="url(#rimGrad)" stroke-width="4" />
+
+  <!-- Upper Cinema Media Frame -->
+  <g filter="url(#cardShadow)">
+    <rect x="90" y="92" width="332" height="212" rx="42" fill="url(#screenGrad)" />
+    <!-- Four film-sprocket / four-source markers -->
+    <rect x="118" y="138" width="16" height="30" rx="8" fill="#93c5fd" fill-opacity="0.80" />
+    <rect x="118" y="228" width="16" height="30" rx="8" fill="#93c5fd" fill-opacity="0.80" />
+    <rect x="378" y="138" width="16" height="30" rx="8" fill="#93c5fd" fill-opacity="0.80" />
+    <rect x="378" y="228" width="16" height="30" rx="8" fill="#93c5fd" fill-opacity="0.80" />
+    <!-- Optically centered Play prism -->
+    <path
+      d="M224 148.5C224 140.2 233.1 135.1 240.2 139.4L306.8 188.6C313.5 193.0 313.5 203.0 306.8 207.4L240.2 256.6C233.1 260.9 224 255.8 224 247.5V148.5Z"
+      fill="url(#playGrad)"
+    />
+  </g>
+
+  <!-- Lower Authoritative Database Strata -->
+  <rect x="120" y="328" width="272" height="38" rx="19" fill="url(#bar1Grad)" />
+  <rect x="160" y="384" width="192" height="34" rx="17" fill="url(#bar2Grad)" />
+</svg>
