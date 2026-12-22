@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { apiFetch, formatDateTimeCST } from '../api'
+import { apiDownloadFile, apiFetch, formatDateTimeCST } from '../api'
 
 const props = defineProps<{
   docsEnabled?: boolean | null
@@ -23,6 +23,7 @@ const silentRefreshing = ref(false)
 const busyAction = ref('')
 const apiGuideDialogRef = ref<HTMLDialogElement | null>(null)
 const copiedSnippetKey = ref('')
+const downloadingApiDoc = ref<'' | 'markdown' | 'proto'>('')
 let pollTimer: number | undefined
 let pollTick = 0
 
@@ -102,6 +103,20 @@ function onApiGuideBackdropClick(ev: MouseEvent) {
 function goApiKeySettings() {
   closeApiGuideDialog()
   emit('navigate', 'settings')
+}
+
+async function downloadApiDoc(format: 'markdown' | 'proto') {
+  downloadingApiDoc.value = format
+  const filename = format === 'markdown' ? 'mediadb-api-v1.md' : 'mediadb_v1.proto'
+  const query = `?base_url=${encodeURIComponent(siteOrigin.value)}`
+  try {
+    await apiDownloadFile(`/api/admin/api-docs/${format}${query}`, filename)
+    emit('notify', `已下载 ${filename}`)
+  } catch (e: any) {
+    emit('notify', e.message || `下载 ${filename} 失败`, 'error')
+  } finally {
+    downloadingApiDoc.value = ''
+  }
 }
 
 async function copyCurlSnippet(key: string, text: string) {
@@ -633,7 +648,23 @@ onBeforeUnmount(() => {
               面向 MediaFlow、MoviePilot、Emby 插件及自动化脚本的高并发只读聚合与增量同步契约
             </div>
           </div>
-          <div class="row" style="gap: 8px;">
+          <div class="row" style="gap: 8px; flex-wrap: wrap;">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="downloadingApiDoc !== ''"
+              @click="downloadApiDoc('markdown')"
+            >
+              {{ downloadingApiDoc === 'markdown' ? '导出 MD 中...' : '下载 MD' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="downloadingApiDoc !== ''"
+              @click="downloadApiDoc('proto')"
+            >
+              {{ downloadingApiDoc === 'proto' ? '导出 Proto 中...' : '下载 Proto 定义' }}
+            </button>
             <button type="button" class="btn btn-sm" @click="goApiKeySettings">管理 API Key</button>
             <a
               v-if="effectiveDocsEnabled === true"

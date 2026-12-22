@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mediadb"
-version = "1.2.7"
+version = "1.2.8"
 description = "自建影视剧（含动漫）多源权威媒体资料平台（适配 MediaFlow / Emby / MoviePilot）"
 readme = "README.md"
 requires-python = ">=3.11"

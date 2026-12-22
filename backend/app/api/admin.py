@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import APP_VERSION
 from app.api.deps import require_admin
+from app.api.docs_export import build_api_v1_markdown, build_api_v1_proto, sanitize_doc_origin
 from app.core.cache import cache
 from app.core.cluster_state import (
     build_aggregated_runtime_telemetry,
@@ -2516,3 +2517,48 @@ async def admin_delete_api_key(
     await session.delete(key)
     await session.commit()
     return {"ok": True}
+
+
+async def _resolve_api_doc_origin(session: AsyncSession, base_url: str | None) -> str:
+    settings = get_settings()
+    runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    fallback = str((runtime_cfg or {}).get("public_base_url") or settings.public_base_url or "http://127.0.0.1:5217")
+    return sanitize_doc_origin(base_url, fallback=fallback)
+
+
+@router.get("/api-docs/markdown")
+async def admin_download_api_docs_markdown(
+    base_url: str | None = Query(default=None, description="可选当前站点来源 origin（仅保留 scheme://host[:port]）"),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    """下载 MediaDB 对外 REST API v1 完整 Markdown 接入文档"""
+    origin = await _resolve_api_doc_origin(session, base_url)
+    content = build_api_v1_markdown(origin=origin, app_version=APP_VERSION)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="mediadb-api-v1.md"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/api-docs/proto")
+async def admin_download_api_docs_proto(
+    base_url: str | None = Query(default=None, description="可选当前站点来源 origin（仅保留 scheme://host[:port]）"),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    """下载 MediaDB 对外 REST API v1 标准 Proto3 接口契约定义文件"""
+    origin = await _resolve_api_doc_origin(session, base_url)
+    content = build_api_v1_proto(origin=origin, app_version=APP_VERSION)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="mediadb_v1.proto"',
+            "Cache-Control": "no-store",
+        },
+    )

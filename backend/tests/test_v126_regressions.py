@@ -1034,3 +1034,83 @@ async def test_v126_public_system_icons_and_manifest_discovery(v126_env):
             'content="/icon-512.png"',
         ):
             assert marker in html, f"首页 HTML 缺少 {marker}"
+
+
+# ---------------------------------------------------------------------------
+# 14. 首页 API 文档说明：MD 与 Proto3 契约定义鉴权下载及内容完整性验证
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_v126_admin_download_api_docs_markdown_and_proto(v126_env):
+    client, _ = v126_env
+
+    # 未登录禁止下载（不扩大未鉴权暴露面）
+    assert (await client.get("/api/admin/api-docs/markdown")).status_code == 401
+    assert (await client.get("/api/admin/api-docs/proto")).status_code == 401
+
+    headers = await _login_admin(client)
+
+    # 14.1 下载 Markdown 接入文档（含来源 origin 规范化与防注入校验）
+    r_md = await client.get(
+        "/api/admin/api-docs/markdown",
+        params={"base_url": "https://mdb.example.com:8920/some/path?x=1"},
+        headers=headers,
+    )
+    assert r_md.status_code == 200
+    assert "text/markdown" in (r_md.headers.get("content-type") or "")
+    assert 'filename="mediadb-api-v1.md"' in (r_md.headers.get("content-disposition") or "")
+    md_text = r_md.text
+    assert "https://mdb.example.com:8920/api/v1" in md_text
+    assert "/some/path" not in md_text
+    for route in (
+        "/api/v1/works/{media_type}/{tmdb_id}",
+        "/api/v1/works/tv/{tmdb_id}/seasons/{season_number}",
+        "/api/v1/works/batch-summary",
+        "/api/v1/changes",
+        "/api/v1/search",
+        "/api/v1/lookup/external",
+        "/api/v1/ingest/batch",
+        "/api/v1/ingest/jobs/{job_id}",
+    ):
+        assert route in md_text, f"Markdown 文档缺少接口说明: {route}"
+
+    # 14.2 下载 Proto3 契约定义（标准 proto3 语法、花括号平衡、全量 RPC 与核心消息）
+    r_proto = await client.get(
+        "/api/admin/api-docs/proto",
+        params={"base_url": "https://mdb.example.com:8920"},
+        headers=headers,
+    )
+    assert r_proto.status_code == 200
+    assert "text/plain" in (r_proto.headers.get("content-type") or "")
+    assert 'filename="mediadb_v1.proto"' in (r_proto.headers.get("content-disposition") or "")
+    proto_text = r_proto.text
+    assert 'syntax = "proto3";' in proto_text
+    assert "package mediadb.v1;" in proto_text
+    assert "https://mdb.example.com:8920/api/v1" in proto_text
+    assert proto_text.count("{") == proto_text.count("}"), "Proto3 定义花括号不平衡"
+    for symbol in (
+        "service MediaDbService",
+        "rpc GetWorkDetail(",
+        "rpc GetSeasonDetail(",
+        "rpc BatchWorksSummary(",
+        "rpc GetIncrementalChanges(",
+        "rpc SearchWorks(",
+        "rpc LookupExternal(",
+        "rpc BatchIngestWorks(",
+        "rpc GetIngestJobStatus(",
+        "message WorkDetail",
+        "message SeasonDetail",
+        "message EpisodeDetail",
+        "message BatchSummaryResponse",
+        "message IncrementalChangesResponse",
+        "message IngestJobStatus",
+    ):
+        assert symbol in proto_text, f"Proto3 定义缺少关键符号: {symbol}"
+
+    # 14.3 含换行/非法字符的恶意 base_url 自动回退安全默认，不得注入文档
+    r_inject = await client.get(
+        "/api/admin/api-docs/proto",
+        params={"base_url": "https://evil.test\nservice Evil {}"},
+        headers=headers,
+    )
+    assert r_inject.status_code == 200
+    assert "service Evil" not in r_inject.text

@@ -156,4 +156,14 @@ const brandH1Idx = appVue.indexOf('<h1>MediaDB</h1>')
 assert.ok(brandLogoIdx > 0 && brandH1Idx > brandLogoIdx, 'App.vue 主页侧边栏图标必须显示在 MediaDB 左侧')
 assert.ok(appVue.includes('class="login-brand-logo"') && appVue.includes('src="/favicon.svg"'), 'App.vue 登录页也应复用系统图标 /favicon.svg')
 
+// 10. 验证首页 API 文档说明弹窗提供 MD 与 Proto 定义下载按钮
+assert.ok(
+  dashVue.includes("downloadApiDoc('markdown')") &&
+    dashVue.includes("downloadApiDoc('proto')") &&
+    dashVue.includes('下载 MD') &&
+    dashVue.includes('下载 Proto 定义') &&
+    dashVue.includes('/api/admin/api-docs/'),
+  'DashboardTab API 文档说明弹窗必须提供「下载 MD」与「下载 Proto 定义」两个下载按钮'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

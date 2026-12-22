@@ -2,6 +2,12 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.8] - 2026-12-22
+
+### Added
+- **首页 API 文档说明支持一键下载 Markdown 与 Proto3 契约定义**：在首页「API 文档说明」模态框顶部操作栏新增「下载 MD」（`mediadb-api-v1.md`）与「下载 Proto 定义」（`mediadb_v1.proto`）两个下载按钮。
+- **后端管理员鉴权规范导出接口**：新增 `GET /api/admin/api-docs/markdown` 与 `GET /api/admin/api-docs/proto`（强制管理员鉴权、白名单清洗来源 `origin`），动态生成与当前运行版本对齐的完整中文 REST API v1 接入文档以及标准 `proto3`（仅依赖内置 `google/protobuf/struct.proto`，含 11 个 RPC 与 38 个核心消息定义）。
+
 ## [v1.2.7] - 2026-12-22
 
 ### Added
