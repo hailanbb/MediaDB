@@ -175,6 +175,7 @@ async def close_shared_source_clients() -> None:
 class BaseSourceClient:
     source_name: str = "unknown"
     inline_retry_max_seconds: float = 15.0
+    max_token_wait_seconds: float | None = None
 
     def __init__(self, sources_config: dict[str, Any], timeout: float = 20.0) -> None:
         self.sources_config = sources_config
@@ -253,11 +254,16 @@ class BaseSourceClient:
                         redirect_hops=total_hops,
                     )
 
+                eff_max_wait: float | None = self.max_token_wait_seconds
+                if task_deadline is not None:
+                    rem_budget = max(0.0, task_deadline - time.monotonic())
+                    eff_max_wait = rem_budget if eff_max_wait is None else min(eff_max_wait, rem_budget)
                 lease = await rate_circuit_manager.acquire_lease(
                     self.source_name,
                     operation=operation,
                     is_redirect_hop=(total_hops > 0),
                     is_retry=(attempt > 0 and total_hops == 0),
+                    max_wait_seconds=eff_max_wait,
                 )
                 t0 = time.perf_counter()
                 try:

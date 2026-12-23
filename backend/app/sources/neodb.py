@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
+import copy
 import re
+import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
+import weakref
 
 from app.core.text_utils import to_simplified
 from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
@@ -19,6 +23,44 @@ TVDB_ID_RE = re.compile(r"thetvdb\.com/(?:dereferrer/series/|series/)(\d+)")
 _NEODB_ROUTE_CACHE: OrderedDict[tuple[str, str, bool, str], tuple[str, str]] = OrderedDict()
 _NEODB_ROUTE_CACHE_MAX = 2048
 
+# 确认无匹配（仅限真实 404/空结果，严禁缓存 429/202/5xx）短期负缓存：按 (base_url, norm_external_url) -> expires_monotonic
+_NEODB_NEGATIVE_URL_CACHE: OrderedDict[tuple[str, str], float] = OrderedDict()
+_NEODB_NEGATIVE_URL_TTL_SEC = 1800.0
+_NEODB_NEGATIVE_URL_CACHE_MAX = 4096
+
+# 按事件循环隔离的外部 URL 并发单飞合并表（singleflight），防止同一 URL 并发发出多次 /api/catalog/fetch
+_NEODB_INFLIGHT_URL_LOOKUPS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Future[dict[str, Any] | None]]
+] = weakref.WeakKeyDictionary()
+
+
+def normalize_neodb_external_url(raw_url: str) -> str:
+    s = (raw_url or "").strip()
+    if not s:
+        return ""
+    parts = urlsplit(s)
+    scheme = (parts.scheme or "https").lower()
+    netloc = (parts.netloc or "").lower()
+    path = (parts.path or "").rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _cache_negative_external_url(key: tuple[str, str], ttl_sec: float = _NEODB_NEGATIVE_URL_TTL_SEC) -> None:
+    _NEODB_NEGATIVE_URL_CACHE[key] = time.monotonic() + max(5.0, float(ttl_sec))
+    _NEODB_NEGATIVE_URL_CACHE.move_to_end(key)
+    while len(_NEODB_NEGATIVE_URL_CACHE) > _NEODB_NEGATIVE_URL_CACHE_MAX:
+        _NEODB_NEGATIVE_URL_CACHE.popitem(last=False)
+
+
+def _is_negative_external_url_cached(key: tuple[str, str]) -> bool:
+    exp = _NEODB_NEGATIVE_URL_CACHE.get(key)
+    if exp is None:
+        return False
+    if time.monotonic() >= exp:
+        _NEODB_NEGATIVE_URL_CACHE.pop(key, None)
+        return False
+    return True
+
 
 def _cache_route(key: tuple[str, str, bool, str], resolved_path: str, resource_kind: str) -> None:
     _NEODB_ROUTE_CACHE[key] = (resolved_path, resource_kind)
@@ -29,6 +71,7 @@ def _cache_route(key: tuple[str, str, bool, str], resolved_path: str, resource_k
 
 def clear_neodb_route_cache() -> None:
     _NEODB_ROUTE_CACHE.clear()
+    _NEODB_NEGATIVE_URL_CACHE.clear()
 
 
 def _infer_resource_kind(raw: dict[str, Any], final_url: str = "", default_media_type: str = "tv") -> str:
@@ -72,12 +115,46 @@ class NeoDBClient(BaseSourceClient):
 
     async def fetch_by_external_url(self, external_url: str) -> dict[str, Any] | None:
         """
-        利用 NeoDB /api/catalog/fetch 凭外部 URL 反查词条与跨站 external_resources：
-        - retries=0：遇到 429 本轮立即停止并登记 operation 级冷却，禁止无退避二次冲击或立即改道搜索；
-        - HTTP 202 Accepted 且无稳定 uuid：显式返回 {'_neodb_status': 'accepted_pending', ...}，
-          禁止将其误当 None 触发模糊搜索误绑；
-        - HTTP 404 返回 None；格式异常抛出 SourceFetchError。
+        利用 NeoDB /api/catalog/fetch 凭外部 URL 反查词条与跨站 external_resources（D4 优化）：
+        - 按规范化外部 URL 并发单飞合并（singleflight），同一时刻相同链接仅向 NeoDB 发 1 次请求；
+        - 仅对确认无结果（HTTP 404 或空载荷）做短期负缓存；429 只遵守冷却，202 延后核验，绝不缓存为查无结果；
+        - retries=0：遇到 429 本轮立即停止并登记 operation 级冷却，禁止无退避二次冲击或立即改道搜索。
         """
+        norm_url = normalize_neodb_external_url(external_url)
+        if not norm_url:
+            return None
+        cache_key = (self.base_url, norm_url)
+        if _is_negative_external_url_cached(cache_key):
+            return None
+
+        loop = asyncio.get_running_loop()
+        inflight_map = _NEODB_INFLIGHT_URL_LOOKUPS.setdefault(loop, {})
+        existing_fut = inflight_map.get(cache_key)
+        if existing_fut is not None:
+            shared_res = await asyncio.shield(existing_fut)
+            return copy.deepcopy(shared_res) if shared_res is not None else None
+
+        fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
+        inflight_map[cache_key] = fut
+        try:
+            res_payload = await self._fetch_by_external_url_once(norm_url, cache_key)
+            if not fut.done():
+                fut.set_result(res_payload)
+            return copy.deepcopy(res_payload) if res_payload is not None else None
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+                _ = fut.exception()
+            raise
+        finally:
+            if inflight_map.get(cache_key) is fut:
+                inflight_map.pop(cache_key, None)
+
+    async def _fetch_by_external_url_once(
+        self,
+        external_url: str,
+        cache_key: tuple[str, str],
+    ) -> dict[str, Any] | None:
         try:
             res = await self.request_json_with_meta(
                 "GET",
@@ -108,6 +185,7 @@ class NeoDBClient(BaseSourceClient):
                 out["_neodb_final_path"] = urlsplit(res.final_url).path
                 return out
             if data in (None, {}, []):
+                _cache_negative_external_url(cache_key)
                 return None
             raise SourceFetchError(
                 self.source_name,
@@ -119,6 +197,7 @@ class NeoDBClient(BaseSourceClient):
             )
         except SourceFetchError as exc:
             if exc.status_code == 404:
+                _cache_negative_external_url(cache_key)
                 return None
             raise
         except CircuitOpenError:

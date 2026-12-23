@@ -7,13 +7,14 @@ import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
-const appVersion = ref('1.2.8')
+const appVersion = ref('1.2.9')
 const docsEnabled = ref<boolean | null>(null)
 const healthLoadFailed = ref(false)
 const username = ref('admin')
 const password = ref('')
 const loginErr = ref('')
 const activeTab = ref<'dashboard' | 'works' | 'imports' | 'settings'>('dashboard')
+const importJobId = ref<number>()
 const worksPreset = reactive<{ categoryGroup: string; subCategory: string; recheckFilter: string }>({
   categoryGroup: '',
   subCategory: '',
@@ -36,8 +37,9 @@ function notify(msg: string, kind: 'ok' | 'error' = 'ok') {
 
 function handleNavigate(
   tab: 'dashboard' | 'works' | 'imports' | 'settings',
-  filter?: { categoryGroup?: string; subCategory?: string; recheckFilter?: string }
+  filter?: { categoryGroup?: string; subCategory?: string; recheckFilter?: string; jobId?: number }
 ) {
+  importJobId.value = filter?.jobId
   if (tab === 'works') {
     worksPreset.categoryGroup = filter?.categoryGroup ?? ''
     worksPreset.subCategory = filter?.subCategory ?? ''
@@ -169,7 +171,7 @@ onMounted(() => {
       <button type="button" :class="['nav-btn', { active: activeTab === 'works' }]" @click="handleNavigate('works')">
         <span>影视资料库</span>
       </button>
-      <button type="button" :class="['nav-btn', { active: activeTab === 'imports' }]" @click="activeTab = 'imports'">
+      <button type="button" :class="['nav-btn', { active: activeTab === 'imports' }]" @click="handleNavigate('imports')">
         <span>批量导入与同步</span>
       </button>
       <button type="button" :class="['nav-btn', { active: activeTab === 'settings' }]" @click="activeTab = 'settings'">
@@ -200,6 +202,7 @@ onMounted(() => {
       />
       <ImportDiscoveryTab
         v-else-if="activeTab === 'imports'"
+        :preset-job-id="importJobId"
         @notify="notify"
       />
       <SettingsTab

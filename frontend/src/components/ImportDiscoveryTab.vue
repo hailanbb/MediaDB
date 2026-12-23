@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiDownloadFile, apiFetch, formatDateTimeCST } from '../api'
 
 const emit = defineEmits<{ (e: 'notify', msg: string, kind?: 'ok' | 'error'): void }>()
+const props = defineProps<{ presetJobId?: number }>()
+const detailPanel = ref<HTMLElement>()
 
 const jobName = ref('存量片单批量导入')
 const defaultMediaType = ref<'tv' | 'movie'>('tv')
@@ -40,10 +42,12 @@ const testingEmby = ref(false)
 const savingEmby = ref(false)
 const scanningEmby = ref(false)
 const syncingEmby = ref(false)
+const pausingEmby = ref(false)
 const embyServerInfo = ref<any>(null)
 const embyLibraries = ref<any[]>([])
 const embyScanResult = ref<any>(null)
-const embySyncReceipt = ref<{ auto_sync?: any; manual_sync?: any }>({})
+const embySyncReceipt = ref<{ auto_sync?: any; manual_sync?: any; staged_progress?: any }>({})
+const embySyncIdemKey = ref(`emby-sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
 
 // 批次异常/全部明细游标分页抽屉（支持 201+ 条稳定翻页与安全预览重试）
 const detailJob = ref<any>(null)
@@ -98,7 +102,14 @@ async function loadAll() {
         resolve_imdb_fallback: true,
         auto_sync_enabled: false,
         auto_sync_interval_hours: 12,
+        staged_batch_enabled: true,
+        batch_release_limit: 100,
+        pause_new_batches: false,
       }
+    } else {
+      if (runtimeCfg.value.emby.staged_batch_enabled === undefined) runtimeCfg.value.emby.staged_batch_enabled = true
+      if (runtimeCfg.value.emby.batch_release_limit === undefined) runtimeCfg.value.emby.batch_release_limit = 100
+      if (runtimeCfg.value.emby.pause_new_batches === undefined) runtimeCfg.value.emby.pause_new_batches = false
     }
     if (!embyConfigured.value) {
       showEmbyConfig.value = true
@@ -204,26 +215,58 @@ async function handleScanEmbyDelta() {
   }
 }
 
-async function handleExecuteEmbySync(mode: 'delta' | 'all') {
-  if (mode === 'all' && !confirm('确定要将 Emby 全部有效作品（含本地已入库作品）重新排入后台刷新队列吗？日常同步推荐使用「仅导入新增作品」。')) {
+async function handleExecuteEmbySync(mode: 'delta' | 'all', releaseStagedOnly = false) {
+  if (mode === 'all' && !confirm('确定要将 Emby 全部有效作品（含本地已入库作品）重新排入后台刷新队列吗？日常扩库推荐使用分批导入新增作品。')) {
     return
   }
   syncingEmby.value = true
   try {
+    const batchLimitVal = Number(runtimeCfg.value?.emby?.batch_release_limit ?? 100)
     const res = await apiFetch('/api/admin/imports/emby/sync', {
       method: 'POST',
       body: JSON.stringify({
         mode,
         library_ids: runtimeCfg.value?.emby?.selected_library_ids || [],
+        batch_limit: mode === 'delta' && runtimeCfg.value?.emby?.staged_batch_enabled && batchLimitVal > 0 ? batchLimitVal : undefined,
+        idempotency_key: embySyncIdemKey.value,
+        release_staged_only: releaseStagedOnly,
       }),
     })
-    embyScanResult.value = res.scan
-    emit('notify', res.message || '已触发 Emby 同步任务', 'ok')
+    embySyncIdemKey.value = `emby-sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    if (res.scan && Object.keys(res.scan).length > 0) {
+      embyScanResult.value = res.scan
+    }
+    emit('notify', res.message || '已触发 Emby 同步任务', res.paused ? 'error' : 'ok')
     await loadAll()
   } catch (e: any) {
     emit('notify', e.message, 'error')
   } finally {
     syncingEmby.value = false
+  }
+}
+
+async function handleToggleEmbyPause(nextPaused: boolean) {
+  pausingEmby.value = true
+  try {
+    const res = await apiFetch('/api/admin/imports/emby/pause', {
+      method: 'POST',
+      body: JSON.stringify({ paused: nextPaused }),
+    })
+    if (runtimeCfg.value?.emby) {
+      runtimeCfg.value.emby.pause_new_batches = Boolean(res.paused)
+    }
+    emit(
+      'notify',
+      res.paused
+        ? `已暂停后续 Emby 新批次发放（待发清单保留 ${res.staged_pending_count || 0} 部，已入队任务照常执行）`
+        : `已恢复 Emby 新批次放行（当前待发 ${res.staged_pending_count || 0} 部）`,
+      'ok'
+    )
+    await loadAll()
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  } finally {
+    pausingEmby.value = false
   }
 }
 
@@ -530,8 +573,21 @@ async function handleRetrySingleItem(item: any) {
   }
 }
 
+async function loadPresetJob() {
+  await loadAll()
+  if (!props.presetJobId) return
+  try {
+    const job = await apiFetch(`/api/admin/imports/jobs/${props.presetJobId}?include_items=false`)
+    await openJobDetail(job, 'failed')
+    await nextTick()
+    detailPanel.value?.scrollIntoView({ block: 'start' })
+  } catch (e: any) {
+    emit('notify', e.message, 'error')
+  }
+}
+
 onMounted(() => {
-  void loadAll()
+  void loadPresetJob()
   jobsPollTimer = window.setInterval(() => {
     if (activeRunningJobsCount.value > 0) {
       void refreshJobsOnly(true)
@@ -573,33 +629,120 @@ onBeforeUnmount(() => {
           <span v-if="embyConfigured && runtimeCfg.emby.auto_sync_enabled" class="badge badge-info">
             定时自动差量同步：每 {{ runtimeCfg.emby.auto_sync_interval_hours }} 小时
           </span>
+          <span v-if="runtimeCfg.emby.staged_batch_enabled && Number(runtimeCfg.emby.batch_release_limit) > 0" class="badge badge-muted">
+            单批上限 {{ runtimeCfg.emby.batch_release_limit }} 部
+          </span>
+          <span v-if="runtimeCfg.emby.pause_new_batches" class="badge badge-warn">
+            已暂停后续新批次
+          </span>
         </div>
 
-        <div class="row">
+        <div class="row" style="flex-wrap: wrap;">
           <button
             type="button"
             class="btn"
             :disabled="scanningEmby || syncingEmby"
             @click="handleScanEmbyDelta"
           >
-            {{ scanningEmby ? '正在极速扫描 Emby...' : '1. 扫描 Emby 存量差量' }}
+            {{ scanningEmby ? '正在极速扫描 Emby...' : '1. 只读扫描预览' }}
           </button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="syncingEmby || scanningEmby || !embyConfigured"
-            @click="handleExecuteEmbySync('delta')"
+            :disabled="syncingEmby || scanningEmby || !embyConfigured || Boolean(runtimeCfg.emby.pause_new_batches)"
+            @click="handleExecuteEmbySync('delta', false)"
           >
-            {{ syncingEmby ? '正在投递队列...' : `2. 一键导入新增作品${embyScanResult ? ` (${embyScanResult.new_count} 部)` : ''}` }}
+            {{
+              syncingEmby
+                ? '正在投递队列...'
+                : runtimeCfg.emby.staged_batch_enabled && Number(runtimeCfg.emby.batch_release_limit) > 0
+                  ? `2. 扫描并放行本批（上限 ${runtimeCfg.emby.batch_release_limit} 部）`
+                  : `2. 导入新增作品${embyScanResult ? ` (${embyScanResult.new_count} 部)` : ''}`
+            }}
+          </button>
+          <button
+            v-if="(embySyncReceipt.staged_progress?.staged_pending_count || 0) > 0"
+            type="button"
+            class="btn btn-sm"
+            :disabled="syncingEmby || scanningEmby || Boolean(runtimeCfg.emby.pause_new_batches)"
+            @click="handleExecuteEmbySync('delta', true)"
+          >
+            放行下一批待发 ({{ embySyncReceipt.staged_progress.staged_pending_count }} 部待发)
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="pausingEmby"
+            @click="handleToggleEmbyPause(!runtimeCfg.emby.pause_new_batches)"
+          >
+            {{ runtimeCfg.emby.pause_new_batches ? '恢复新批次放行' : '暂停后续新批次' }}
           </button>
           <button type="button" class="btn btn-sm" @click="showEmbyConfig = !showEmbyConfig">
-            {{ showEmbyConfig ? '收起配置' : '配置 Emby / 媒体库过滤' }}
+            {{ showEmbyConfig ? '收起配置' : '配置 Emby / 分批策略' }}
           </button>
         </div>
       </div>
 
       <div class="muted" style="margin-bottom: 10px;">
         仅扫描 Emby 顶层电影 (<code class="mono">Movie</code>) 与剧集 (<code class="mono">Series</code>)，不扫单集；自动跳过本库已有、在途排队及近期确认 404 隔离条目。
+      </div>
+
+      <!-- Emby 分批扩库进度看板（已扫描 / 待发放 / 已入队 / 首次可检索 / 资料完成 / 待补项 / 失败待处理 + 首次入库速率估时） -->
+      <div
+        v-if="embySyncReceipt.staged_progress && (embySyncReceipt.staged_progress.scanned_unique_total > 0 || embySyncReceipt.staged_progress.staged_pending_count > 0 || embySyncReceipt.staged_progress.enqueued_candidates_total > 0)"
+        style="background: var(--surface-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 12px;"
+      >
+        <div class="row" style="justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;">
+          <div class="row" style="gap: 8px; flex-wrap: wrap;">
+            <strong>Emby 分批扩库状态：</strong>
+            <span class="badge badge-muted">已扫描 {{ embySyncReceipt.staged_progress.scanned_unique_total }}</span>
+            <span :class="['badge', embySyncReceipt.staged_progress.staged_pending_count > 0 ? 'badge-info' : 'badge-muted']">
+              待发放 {{ embySyncReceipt.staged_progress.staged_pending_count }}
+            </span>
+            <span class="badge badge-info">
+              已入队 {{ embySyncReceipt.staged_progress.enqueued_candidates_total }}（在途 {{ embySyncReceipt.staged_progress.in_queue_active_count }}）
+            </span>
+            <span class="badge badge-ok" title="已在本地资料库建立基础档案、支持搜索查询">
+              首次可检索 {{ embySyncReceipt.staged_progress.first_searchable_count }}
+            </span>
+            <span class="badge badge-ok" title="多源融合 ready 且无待复核缺项">
+              资料完成 {{ embySyncReceipt.staged_progress.complete_ready_count }}
+            </span>
+            <span v-if="embySyncReceipt.staged_progress.needs_recheck_count" class="badge badge-warn">
+              有待补项 {{ embySyncReceipt.staged_progress.needs_recheck_count }}
+            </span>
+            <span v-if="embySyncReceipt.staged_progress.failed_pending_count" class="badge badge-danger">
+              失败待处理 {{ embySyncReceipt.staged_progress.failed_pending_count }}
+            </span>
+          </div>
+          <span v-if="!embySyncReceipt.staged_progress.last_scan_complete" class="badge badge-warn">
+            上次扫描部分库未完成（未清库）
+          </span>
+        </div>
+        <div v-if="embySyncReceipt.staged_progress.eta" class="muted">
+          <template v-if="embySyncReceipt.staged_progress.eta.estimable">
+            预计新批首次入库还需约 <strong>{{ embySyncReceipt.staged_progress.eta.estimated_hours_remaining }} 小时</strong>
+            （{{ embySyncReceipt.staged_progress.eta.reason_text }}；
+            每小时首入库 <strong>{{ embySyncReceipt.staged_progress.eta.first_ingest_per_hour ?? '—' }}</strong> 部
+            <template v-if="embySyncReceipt.staged_progress.eta.complete_ready_per_hour != null">
+              · 每小时资料完成 <strong>{{ embySyncReceipt.staged_progress.eta.complete_ready_per_hour }}</strong> 部
+            </template>
+            <template v-if="embySyncReceipt.staged_progress.eta.median_first_searchable_seconds != null">
+              · 首次可检索中位耗时 <strong>{{
+                embySyncReceipt.staged_progress.eta.median_first_searchable_seconds >= 60
+                  ? `${(embySyncReceipt.staged_progress.eta.median_first_searchable_seconds / 60).toFixed(1)} 分`
+                  : `${embySyncReceipt.staged_progress.eta.median_first_searchable_seconds} 秒`
+              }}</strong>
+            </template>
+            ；近 2 小时完成：电影 {{ embySyncReceipt.staged_progress.eta.by_profile?.movie?.recent_count || 0 }}、普通剧 {{ embySyncReceipt.staged_progress.eta.by_profile?.standard_tv?.recent_count || 0 }}、多季剧 {{ embySyncReceipt.staged_progress.eta.by_profile?.multi_season_tv?.recent_count || 0 }}）
+          </template>
+          <template v-else>
+            首次入库估时说明：{{ embySyncReceipt.staged_progress.eta.reason_text }}
+            <template v-if="embySyncReceipt.staged_progress.eta.complete_ready_per_hour != null">
+              · 近 2 小时资料完成 {{ embySyncReceipt.staged_progress.eta.complete_ready_per_hour }} 部/小时
+            </template>
+          </template>
+        </div>
       </div>
 
       <!-- Emby 最近一次自动 / 手动同步持久化回执 -->
@@ -610,7 +753,13 @@ onBeforeUnmount(() => {
         <div v-if="embySyncReceipt.auto_sync?.last_sync_at || embySyncReceipt.auto_sync?.last_error" class="row" style="gap: 10px; flex-wrap: wrap;">
           <strong>最近定时同步回执：</strong>
           <span :class="['badge', embySyncReceipt.auto_sync.last_status === 'ok' ? 'badge-ok' : 'badge-warn']">
-            {{ embySyncReceipt.auto_sync.last_status === 'ok' ? '扫描与落库完成' : (embySyncReceipt.auto_sync.last_status || '异常') }}
+            {{
+              embySyncReceipt.auto_sync.last_status === 'ok'
+                ? '扫描与落库完成'
+                : embySyncReceipt.auto_sync.last_status === 'paused'
+                  ? '已暂停后续新批次'
+                  : (embySyncReceipt.auto_sync.last_status || '异常')
+            }}
           </span>
           <span v-if="embySyncReceipt.auto_sync.last_sync_at" class="muted">
             时间 {{ formatDateTimeCST(embySyncReceipt.auto_sync.last_sync_at) }}
@@ -618,7 +767,17 @@ onBeforeUnmount(() => {
           <span v-if="embySyncReceipt.auto_sync.enqueued !== undefined" class="muted">
             投递 {{ embySyncReceipt.auto_sync.enqueued }} 部
             <template v-if="embySyncReceipt.auto_sync.job_id">（任务 #{{ embySyncReceipt.auto_sync.job_id }}）</template>
-            <template v-if="embySyncReceipt.auto_sync.quarantined_failed_count"> · 失败隔离 {{ embySyncReceipt.auto_sync.quarantined_failed_count }} 部</template>
+            <template v-if="embySyncReceipt.auto_sync.staged_remaining_count > 0"> · 待发余量 {{ embySyncReceipt.auto_sync.staged_remaining_count }} 部</template>
+            <template
+              v-if="
+                embySyncReceipt.auto_sync.already_in_db_count !== undefined ||
+                embySyncReceipt.auto_sync.already_queued_count !== undefined ||
+                embySyncReceipt.auto_sync.skipped_no_id_count !== undefined ||
+                embySyncReceipt.auto_sync.quarantined_failed_count !== undefined
+              "
+            >
+              · 明细：已存在 {{ embySyncReceipt.auto_sync.already_in_db_count || 0 }} / 在途 {{ embySyncReceipt.auto_sync.already_queued_count || 0 }} / 无 ID {{ embySyncReceipt.auto_sync.skipped_no_id_count || 0 }} / 隔离 {{ embySyncReceipt.auto_sync.quarantined_failed_count || 0 }}
+            </template>
           </span>
           <span v-if="embySyncReceipt.auto_sync.last_error" style="color: var(--danger);">
             最近异常：{{ embySyncReceipt.auto_sync.last_error }}
@@ -628,6 +787,10 @@ onBeforeUnmount(() => {
           最近手动同步：{{ formatDateTimeCST(embySyncReceipt.manual_sync.last_sync_at) }} ·
           投递 {{ embySyncReceipt.manual_sync.enqueued || 0 }} 部
           <template v-if="embySyncReceipt.manual_sync.job_id">（任务 #{{ embySyncReceipt.manual_sync.job_id }}）</template>
+          <template v-if="embySyncReceipt.manual_sync.staged_remaining_count > 0"> · 待发余量 {{ embySyncReceipt.manual_sync.staged_remaining_count }} 部</template>
+          <template v-if="embySyncReceipt.manual_sync.enqueued === 0 && embySyncReceipt.manual_sync.already_in_db_count !== undefined">
+            · 原因：已存在 {{ embySyncReceipt.manual_sync.already_in_db_count || 0 }} / 在途 {{ embySyncReceipt.manual_sync.already_queued_count || 0 }} / 无 ID {{ embySyncReceipt.manual_sync.skipped_no_id_count || 0 }} / 隔离 {{ embySyncReceipt.manual_sync.quarantined_failed_count || 0 }}
+          </template>
           <template v-if="embySyncReceipt.manual_sync.duration_ms"> · 耗时 {{ (embySyncReceipt.manual_sync.duration_ms / 1000).toFixed(1) }}s</template>
         </div>
       </div>
@@ -669,6 +832,30 @@ onBeforeUnmount(() => {
             <label class="row" style="gap: 5px; padding-top: 6px; cursor: pointer;">
               <input v-model="runtimeCfg.emby.resolve_imdb_fallback" type="checkbox" />
               <span>自动从路径提取 <code class="mono">[tmdbid=]</code> 并支持 IMDb 1:1 换算</span>
+            </label>
+          </div>
+          <div class="field">
+            <label>按新增作品数小批放行（自动与手动共用）</label>
+            <div class="row" style="gap: 8px; padding-top: 4px; flex-wrap: wrap;">
+              <label class="row" style="gap: 5px; cursor: pointer;">
+                <input v-model="runtimeCfg.emby.staged_batch_enabled" type="checkbox" />
+                <span>单次上限</span>
+              </label>
+              <input
+                v-model.number="runtimeCfg.emby.batch_release_limit"
+                type="number"
+                min="0"
+                max="5000"
+                style="width: 84px;"
+              />
+              <span class="muted">部（试点推荐 100 → 250 → 500）</span>
+            </div>
+          </div>
+          <div class="field">
+            <label>后续新批次放行控制</label>
+            <label class="row" style="gap: 5px; padding-top: 6px; cursor: pointer;">
+              <input v-model="runtimeCfg.emby.pause_new_batches" type="checkbox" />
+              <span>暂停后续新批次（已入队任务继续完成，不删在库内容）</span>
             </label>
           </div>
         </div>
@@ -750,6 +937,52 @@ onBeforeUnmount(() => {
                 · 待核对 {{ embyScanResult.extraction_stats.imdb_needs_review_count }}
               </template>
             </div>
+          </div>
+        </div>
+
+        <div v-if="embyScanResult.per_library_stats?.length" style="margin-bottom: 12px;">
+          <div class="muted" style="margin-bottom: 6px;">
+            <strong>按媒体库扫描对账明细</strong>
+            <template v-if="embyScanResult.cross_library_overlap_count > 0">
+              （跨库去重前逐库唯一合计 {{ embyScanResult.per_library_sum_unique }} 部，跨库重叠 {{ embyScanResult.cross_library_overlap_count }} 部，全局唯一 {{ embyScanResult.resolved_unique_total }} 部）
+            </template>
+          </div>
+          <div tabindex="0" role="region" aria-label="Emby 按媒体库扫描对账表" class="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">媒体库</th>
+                  <th scope="col">完整性</th>
+                  <th scope="col">原始条目</th>
+                  <th scope="col">无有效 ID</th>
+                  <th scope="col">唯一作品</th>
+                  <th scope="col">已入库</th>
+                  <th scope="col">已有任务</th>
+                  <th scope="col">失败隔离</th>
+                  <th scope="col">新增待发</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="ls in embyScanResult.per_library_stats" :key="ls.library_id">
+                  <td>
+                    <strong>{{ ls.library_name }}</strong>
+                    <span class="muted mono" style="margin-left: 4px;">({{ ls.collection_type }})</span>
+                  </td>
+                  <td>
+                    <span :class="['badge', ls.scan_complete ? 'badge-ok' : 'badge-warn']" :title="ls.scan_error || ''">
+                      {{ ls.scan_complete ? '完整' : '部分未完' }}
+                    </span>
+                  </td>
+                  <td class="mono">{{ ls.raw_items }}</td>
+                  <td class="mono">{{ ls.skipped_no_id_count }}</td>
+                  <td class="mono">{{ ls.resolved_unique_total }}</td>
+                  <td class="mono">{{ ls.already_in_db_count }}</td>
+                  <td class="mono">{{ ls.already_queued_count }}</td>
+                  <td class="mono">{{ ls.quarantined_failed_count }}</td>
+                  <td class="mono"><strong>{{ ls.new_count }}</strong></td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -971,7 +1204,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 批次明细游标分页查阅与幂等重试面板（支持第 201+ 条异常翻页，批次结束后长期可查） -->
-      <div v-if="detailJob" class="job-detail-panel" role="region" :aria-label="`任务 #${detailJob.id} 明细`">
+      <div v-if="detailJob" ref="detailPanel" class="job-detail-panel" role="region" :aria-label="`任务 #${detailJob.id} 明细`">
         <div class="row" style="justify-content: space-between; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
           <div>
             <strong>任务 #{{ detailJob.id }} 明细：{{ detailJob.job_name }}</strong>

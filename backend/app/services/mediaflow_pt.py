@@ -1,156 +1,621 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import re
 from typing import Any
 
 import httpx
 
-# 匹配显式季号，如 S01, S1, Season 1, 第1季, 第一季
-CN_NUM_MAP = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
-SEASON_TAG_RE = re.compile(r"(?:\bS(\d{1,2})\b|\bSeason\s*(\d{1,2})\b|第([一二三四五六七八九十\d]{1,2})季)", re.IGNORECASE)
+PT_RULE_VERSION = "v2"
+MAX_RAW_ITEMS = 500
+MAX_EPISODE_LIST_LEN = 2000
+MAX_EPISODE_NUMBER = 2000
+MAX_SEASON_NUMBER = 99
 
-# 匹配完结全集声明：全36集 / 共36集 / 36集全 / Complete 36 / E01-E36 / EP01-36 / 01-36 Fin
-FULL_COUNT_PATTERNS = [
-    re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集期话話]", re.IGNORECASE),
-    re.compile(r"(\d{1,4})\s*[集期话話]全", re.IGNORECASE),
-    re.compile(r"(?:S\d{1,2})?\s*E(?:P)?0*1\s*[-~至–]\s*E?(?:P)?0*(\d{1,4})\b", re.IGNORECASE),
-    re.compile(r"\[\s*0*1\s*[-~–]\s*0*(\d{1,4})\s*\](?:\s*\[?(?:END|FIN|完结|全集)\]?)?", re.IGNORECASE),
+_CN_DIGIT = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+# 跨季与单季显式季号识别（修复 S02E01 紧邻 E 时 \b 失效、识别中文季号与跨季范围）
+_S_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})\s*[-~至–—&+,/]\s*S(\d{1,2})(?=\b|[._\s\-\[\]【】()]|E(?:P)?\s*\d|$)",
+    re.IGNORECASE,
+)
+_S_NUM_RANGE_NO_E_RE = re.compile(
+    r"(?<![A-Za-z0-9\[])S(\d{1,2})\s*[-~–—]\s*(\d{1,2})(?=\b|[._\s\]【】()]|$)(?!\s*[集期话話])",
+    re.IGNORECASE,
+)
+_S_SINGLE_RE = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})(?=\b|[._\s\-\[\]【】()]|E(?:P)?\s*\d|$)",
+    re.IGNORECASE,
+)
+_SEASON_EN_RE = re.compile(
+    r"(?<![A-Za-z0-9])Seasons?\s*(\d{1,2})(?:\s*[-~至–—&+,/]\s*(?:Seasons?\s*)?(\d{1,2}))?\b",
+    re.IGNORECASE,
+)
+_SEASON_CN_RE = re.compile(
+    r"第\s*([零〇一二两三四五六七八九十\d]{1,3})\s*"
+    r"(?:[-~至–—、,，&+/及和]\s*第?\s*([零〇一二两三四五六七八九十\d]{1,3})\s*)?季",
+)
+_ALL_SEASONS_CN_RE = re.compile(r"全\s*([二两三四五六七八九十\d]{1,2})\s*季")
+
+# 显式全集数量声明（不含裸区间！）
+_EXPLICIT_TOTAL_COUNT_PATTERNS = [
+    re.compile(r"(?:全|共)\s*0*(\d{1,4})\s*[集期话話]", re.IGNORECASE),
+    re.compile(r"(?<!第)(?<!至)(?<!更新至)\b0*(\d{1,4})\s*[集期话話]全", re.IGNORECASE),
+    re.compile(r"0*(\d{1,4})\s*[集期话話]全(?![A-Za-z0-9])", re.IGNORECASE),
+    re.compile(r"\bComplete\s+0*(\d{1,4})\s*(?:Eps?|Episodes?)?\b", re.IGNORECASE),
 ]
 
-COMPLETE_KEYWORD_RE = re.compile(r"(\bComplete\b|全集|完结|全\s*\d+\s*[集期话話]|\d+\s*[集期话話]全)", re.IGNORECASE)
+# 从第 1 集起始的连续区间（仅表示覆盖 1..N，单独出现只计为 range_only 观测）
+_CONTIGUOUS_FROM_ONE_PATTERNS = [
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:S\d{1,2}[.\s_-]*)?E(?:P)?\s*0*1\s*[-~至–—]\s*E?(?:P)?\s*0*(\d{1,4})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\[\s*0*1\s*[-~–—]\s*0*(\d{1,4})\s*\]", re.IGNORECASE),
+    re.compile(r"第\s*0*1\s*[-~至–—]\s*0*(\d{1,4})\s*[集期话話]", re.IGNORECASE),
+]
 
-# 匹配单集或区间末尾最大集号：S01E32 / EP32 / 第32集 / E29-E32
+# 明确完结关键词（须在剥离作品片名且排除“更新至/连载”修饰后匹配）
+COMPLETE_KEYWORD_RE = re.compile(
+    r"(\bComplete\b|(?:\[|\b)(?:FIN|END)(?:\]|\b)|全集|完结|全\s*\d{1,4}\s*[集期话話]|共\s*\d{1,4}\s*[集期话話]|\d{1,4}\s*[集期话話]全)",
+    re.IGNORECASE,
+)
+_STRONG_FINISH_WORD_RE = re.compile(
+    r"(\bComplete\b|(?:\[|\b)(?:FIN|END)(?:\]|\b)|完结|全集)",
+    re.IGNORECASE,
+)
+
+# 连载/未完结修饰词（一旦命中，任何区间或“全集”字样均不得作完结声明）
+_ONGOING_QUALIFIER_RE = re.compile(
+    r"(?:更新至|更至|更新到|连载中?|未完待续|未完结|\bOngoing\b)",
+    re.IGNORECASE,
+)
+
+# 非正片（S00、预告、特典、花絮、OVA、SP、幕后等）与多季合集
+_NON_REGULAR_TITLE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])S00(?:E\d+)?\b"
+    r"|(?<![A-Za-z0-9])(?:Trailer|Teaser|PV\d*|CM\d*|NCOP\d*|NCED\d*|OVA|OAD|OAV|SP\d*|Specials?|Extras?|Featurettes?|Menu)(?![A-Za-z0-9])"
+    r"|Behind[.\s_-]+the[.\s_-]+Scenes|Making[.\s_-]+of"
+    r"|先导预告|预告片?|花絮|特典|番外篇?|特别篇|幕后|彩蛋|特辑|制作特辑|访谈)",
+    re.IGNORECASE,
+)
+_MULTI_SEASON_PACK_RE = re.compile(
+    r"(?:\bComplete[.\s_-]+Series\b|\bAll[.\s_-]+Seasons\b|全[两二三四五六七八九十\d]+季|多季合集)",
+    re.IGNORECASE,
+)
+_EDITION_VARIANT_RE = re.compile(
+    r"(?:Director'?s[.\s_-]*Cut|\bExtended[.\s_-]*(?:Edition|Cut)\b|\bUncut\b|\bSpecial[.\s_-]*Edition\b"
+    r"|导演剪辑版|加长版|未删减版|精编版|纯享版|特别剪辑版|重剪版|电视剪辑版|DVD剪辑版)",
+    re.IGNORECASE,
+)
+_YEAR_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(19[5-9]\d|20[0-3]\d)(?![A-Za-z0-9])")
+
+# 单集或区间集号提取
 SINGLE_EP_PATTERNS = [
-    re.compile(r"(?:S\d{1,2})?E(?:P)?0*(\d{1,4})(?:\s*[-~–]\s*E?(?:P)?0*(\d{1,4}))?\b", re.IGNORECASE),
-    re.compile(r"第\s*0*(\d{1,4})\s*(?:[-~–]\s*0*(\d{1,4})\s*)?[集期话話]", re.IGNORECASE),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:S\d{1,2}[.\s_-]*)?E(?:P)?\s*0*(\d{1,4})(?:\s*[-~至–—]\s*E?(?:P)?\s*0*(\d{1,4}))?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"第\s*0*(\d{1,4})\s*(?:[-~至–—]\s*0*(\d{1,4})\s*)?[集期话話]", re.IGNORECASE),
+    re.compile(r"\[\s*0*(\d{1,3})\s*(?:[-~–—]\s*0*(\d{1,3})\s*)?\](?!\s*[pPkK])", re.IGNORECASE),
 ]
+
+_VALID_CONSENSUS_UNITS = {"", "集", "话", "話", "期", "ep", "eps", "episode", "episodes"}
+_VIDEO_NOISE_NUMBERS = {240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 4320, 264, 265}
+
+
+def _strict_int(value: Any, *, min_val: int, max_val: int) -> int | None:
+    """严格整数校验：拒绝 bool、负数/越界、浮点数与非法字符串。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if min_val <= value <= max_val else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s and s.isascii() and s.isdigit():
+            parsed = int(s)
+            return parsed if min_val <= parsed <= max_val else None
+    return None
+
+
+def _strict_pos_int(value: Any, *, max_val: int = MAX_EPISODE_NUMBER) -> int | None:
+    return _strict_int(value, min_val=1, max_val=max_val)
+
+
+def _strict_season_int(value: Any) -> int | None:
+    return _strict_int(value, min_val=0, max_val=MAX_SEASON_NUMBER)
+
+
+def _parse_cn_number(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.isascii() and s.isdigit():
+        v = int(s)
+        return v if 0 <= v <= MAX_SEASON_NUMBER else None
+    if s in _CN_DIGIT:
+        return _CN_DIGIT[s]
+    if s == "十":
+        return 10
+    if len(s) == 2 and s[0] == "十" and s[1] in _CN_DIGIT:
+        return 10 + _CN_DIGIT[s[1]]
+    if len(s) == 2 and s[0] in _CN_DIGIT and s[1] == "十":
+        return _CN_DIGIT[s[0]] * 10
+    if len(s) == 3 and s[0] in _CN_DIGIT and s[1] == "十" and s[2] in _CN_DIGIT:
+        return _CN_DIGIT[s[0]] * 10 + _CN_DIGIT[s[2]]
+    return None
+
+
+def _expand_season_span(a: int | None, b: int | None) -> set[int]:
+    if a is None:
+        return set()
+    if b is None:
+        return {a}
+    if 0 <= a <= b <= 30:
+        return set(range(a, b + 1))
+    return {a, b}
 
 
 def _extract_torrent_seasons(title: str) -> set[int]:
+    """提取种子标题中的显式季号集合（支持 S02E01、S02 EP01、Season 2、中文季号与跨季范围）。"""
+    if not isinstance(title, str) or not title.strip():
+        return set()
     seasons: set[int] = set()
-    for m in SEASON_TAG_RE.finditer(title):
-        if m.group(1):
-            seasons.add(int(m.group(1)))
-        elif m.group(2):
-            seasons.add(int(m.group(2)))
-        elif m.group(3):
-            raw = m.group(3)
-            if raw.isdigit():
-                seasons.add(int(raw))
-            elif raw in CN_NUM_MAP:
-                seasons.add(CN_NUM_MAP[raw])
+    for m in _S_RANGE_RE.finditer(title):
+        seasons.update(_expand_season_span(_strict_season_int(m.group(1)), _strict_season_int(m.group(2))))
+    for m in _S_NUM_RANGE_NO_E_RE.finditer(title):
+        s1 = _strict_season_int(m.group(1))
+        s2 = _strict_season_int(m.group(2))
+        if s1 is not None and s2 is not None and s1 < s2 <= 20:
+            seasons.update(_expand_season_span(s1, s2))
+    for m in _S_SINGLE_RE.finditer(title):
+        s = _strict_season_int(m.group(1))
+        if s is not None:
+            seasons.add(s)
+    for m in _SEASON_EN_RE.finditer(title):
+        seasons.update(_expand_season_span(_strict_season_int(m.group(1)), _strict_season_int(m.group(2))))
+    for m in _SEASON_CN_RE.finditer(title):
+        seasons.update(_expand_season_span(_parse_cn_number(m.group(1)), _parse_cn_number(m.group(2))))
+    for m in _ALL_SEASONS_CN_RE.finditer(title):
+        cnt = _parse_cn_number(m.group(1))
+        if cnt is not None and 2 <= cnt <= 30:
+            seasons.update(range(1, cnt + 1))
     return seasons
 
 
+def _strip_work_title_tokens(text: str, work_title: str) -> str:
+    if not work_title or not isinstance(work_title, str):
+        return text
+    cleaned = text
+    wt = work_title.strip()
+    if len(wt) >= 2:
+        cleaned = re.sub(re.escape(wt), " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _canonical_resource_fingerprint(raw_item: Any, combined_title: str) -> str:
+    """为同一资源的摘要、条目、镜像及多站转载构造去重指纹，防止重复投票。"""
+    if isinstance(raw_item, dict):
+        t_obj = raw_item.get("torrent") if isinstance(raw_item.get("torrent"), dict) else raw_item
+        for hk in ("info_hash", "infohash", "hash", "torrent_hash"):
+            hv = t_obj.get(hk)
+            if isinstance(hv, str) and len(hv.strip()) >= 16:
+                return f"hash:{hv.strip().lower()}"
+    norm = re.sub(r"^\[[^\]]{1,24}\]\s*", "", combined_title.strip().lower())
+    norm = re.sub(r"[\s._\-【】\[\]()（）]+", " ", norm).strip()
+    return f"title:{norm[:160]}"
+
+
 def _unwrap_open_v1_payload(payload: Any) -> tuple[dict[str, Any] | None, list[Any]]:
-    """
-    兼容 MediaFlow Open API v1 (/api/open/v1/pt/search) 标准 data-meta 信封：
-    {
-      "data": {
-        "snapshot_id": "...",
-        "arbiter_summary": { "complete_pack_consensus": {...}, "max_observed_episode": 23, ... },
-        "items": [ { "torrent": {"title": "...", "subtitle": "..."}, "episode_scope": {...} } ]
-      },
-      "meta": {...}
-    }
-    同时向下兼容直接传入种子标题列表 list[str] 或旧字典结构。
-    """
     if isinstance(payload, list):
-        return None, payload
+        return None, payload[:MAX_RAW_ITEMS]
     if not isinstance(payload, dict):
         return None, []
 
     inner = payload.get("data") if isinstance(payload.get("data"), (dict, list)) else payload
     if isinstance(inner, list):
-        return None, inner
+        return None, inner[:MAX_RAW_ITEMS]
     if isinstance(inner, dict):
         arbiter = inner.get("arbiter_summary") if isinstance(inner.get("arbiter_summary"), dict) else None
         for key in ("items", "torrents", "results", "list"):
             if isinstance(inner.get(key), list):
-                return arbiter, inner[key]
+                return arbiter, inner[key][:MAX_RAW_ITEMS]
         return arbiter, []
     return None, []
 
 
-def _extract_titles_and_scopes(raw_items: list[Any], season_number: int) -> tuple[list[str], dict[int, int], int, list[str]]:
-    """从 MediaFlow Open API v1 items 或纯字符串数组中提取标题、结构化整季包票数及最高观测集号"""
-    titles: list[str] = []
-    structured_pack_votes: dict[int, int] = {}
-    structured_max_ep = 0
+def _parse_scope_episodes(raw_eps: Any) -> tuple[list[int], bool]:
+    """解析 episode_scope.episodes，返回 (去重升序合法正片集号列表, 是否存在非法元素或超界)。"""
+    if not isinstance(raw_eps, list):
+        return [], raw_eps is not None
+    if len(raw_eps) > MAX_EPISODE_LIST_LEN:
+        return [], True
+    valid: set[int] = set()
+    had_invalid = False
+    for elem in raw_eps:
+        v = _strict_pos_int(elem)
+        if v is None:
+            had_invalid = True
+        else:
+            valid.add(v)
+    return sorted(valid), had_invalid
+
+
+def _normalize_pt_evidence(
+    raw_items: list[Any],
+    season_number: int,
+    *,
+    max_ep_bound: int,
+    expected_year: int | None = None,
+    work_title: str = "",
+) -> dict[str, Any]:
+    """
+    先规范化全部条目，按资源指纹去重，分别采集：
+    - 已观察正片集号集合与最高集号
+    - 可信整季完结包候选（按独立资源键归集，不按转载次数累加胜出）
+    - 裸区间、缺口包、异季/冲突、非正片、版本差异与坏数据降级原因
+    """
+    valid_titles: list[str] = []
+    observed_episodes: set[int] = set()
+    pack_resources_by_count: dict[int, set[str]] = {}
     samples: list[str] = []
+    dropped_reasons: dict[str, int] = {}
+    flags = {
+        "saw_bare_range": False,
+        "saw_incomplete_pack": False,
+        "saw_season_mismatch": False,
+        "saw_edition_variant": False,
+        "saw_non_regular": False,
+        "saw_year_mismatch": False,
+        "saw_bad_item": False,
+    }
 
-    for it in raw_items:
-        if isinstance(it, str) and it.strip():
-            titles.append(it.strip())
+    def _drop(reason: str) -> None:
+        dropped_reasons[reason] = dropped_reasons.get(reason, 0) + 1
+
+    bounded_items = raw_items[:MAX_RAW_ITEMS] if isinstance(raw_items, list) else []
+    for it in bounded_items:
+        combined = ""
+        ep_scope: dict[str, Any] | None = None
+        if isinstance(it, str):
+            combined = it.strip()
+            if not combined:
+                continue
+        elif isinstance(it, dict):
+            if isinstance(it.get("torrent"), dict):
+                t_obj = it["torrent"]
+                t_main = str(t_obj.get("title") or "").strip() if isinstance(t_obj.get("title"), (str, int)) else ""
+                t_sub = str(t_obj.get("subtitle") or "").strip() if isinstance(t_obj.get("subtitle"), (str, int)) else ""
+                combined = f"{t_main} {t_sub}".strip()
+            else:
+                for k in ("title", "raw_title", "name", "torrent_title", "subject"):
+                    val = it.get(k)
+                    if isinstance(val, str) and val.strip():
+                        sub = str(it.get("subtitle") or "").strip() if isinstance(it.get("subtitle"), str) else ""
+                        combined = f"{val.strip()} {sub}".strip()
+                        break
+            if "episode_scope" in it and it.get("episode_scope") is not None:
+                if isinstance(it.get("episode_scope"), dict):
+                    ep_scope = it["episode_scope"]
+                else:
+                    flags["saw_bad_item"] = True
+                    _drop("invalid_episode_scope")
+                    continue
+        else:
+            flags["saw_bad_item"] = True
+            _drop("invalid_item_type")
             continue
-        if not isinstance(it, dict):
+
+        cleaned_for_meta = _strip_work_title_tokens(combined, work_title) if combined else ""
+        title_seasons = _extract_torrent_seasons(combined) if combined else set()
+
+        # 1. 多季包与第 0 季/非正片过滤
+        if combined and _MULTI_SEASON_PACK_RE.search(cleaned_for_meta):
+            flags["saw_season_mismatch"] = True
+            _drop("multi_season_pack")
+            continue
+        if len(title_seasons) > 1:
+            flags["saw_season_mismatch"] = True
+            _drop("multi_season_title")
+            continue
+        if 0 in title_seasons:
+            flags["saw_non_regular"] = True
+            _drop("season_zero")
             continue
 
-        # MediaFlow Open API v1 四块白名单结构：torrent + episode_scope
-        if isinstance(it.get("torrent"), dict):
-            t_obj = it["torrent"]
-            t_main = str(t_obj.get("title") or "").strip()
-            t_sub = str(t_obj.get("subtitle") or "").strip()
-            combined = f"{t_main} {t_sub}".strip()
-            if combined:
-                titles.append(combined)
+        # 2. 结构化季号校验与标题季号冲突拦截（无季号且无结构化上下文不得默认第一季）
+        structured_season: int | None = None
+        if ep_scope is not None and ep_scope.get("season_number") is not None:
+            structured_season = _strict_season_int(ep_scope.get("season_number"))
+            if structured_season is None:
+                flags["saw_bad_item"] = True
+                _drop("invalid_season_number")
+                continue
+            if structured_season == 0:
+                flags["saw_non_regular"] = True
+                _drop("season_zero")
+                continue
+            if title_seasons and title_seasons != {structured_season}:
+                flags["saw_season_mismatch"] = True
+                _drop("title_structured_season_conflict")
+                continue
+            if structured_season != season_number:
+                flags["saw_season_mismatch"] = True
+                _drop("season_mismatch")
+                continue
 
-            ep_scope = it.get("episode_scope")
-            if isinstance(ep_scope, dict):
-                sc_season = ep_scope.get("season_number")
-                if sc_season is None or int(sc_season) == season_number:
-                    scope_kind = str(ep_scope.get("scope_kind") or "")
-                    eps = [int(e) for e in (ep_scope.get("episodes") or []) if isinstance(e, int) and e > 0]
-                    if scope_kind in ("verified_season_pack", "claimed_pack") and eps:
-                        pack_cnt = max(len(set(eps)), max(eps))
-                        weight = 3 if scope_kind == "verified_season_pack" else 1
-                        structured_pack_votes[pack_cnt] = structured_pack_votes.get(pack_cnt, 0) + weight
-                        if combined and len(samples) < 5:
+        if title_seasons and title_seasons != {season_number}:
+            flags["saw_season_mismatch"] = True
+            _drop("season_mismatch")
+            continue
+
+        has_reliable_season = (title_seasons == {season_number}) or (structured_season == season_number)
+        if not has_reliable_season:
+            flags["saw_season_mismatch"] = True
+            _drop("missing_season_context")
+            continue
+
+        # 3. 非正片（预告/花絮/特典/SP/OVA）、其他剪辑版本、明显错误年份过滤
+        scope_kind = str((ep_scope or {}).get("scope_kind") or "").strip().lower()
+        if scope_kind in ("special", "trailer", "extra", "non_regular"):
+            flags["saw_non_regular"] = True
+            _drop("non_regular_scope")
+            continue
+        if combined and _NON_REGULAR_TITLE_RE.search(cleaned_for_meta):
+            flags["saw_non_regular"] = True
+            _drop("non_regular_title")
+            continue
+        if combined and _EDITION_VARIANT_RE.search(cleaned_for_meta):
+            flags["saw_edition_variant"] = True
+            _drop("edition_variant")
+            continue
+        if expected_year is not None and combined:
+            years_in_title = {int(ym.group(1)) for ym in _YEAR_TOKEN_RE.finditer(cleaned_for_meta)}
+            if years_in_title and all(abs(y - expected_year) > 1 for y in years_in_title):
+                flags["saw_year_mismatch"] = True
+                _drop("year_mismatch")
+                continue
+
+        res_fp = _canonical_resource_fingerprint(it, combined or f"structured:{season_number}:{ep_scope}")
+        is_ongoing = bool(combined and _ONGOING_QUALIFIER_RE.search(cleaned_for_meta))
+        has_gapped_scope = False
+        scope_contiguous_max: int | None = None
+
+        # 4. 结构化 episode_scope 校验（严禁 max(episodes) 充当整季包，标准连续编号须覆盖 1..N 无缺口）
+        if ep_scope is not None:
+            eps_sorted, had_bad_ep = _parse_scope_episodes(ep_scope.get("episodes"))
+            if had_bad_ep:
+                flags["saw_bad_item"] = True
+                if not eps_sorted:
+                    _drop("invalid_scope_episodes")
+                    continue
+            if eps_sorted:
+                bounded_eps = [e for e in eps_sorted if 1 <= e <= max_ep_bound]
+                observed_episodes.update(bounded_eps)
+                max_ep_in_scope = max(eps_sorted)
+                is_contiguous_from_1 = (eps_sorted == list(range(1, max_ep_in_scope + 1)))
+                if scope_kind in ("verified_season_pack", "claimed_pack"):
+                    if not is_contiguous_from_1:
+                        has_gapped_scope = True
+                        flags["saw_incomplete_pack"] = True
+                    else:
+                        scope_contiguous_max = max_ep_in_scope
+                        if scope_kind == "verified_season_pack" and not is_ongoing:
+                            pack_resources_by_count.setdefault(max_ep_in_scope, set()).add(res_fp)
+                            if combined and len(samples) < 5 and combined[:120] not in samples:
+                                samples.append(combined[:120])
+                        elif scope_kind == "claimed_pack":
+                            # claimed_pack 不能单独确认，仅在后续同时具有明确完结声明时采纳
+                            pass
+
+        if combined:
+            valid_titles.append(combined)
+
+        # 5. 标题区间、单集与明确完结声明解析
+        if combined:
+            explicit_counts: set[int] = set()
+            if not is_ongoing:
+                for pat in _EXPLICIT_TOTAL_COUNT_PATTERNS:
+                    for m in pat.finditer(cleaned_for_meta):
+                        c_val = _strict_pos_int(m.group(1))
+                        if c_val is not None:
+                            explicit_counts.add(c_val)
+
+            contiguous_ranges: set[int] = set()
+            for pat in _CONTIGUOUS_FROM_ONE_PATTERNS:
+                for m in pat.finditer(cleaned_for_meta):
+                    r_end = _strict_pos_int(m.group(1))
+                    if r_end is not None and r_end <= max_ep_bound:
+                        contiguous_ranges.add(r_end)
+                        observed_episodes.update(range(1, r_end + 1))
+
+            for pat in SINGLE_EP_PATTERNS:
+                for m in pat.finditer(cleaned_for_meta):
+                    g1 = _strict_pos_int(m.group(1))
+                    g2 = _strict_pos_int(m.group(2)) if m.lastindex and m.lastindex >= 2 else None
+                    if g1 is not None and g1 not in _VIDEO_NOISE_NUMBERS and g1 <= max_ep_bound:
+                        if g2 is not None and g2 not in _VIDEO_NOISE_NUMBERS and g1 <= g2 <= max_ep_bound:
+                            observed_episodes.update(range(g1, g2 + 1))
+                        else:
+                            observed_episodes.add(g1)
+
+            has_finish_word = (not is_ongoing) and bool(_STRONG_FINISH_WORD_RE.search(cleaned_for_meta))
+            has_any_complete_kw = (not is_ongoing) and bool(COMPLETE_KEYWORD_RE.search(cleaned_for_meta))
+
+            if (contiguous_ranges or scope_contiguous_max) and (is_ongoing or not has_any_complete_kw):
+                if scope_kind != "verified_season_pack":
+                    flags["saw_bare_range"] = True
+            elif scope_kind == "claimed_pack" and scope_contiguous_max and not has_any_complete_kw:
+                flags["saw_incomplete_pack"] = True
+
+            if not is_ongoing and not has_gapped_scope:
+                # 路径 A：具有 1..N 完整连续覆盖（标题 E01-EN 或结构化 1..N）且带明确完结声明，且无数字自相矛盾
+                covered_n_set = set(contiguous_ranges)
+                if scope_contiguous_max is not None:
+                    covered_n_set.add(scope_contiguous_max)
+                for cov_n in covered_n_set:
+                    if has_any_complete_kw and (not explicit_counts or explicit_counts == {cov_n}):
+                        pack_resources_by_count.setdefault(cov_n, set()).add(res_fp)
+                        if len(samples) < 5 and combined[:120] not in samples:
                             samples.append(combined[:120])
-                    elif scope_kind in ("single_episode", "multi_episode") and eps:
-                        structured_max_ep = max(structured_max_ep, max(eps))
-            continue
 
-        for k in ("title", "raw_title", "name", "torrent_title", "subject"):
-            val = it.get(k)
-            if isinstance(val, str) and val.strip():
-                sub = str(it.get("subtitle") or "").strip()
-                titles.append(f"{val.strip()} {sub}".strip())
-                break
+                # 路径 B：显式“全N集/共N集”同时伴随独立完结词（Complete / 完结 / 全集 / FIN / END）且无冲突区间
+                if len(explicit_counts) == 1 and has_finish_word:
+                    exp_n = next(iter(explicit_counts))
+                    if not covered_n_set or covered_n_set == {exp_n}:
+                        pack_resources_by_count.setdefault(exp_n, set()).add(res_fp)
+                        if len(samples) < 5 and combined[:120] not in samples:
+                            samples.append(combined[:120])
 
-    return titles, structured_pack_votes, structured_max_ep, samples
+    max_ep_seen = max(observed_episodes) if observed_episodes else 0
+    complete_votes = {cnt: len(fps) for cnt, fps in pack_resources_by_count.items() if fps}
+    return {
+        "titles": valid_titles,
+        "observed_episodes": observed_episodes,
+        "max_ep_seen": max_ep_seen,
+        "pack_resources_by_count": pack_resources_by_count,
+        "complete_votes": complete_votes,
+        "samples": samples[:5],
+        "dropped_reasons": dropped_reasons,
+        "flags": flags,
+    }
+
+
+def _extract_titles_and_scopes(raw_items: list[Any], season_number: int) -> tuple[list[str], dict[int, int], int, list[str]]:
+    """兼容入口：对输入严格校验并返回 (有效本季标题, 去重整季包计数, 最高观测集号, 样例)。"""
+    valid_season = _strict_season_int(season_number)
+    if valid_season is None or valid_season <= 0:
+        return [], {}, 0, []
+    norm = _normalize_pt_evidence(raw_items, valid_season, max_ep_bound=MAX_EPISODE_NUMBER)
+    return norm["titles"], norm["complete_votes"], norm["max_ep_seen"], norm["samples"]
+
+
+def _detect_edition_mismatch(
+    cand_values: list[int],
+    *,
+    source_runtimes: dict[str, int] | None = None,
+    episode_runtimes: Iterable[int] | None = None,
+    has_split_episode_group: bool = False,
+) -> tuple[bool, dict[str, Any] | None]:
+    """
+    核查 10×90 分钟 vs 20×45 分钟剪辑版本差异或上下部分季差异：
+    仅 2 倍等倍数关系只触发核查，存在时长反比吻合或分季分组证据时才判定 edition_mismatch。
+    """
+    if len(cand_values) < 2:
+        return False, None
+    low_c = min(cand_values)
+    high_c = max(cand_values)
+    if low_c <= 0 or high_c <= low_c:
+        return False, None
+    ep_ratio = high_c / low_c
+    is_multiple_like = abs(ep_ratio - round(ep_ratio)) <= 0.15 and ep_ratio >= 1.5
+    if has_split_episode_group and is_multiple_like:
+        return True, {
+            "reason": "split_episode_group_boundary",
+            "candidates": [low_c, high_c],
+        }
+
+    rt_pool: list[int] = []
+    if isinstance(source_runtimes, dict):
+        for v in source_runtimes.values():
+            iv = _strict_pos_int(v, max_val=600)
+            if iv is not None and iv >= 10:
+                rt_pool.append(iv)
+    if episode_runtimes is not None:
+        for v in episode_runtimes:
+            iv = _strict_pos_int(v, max_val=600)
+            if iv is not None and iv >= 10:
+                rt_pool.append(iv)
+
+    if len(set(rt_pool)) >= 2 and is_multiple_like:
+        min_rt = min(rt_pool)
+        max_rt = max(rt_pool)
+        rt_ratio = max_rt / min_rt
+        if rt_ratio >= 1.6 and abs((high_c * min_rt) - (low_c * max_rt)) <= 0.25 * (high_c * min_rt):
+            return True, {
+                "reason": "runtime_cut_inversion",
+                "short_cut": {"episodes": high_c, "runtime_min": min_rt},
+                "long_cut": {"episodes": low_c, "runtime_min": max_rt},
+            }
+    return False, None
 
 
 def analyze_pt_torrents_for_episodes(
     pt_payload: Any,
     *,
     season_number: int,
-    tmdb_episodes: int,
-    douban_episodes: int,
+    tmdb_episodes: int | None = None,
+    douban_episodes: int | None = None,
+    extra_candidates: dict[str, int] | None = None,
+    aired_regular_episodes: Iterable[int] | None = None,
+    scheduled_future_episodes: Iterable[int] | None = None,
+    non_regular_episodes: Iterable[int] | None = None,
+    expected_year: int | None = None,
+    work_title: str = "",
+    source_runtimes: dict[str, int] | None = None,
+    episode_runtimes: Iterable[int] | None = None,
+    has_split_episode_group: bool = False,
 ) -> dict[str, Any]:
     """
-    从 MediaFlow Open API v1 (/api/open/v1/pt/search) 响应信封或种子列表中印证 TMDB vs 豆瓣总集数：
-    1. 优先消费 MediaFlow 原生 `arbiter_summary`（`complete_pack_consensus` 整季包共识 + 4 层防噪声 `max_observed_episode`）；
-    2. 结合单条 `episode_scope`（`verified_season_pack` / `claimed_pack`）与本地标题正则解析交叉印证；
-    3. 未达确定性结论（如连载前期）返回 `verified_episodes=None`，由融合引擎暂定并交定时调度器自动重抓自愈。
+    纯函数集数裁决器（v2 规范化与强证据规则）：
+    1. 先统一规范化并合并 arbiter_summary、结构化 episode_scope、种子标题与同版已播/未来正片分集，绝不提前返回；
+    2. 过滤异季、跨季、S00/预告/花絮、错误年份、缺口清单与“更新至”未完结条目，裸区间不作完结整季包；
+    3. 按资源指纹去重，10 集包与 20 集包矛盾时一律挂起 consensus_conflict，绝不按转载次数胜出；
+    4. 结合同版已播正片下限、未来排期与剪辑时长/分季核查，区分已观测最高集、暂用值与最终确认值。
     """
-    low_cand = min(tmdb_episodes, douban_episodes)
-    high_cand = max(tmdb_episodes, douban_episodes)
-    candidates_set = {tmdb_episodes, douban_episodes}
-
-    # 先识别 query_mediaflow_pt 透传的显式状态（202 未完成 / 超时 / 未配置 / 报错）
-    if isinstance(pt_payload, dict) and pt_payload.get("_pt_status"):
-        pt_st = str(pt_payload["_pt_status"])
-        reason_map = {
-            "not_configured": ("MediaFlow PT 未启用或未配置", "pt_not_configured"),
-            "pending_202": ("MediaFlow PT 异步检索 202 尚未完成，已排入自动复核", "pt_async_202_pending"),
-            "timeout": ("MediaFlow PT 检索超时，已排入自动复核", "pt_timeout"),
-            "error": (f"MediaFlow PT 检索异常: {pt_payload.get('error') or 'unknown'}", "pt_error"),
-        }
-        r_text, r_code = reason_map.get(pt_st, (f"MediaFlow PT 状态异常({pt_st})", f"pt_{pt_st}"))
+    valid_season = _strict_season_int(season_number)
+    if valid_season is None or valid_season <= 0:
         return {
-            "pt_status": pt_st,
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "invalid_input",
+            "evidence_level": "unavailable",
+            "verified_episodes": None,
+            "confirmed_episodes": None,
+            "tentative_episodes": None,
+            "observed_max_episode": 0,
+            "evidence_lower_bound": None,
+            "needs_recheck": valid_season != 0,
+            "needs_recheck_reason": "invalid_season_number",
+            "reason": f"季号无效({season_number!r})，跳过正片季集数裁决",
+            "matched_torrents": 0,
+            "max_ep_seen": 0,
+            "complete_votes": {},
+            "samples": [],
+        }
+
+    cand_map: dict[str, int] = {}
+    t_ep = _strict_pos_int(tmdb_episodes)
+    d_ep = _strict_pos_int(douban_episodes)
+    if t_ep is not None:
+        cand_map["tmdb"] = t_ep
+    if d_ep is not None:
+        cand_map["douban"] = d_ep
+    if isinstance(extra_candidates, dict):
+        for k, v in extra_candidates.items():
+            iv = _strict_pos_int(v)
+            if iv is not None and str(k) not in cand_map:
+                cand_map[str(k)] = iv
+
+    candidates_set = set(cand_map.values())
+    sorted_cands = sorted(candidates_set)
+    if not sorted_cands:
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "invalid_input",
             "evidence_level": "unavailable",
             "verified_episodes": None,
             "confirmed_episodes": None,
@@ -158,243 +623,485 @@ def analyze_pt_torrents_for_episodes(
             "observed_max_episode": 0,
             "evidence_lower_bound": None,
             "needs_recheck": True,
+            "needs_recheck_reason": "invalid_candidates",
+            "reason": "缺少有效的上游候选总集数",
+            "matched_torrents": 0,
+            "max_ep_seen": 0,
+            "complete_votes": {},
+            "samples": [],
+        }
+
+    low_cand = sorted_cands[0]
+    high_cand = sorted_cands[-1]
+    _ = non_regular_episodes  # 非正片显式隔离，绝不混入正片下限
+
+    aired_reg_set = {
+        v for x in (aired_regular_episodes or ()) if (v := _strict_pos_int(x)) is not None
+    }
+    future_reg_set = {
+        v for x in (scheduled_future_episodes or ()) if (v := _strict_pos_int(x)) is not None
+    }
+    max_aired_regular = max(aired_reg_set) if aired_reg_set else 0
+    max_future_regular = max(future_reg_set) if future_reg_set else 0
+
+    # 剪辑版本/分季边界核查（10×90min vs 20×45min 或上下部分属不同季）
+    is_edition_conflict, edition_detail = _detect_edition_mismatch(
+        sorted_cands,
+        source_runtimes=source_runtimes,
+        episode_runtimes=episode_runtimes,
+        has_split_episode_group=has_split_episode_group,
+    )
+
+    # 先识别 query_mediaflow_pt 透传的显式未就绪/未请求状态，但仍结合本地已知正片分集检验
+    if isinstance(pt_payload, dict) and pt_payload.get("_pt_status"):
+        pt_st = str(pt_payload["_pt_status"])
+        reason_map = {
+            "not_requested": ("本轮未请求 MediaFlow PT（非分歧范围或沿用既有证据）", "pt_not_requested"),
+            "not_configured": ("MediaFlow PT 未启用或未配置", "pt_not_configured"),
+            "pending_202": ("MediaFlow PT 异步检索 202 尚未完成，已排入自动复核", "pt_async_202_pending"),
+            "timeout": ("MediaFlow PT 检索超时，已排入自动复核", "pt_timeout"),
+            "error": (f"MediaFlow PT 检索异常: {pt_payload.get('error') or 'unknown'}", "pt_error"),
+            "recheck_after_unlock": ("人工解锁后待重新取证复核", "pt_recheck_after_unlock"),
+        }
+        r_text, r_code = reason_map.get(pt_st, (f"MediaFlow PT 状态异常({pt_st})", f"pt_{pt_st}"))
+        obs_max = max_aired_regular
+        if is_edition_conflict:
+            return {
+                "rule_version": PT_RULE_VERSION,
+                "pt_status": "edition_mismatch",
+                "evidence_level": "conflict",
+                "verified_episodes": None,
+                "confirmed_episodes": None,
+                "tentative_episodes": None,
+                "observed_max_episode": obs_max,
+                "evidence_lower_bound": obs_max or None,
+                "needs_recheck": True,
+                "needs_recheck_reason": "edition_mismatch",
+                "edition_candidates": edition_detail,
+                "reason": "检测到不同剪辑时长或分季版本差异，保留原始分集并继续核查映射",
+                "matched_torrents": 0,
+                "max_ep_seen": obs_max,
+                "complete_votes": {},
+                "samples": [],
+            }
+        if obs_max > high_cand or max_future_regular > high_cand:
+            return {
+                "rule_version": PT_RULE_VERSION,
+                "pt_status": "out_of_range",
+                "evidence_level": "conflict",
+                "verified_episodes": None,
+                "confirmed_episodes": None,
+                "tentative_episodes": None,
+                "observed_max_episode": obs_max,
+                "evidence_lower_bound": obs_max or None,
+                "needs_recheck": True,
+                "needs_recheck_reason": "out_of_range",
+                "reason": f"同版正片已达第 {max(obs_max, max_future_regular)} 集，超出全部上游候选 {sorted_cands}",
+                "matched_torrents": 0,
+                "max_ep_seen": obs_max,
+                "complete_votes": {},
+                "samples": [],
+            }
+        tentative_lb: int | None = None
+        if len(sorted_cands) == 2 and low_cand < obs_max <= high_cand:
+            tentative_lb = high_cand
+            r_code = "higher_regular_episode"
+        elif len(sorted_cands) == 2 and low_cand < max_future_regular <= high_cand:
+            tentative_lb = high_cand
+            r_code = "future_episode_conflict"
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": pt_st,
+            "evidence_level": "tentative_lower_bound" if tentative_lb else "unavailable",
+            "verified_episodes": tentative_lb,
+            "confirmed_episodes": None,
+            "tentative_episodes": tentative_lb,
+            "observed_max_episode": obs_max,
+            "evidence_lower_bound": obs_max or None,
+            "needs_recheck": True,
             "needs_recheck_reason": r_code,
             "reason": r_text,
             "matched_torrents": 0,
-            "max_ep_seen": 0,
+            "max_ep_seen": obs_max,
             "complete_votes": {},
             "samples": [],
         }
 
     arbiter, raw_items = _unwrap_open_v1_payload(pt_payload)
-    titles, complete_votes, max_ep_seen, evidence_samples = _extract_titles_and_scopes(raw_items, season_number)
+    max_ep_bound = max(high_cand + 24, 100)
+    norm = _normalize_pt_evidence(
+        raw_items,
+        valid_season,
+        max_ep_bound=max_ep_bound,
+        expected_year=_strict_int(expected_year, min_val=1900, max_val=2100),
+        work_title=work_title,
+    )
 
-    # 第一优先级：直接读取 MediaFlow Open API v1 原生 arbiter_summary
+    pack_resources_by_count: dict[int, set[str]] = {
+        k: set(v) for k, v in norm["pack_resources_by_count"].items()
+    }
+    pt_max_ep = int(norm["max_ep_seen"])
+    evidence_samples: list[str] = list(norm["samples"])
+    matched_count = len(norm["titles"])
+    arbiter_conflict = False
+    arbiter_sites_str = ""
+    arbiter_unit = "集"
+    arbiter_matched_torrents = 0
+
+    # 合并 MediaFlow arbiter_summary（不提前返回，须与明细、已播正片及未来排期交叉核验）
     if isinstance(arbiter, dict):
-        arb_max = int(arbiter.get("max_observed_episode") or 0)
-        if arb_max > max_ep_seen:
-            max_ep_seen = arb_max
-        stats = arbiter.get("stats") or {}
-        total_verified = int(stats.get("total_verified") or len(titles))
-        consensus = arbiter.get("complete_pack_consensus") or {}
+        arb_season = arbiter.get("season_number", arbiter.get("season"))
+        arb_season_ok = True
+        if arb_season is not None:
+            parsed_arb_s = _strict_season_int(arb_season)
+            if parsed_arb_s != valid_season:
+                arb_season_ok = False
+                norm["flags"]["saw_season_mismatch"] = True
 
-        if consensus.get("conflict"):
-            return {
-                "pt_status": "consensus_conflict",
-                "evidence_level": "conflict",
-                "verified_episodes": None,
-                "confirmed_episodes": None,
-                "tentative_episodes": None,
-                "observed_max_episode": max_ep_seen,
-                "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
-                "needs_recheck": True,
-                "needs_recheck_reason": "pt_consensus_conflict",
-                "reason": f"MediaFlow PT 整季包共识存在冲突 ({consensus.get('conflict')})，继续自动复核",
-                "matched_torrents": total_verified,
-                "max_ep_seen": max_ep_seen,
-                "complete_votes": complete_votes,
-                "samples": evidence_samples[:5],
-            }
+        if arb_season_ok:
+            arb_max = _strict_pos_int(arbiter.get("max_observed_episode"), max_val=max_ep_bound) or 0
+            if arb_max > pt_max_ep:
+                pt_max_ep = arb_max
+            stats = arbiter.get("stats") if isinstance(arbiter.get("stats"), dict) else {}
+            total_verified = (
+                _strict_pos_int(stats.get("total_verified"))
+                or _strict_pos_int(arbiter.get("total_verified_items"))
+                or matched_count
+            )
+            matched_count = max(matched_count, total_verified)
 
-        if consensus.get("has_consensus") and isinstance(consensus.get("count"), int):
-            c_cnt = int(consensus["count"])
-            if c_cnt in candidates_set and (max_ep_seen == 0 or max_ep_seen <= c_cnt):
-                sites_str = ",".join(consensus.get("sites") or []) or "PT"
-                sample_str = str(consensus.get("sample") or "").strip()
-                if sample_str and sample_str not in evidence_samples:
-                    evidence_samples.insert(0, sample_str[:120])
-                return {
-                    "pt_status": "complete_pack_consensus",
-                    "evidence_level": "confirmed_complete_pack",
-                    "verified_episodes": c_cnt,
-                    "confirmed_episodes": c_cnt,
-                    "tentative_episodes": None,
-                    "observed_max_episode": max_ep_seen,
-                    "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
-                    "needs_recheck": False,
-                    "needs_recheck_reason": "",
-                    "reason": (
-                        f"MediaFlow PT 整季包共识印证 ({c_cnt}{consensus.get('unit') or '集'}，"
-                        f"站点: {sites_str}，匹配 {consensus.get('matched_torrents') or 1} 种)"
-                    ),
-                    "matched_torrents": total_verified,
-                    "max_ep_seen": max_ep_seen,
-                    "complete_votes": {c_cnt: int(consensus.get("matched_torrents") or 1)},
-                    "samples": evidence_samples[:5],
-                }
+            consensus = arbiter.get("complete_pack_consensus")
+            if isinstance(consensus, dict):
+                if consensus.get("conflict"):
+                    arbiter_conflict = True
+                elif consensus.get("has_consensus") is True:
+                    c_cnt = _strict_pos_int(consensus.get("count"))
+                    c_unit = str(consensus.get("unit") or "集").strip().lower()
+                    c_season_raw = consensus.get("season_number", consensus.get("season"))
+                    c_season_ok = (
+                        c_season_raw is None or _strict_season_int(c_season_raw) == valid_season
+                    )
+                    sample_str = str(consensus.get("sample") or "").strip() if isinstance(consensus.get("sample"), str) else ""
+                    sample_seasons = _extract_torrent_seasons(sample_str) if sample_str else set()
+                    sample_clean = _strip_work_title_tokens(sample_str, work_title)
+                    sample_conflict = (
+                        bool(sample_seasons and sample_seasons != {valid_season})
+                        or (0 in sample_seasons)
+                        or bool(sample_str and _ONGOING_QUALIFIER_RE.search(sample_clean))
+                        or bool(sample_str and _EDITION_VARIANT_RE.search(sample_clean))
+                        or bool(sample_str and _NON_REGULAR_TITLE_RE.search(sample_clean))
+                    )
+                    if c_cnt is not None and c_unit in _VALID_CONSENSUS_UNITS and c_season_ok and not sample_conflict:
+                        fp = _canonical_resource_fingerprint({}, sample_str) if sample_str else f"arbiter:{valid_season}:{c_cnt}"
+                        pack_resources_by_count.setdefault(c_cnt, set()).add(fp)
+                        arbiter_sites = [str(x) for x in (consensus.get("sites") or []) if isinstance(x, str) and x.strip()]
+                        arbiter_sites_str = ",".join(arbiter_sites) or "PT"
+                        arbiter_unit = str(consensus.get("unit") or "集").strip() or "集"
+                        arbiter_matched_torrents = _strict_pos_int(consensus.get("matched_torrents")) or 1
+                        if sample_str and sample_str[:120] not in evidence_samples:
+                            evidence_samples.insert(0, sample_str[:120])
 
-        if low_cand < arb_max <= high_cand:
-            # 并行新旧口径：仅观测到超过较小候选的集号（如 13 > 12），可排除较小值但不能单独证明较大值(24)已完结
-            return {
-                "pt_status": "observed_lower_bound",
-                "evidence_level": "tentative_lower_bound",
-                "verified_episodes": high_cand,
-                "confirmed_episodes": None,
-                "tentative_episodes": high_cand,
-                "observed_max_episode": arb_max,
-                "evidence_lower_bound": arb_max,
-                "needs_recheck": True,
-                "needs_recheck_reason": "pt_observed_only_no_complete_pack",
-                "reason": (
-                    f"MediaFlow PT 裁决器已观测到最高正片第 {arb_max} 集（排除较小值 {low_cand}），"
-                    f"暂选 {high_cand} 集并保留复核直至出现整季完结包"
-                ),
-                "matched_torrents": total_verified,
-                "max_ep_seen": arb_max,
-                "complete_votes": complete_votes,
-                "samples": evidence_samples[:5],
-            }
+    # 合并同版已播正片作为有效下限；未来排期仅用于排除过小候选，绝不算作已观测/已播
+    observed_max_ep = max(pt_max_ep, max_aired_regular)
+    invalidate_below = max(observed_max_ep, max_future_regular)
+    complete_votes = {cnt: len(fps) for cnt, fps in pack_resources_by_count.items() if fps}
 
-    if not titles and not arbiter:
+    # 0. 版本差异优先挂起，保留原始分集不误认完结
+    if is_edition_conflict:
         return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "edition_mismatch",
+            "evidence_level": "conflict",
+            "verified_episodes": None,
+            "confirmed_episodes": None,
+            "tentative_episodes": None,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
+            "needs_recheck": True,
+            "needs_recheck_reason": "edition_mismatch",
+            "edition_candidates": edition_detail,
+            "reason": "检测到不同剪辑时长或分季版本差异，保留原始分集并继续复核",
+            "matched_torrents": matched_count,
+            "max_ep_seen": observed_max_ep,
+            "complete_votes": complete_votes,
+            "samples": evidence_samples[:5],
+            "dropped_reasons": norm["dropped_reasons"],
+        }
+
+    # 1. 同版正片或排期超出所有上游候选（如候选 10/20 但已核实 E21）-> 全部待查 out_of_range
+    if invalidate_below > high_cand:
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "out_of_range",
+            "evidence_level": "conflict",
+            "verified_episodes": None,
+            "confirmed_episodes": None,
+            "tentative_episodes": None,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
+            "needs_recheck": True,
+            "needs_recheck_reason": "out_of_range",
+            "reason": f"已核实同版正片/排期达第 {invalidate_below} 集，超出全部候选值 {sorted_cands}",
+            "matched_torrents": matched_count,
+            "max_ep_seen": observed_max_ep,
+            "complete_votes": complete_votes,
+            "samples": evidence_samples[:5],
+            "dropped_reasons": norm["dropped_reasons"],
+        }
+
+    # 2. 筛选未被上游同版正片或未来排期排除的候选整季完结包
+    upstream_invalidate_below = max(max_aired_regular, max_future_regular)
+    packs_surviving_upstream = {
+        cnt for cnt in complete_votes if cnt in candidates_set and cnt >= upstream_invalidate_below
+    }
+    candidate_pack_counts = {
+        cnt for cnt in packs_surviving_upstream if cnt >= invalidate_below
+    }
+    raw_candidate_packs_any = {cnt for cnt in complete_votes if cnt in candidates_set}
+
+    # 若两个不同候选均有完结包声明（即便 10 集包被多次转载，或 20 集包标题自身带 E01-E20），一律视为冲突，绝不按转载数裁决
+    if arbiter_conflict or len(packs_surviving_upstream) >= 2:
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "consensus_conflict",
+            "evidence_level": "conflict",
+            "verified_episodes": None,
+            "confirmed_episodes": None,
+            "tentative_episodes": None,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
+            "needs_recheck": True,
+            "needs_recheck_reason": "consensus_conflict",
+            "reason": f"MediaFlow PT 完结整季包存在冲突候选 ({sorted(packs_surviving_upstream) or 'arbiter_conflict'})，暂挂冲突继续复核",
+            "matched_torrents": matched_count,
+            "max_ep_seen": observed_max_ep,
+            "complete_votes": complete_votes,
+            "samples": evidence_samples[:5],
+            "dropped_reasons": norm["dropped_reasons"],
+        }
+
+    # 超过两个上游候选值时，两者都不确认为最终值
+    if len(sorted_cands) == 2 and len(candidate_pack_counts) == 1:
+        confirmed_cnt = next(iter(candidate_pack_counts))
+        vote_n = max(complete_votes.get(confirmed_cnt, 1), arbiter_matched_torrents)
+        if arbiter_sites_str:
+            reason_txt = (
+                f"MediaFlow PT 整季包共识印证 ({confirmed_cnt}{arbiter_unit}，"
+                f"站点: {arbiter_sites_str}，匹配 {vote_n} 种)"
+            )
+        else:
+            src_label = "豆瓣" if d_ep == confirmed_cnt and t_ep != confirmed_cnt else "TMDB"
+            reason_txt = f"MediaFlow PT 完结全集强证据印证 {src_label} 口径 ({confirmed_cnt} 集，独立资源 {vote_n} 份)"
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": "complete_pack_consensus",
+            "evidence_level": "confirmed_complete_pack",
+            "verified_episodes": confirmed_cnt,
+            "confirmed_episodes": confirmed_cnt,
+            "tentative_episodes": None,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
+            "needs_recheck": False,
+            "needs_recheck_reason": "",
+            "decision_reason": "complete_pack_consensus",
+            "reason": reason_txt,
+            "matched_torrents": matched_count,
+            "max_ep_seen": observed_max_ep,
+            "complete_votes": {**complete_votes, confirmed_cnt: vote_n},
+            "samples": evidence_samples[:5],
+            "dropped_reasons": norm["dropped_reasons"],
+        }
+
+    # 3. 较小候选被同版已播正片、PT 高集号或未来排期排除 -> 暂取较大候选并保留复核
+    if len(sorted_cands) == 2 and low_cand < invalidate_below <= high_cand:
+        if max_aired_regular > low_cand or (raw_candidate_packs_any and low_cand in raw_candidate_packs_any and observed_max_ep > low_cand):
+            recheck_code = "higher_regular_episode"
+            reason_txt = (
+                f"已核实同版正片达第 {observed_max_ep} 集（排除较小候选 {low_cand}），"
+                f"暂选 {high_cand} 集并继续复核完结证据"
+            )
+            status_code = "observed_lower_bound"
+        elif observed_max_ep <= low_cand and max_future_regular > low_cand:
+            recheck_code = "future_episode_conflict"
+            reason_txt = (
+                f"同版存在未来已排期正片第 {max_future_regular} 集（阻止过早确认 {low_cand} 集，不计入已播），"
+                f"暂选 {high_cand} 集并继续复核"
+            )
+            status_code = "inconclusive"
+        else:
+            recheck_code = "observed_lower_bound"
+            reason_txt = (
+                f"MediaFlow PT 已观测到最高正片第 {observed_max_ep} 集（排除较小值 {low_cand}），"
+                f"暂选 {high_cand} 集并保留复核直至出现整季完结包"
+            )
+            status_code = "observed_lower_bound"
+        return {
+            "rule_version": PT_RULE_VERSION,
+            "pt_status": status_code,
+            "evidence_level": "tentative_lower_bound",
+            "verified_episodes": high_cand,
+            "confirmed_episodes": None,
+            "tentative_episodes": high_cand,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
+            "needs_recheck": True,
+            "needs_recheck_reason": recheck_code,
+            "reason": reason_txt,
+            "matched_torrents": matched_count,
+            "max_ep_seen": observed_max_ep,
+            "complete_votes": complete_votes,
+            "samples": evidence_samples[:5],
+            "dropped_reasons": norm["dropped_reasons"],
+        }
+
+    # 4. 未排除任何候选：区分无匹配、异季排除、缺口包、裸区间、多候选与普通单集证据不足
+    flags = norm["flags"]
+    if matched_count == 0 and not isinstance(arbiter, dict):
+        if flags["saw_season_mismatch"]:
+            r_code = "season_mismatch"
+            r_msg = "PT 检索结果均因季号不符或缺少可靠季上下文被排除"
+        elif flags["saw_edition_variant"]:
+            r_code = "edition_mismatch"
+            r_msg = "PT 检索结果属于其他剪辑版本，不混入主版本确认"
+        else:
+            r_code = "pt_no_results"
+            r_msg = "PT 未搜到匹配本季的有效正片资源"
+        return {
+            "rule_version": PT_RULE_VERSION,
             "pt_status": "no_results",
             "evidence_level": "unavailable",
             "verified_episodes": None,
             "confirmed_episodes": None,
             "tentative_episodes": None,
-            "observed_max_episode": 0,
-            "evidence_lower_bound": None,
+            "observed_max_episode": observed_max_ep,
+            "evidence_lower_bound": observed_max_ep or None,
             "needs_recheck": True,
-            "needs_recheck_reason": "pt_no_results",
-            "reason": "PT 未搜到匹配资源",
+            "needs_recheck_reason": r_code,
+            "reason": r_msg,
             "matched_torrents": 0,
-            "max_ep_seen": 0,
+            "max_ep_seen": observed_max_ep,
             "complete_votes": {},
             "samples": [],
+            "dropped_reasons": norm["dropped_reasons"],
         }
 
-    # 第二优先级：扫描单条种子标题与集号范围
-    matched_count = 0
-    for title in titles:
-        t_seasons = _extract_torrent_seasons(title)
-        if len(t_seasons) > 1:
-            continue
-        if t_seasons and season_number not in t_seasons:
-            continue
-        if season_number >= 2 and not t_seasons:
-            continue
-
-        matched_count += 1
-
-        found_full_in_title: set[int] = set()
-        for pat in FULL_COUNT_PATTERNS:
-            for m in pat.finditer(title):
-                cnt = int(m.group(1))
-                if 1 <= cnt <= 2000:
-                    found_full_in_title.add(cnt)
-
-        has_complete_kw = bool(COMPLETE_KEYWORD_RE.search(title))
-        for cnt in found_full_in_title:
-            weight = 2 if has_complete_kw else 1
-            if cnt in candidates_set:
-                complete_votes[cnt] = complete_votes.get(cnt, 0) + weight
-                if len(evidence_samples) < 5 and title[:120] not in evidence_samples:
-                    evidence_samples.append(title[:120])
-
-        for pat in SINGLE_EP_PATTERNS:
-            for m in pat.finditer(title):
-                for grp in (m.group(1), m.group(2)):
-                    if grp and grp.isdigit():
-                        ep_n = int(grp)
-                        if 1 <= ep_n <= high_cand + 12 and ep_n not in (1080, 2160, 720, 480, 2025):
-                            if ep_n > max_ep_seen:
-                                max_ep_seen = ep_n
-                                if ep_n > low_cand and len(evidence_samples) < 5 and title[:120] not in evidence_samples:
-                                    evidence_samples.append(title[:120])
-
-    # 优先采信明确完结整季包投票（确认态），再退回观测下限（暂定态）
-    v_tmdb = complete_votes.get(tmdb_episodes, 0)
-    v_douban = complete_votes.get(douban_episodes, 0)
-    if v_tmdb > 0 or v_douban > 0:
-        if v_tmdb == v_douban:
-            return {
-                "pt_status": "consensus_conflict",
-                "evidence_level": "conflict",
-                "verified_episodes": None,
-                "confirmed_episodes": None,
-                "tentative_episodes": None,
-                "observed_max_episode": max_ep_seen,
-                "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
-                "needs_recheck": True,
-                "needs_recheck_reason": "pt_consensus_conflict",
-                "reason": f"MediaFlow PT 完结包投票平票冲突 ({tmdb_episodes}集:{v_tmdb} vs {douban_episodes}集:{v_douban})，继续自动复核",
-                "matched_torrents": matched_count,
-                "max_ep_seen": max_ep_seen,
-                "complete_votes": complete_votes,
-                "samples": evidence_samples[:5],
-            }
-        if v_douban > v_tmdb and max_ep_seen <= douban_episodes:
-            return {
-                "pt_status": "complete_pack_consensus",
-                "evidence_level": "confirmed_complete_pack",
-                "verified_episodes": douban_episodes,
-                "confirmed_episodes": douban_episodes,
-                "tentative_episodes": None,
-                "observed_max_episode": max_ep_seen,
-                "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
-                "needs_recheck": False,
-                "needs_recheck_reason": "",
-                "reason": f"MediaFlow PT 完结全集资源印证豆瓣口径 ({douban_episodes} 集，命中权重 {v_douban}:{v_tmdb})",
-                "matched_torrents": matched_count,
-                "max_ep_seen": max_ep_seen,
-                "complete_votes": complete_votes,
-                "samples": evidence_samples[:5],
-            }
-        if v_tmdb > v_douban and max_ep_seen <= tmdb_episodes:
-            return {
-                "pt_status": "complete_pack_consensus",
-                "evidence_level": "confirmed_complete_pack",
-                "verified_episodes": tmdb_episodes,
-                "confirmed_episodes": tmdb_episodes,
-                "tentative_episodes": None,
-                "observed_max_episode": max_ep_seen,
-                "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
-                "needs_recheck": False,
-                "needs_recheck_reason": "",
-                "reason": f"MediaFlow PT 完结全集资源印证 TMDB 口径 ({tmdb_episodes} 集，命中权重 {v_tmdb}:{v_douban})",
-                "matched_torrents": matched_count,
-                "max_ep_seen": max_ep_seen,
-                "complete_votes": complete_votes,
-                "samples": evidence_samples[:5],
-            }
-
-    if low_cand < max_ep_seen <= high_cand:
-        return {
-            "pt_status": "observed_lower_bound",
-            "evidence_level": "tentative_lower_bound",
-            "verified_episodes": high_cand,
-            "confirmed_episodes": None,
-            "tentative_episodes": high_cand,
-            "observed_max_episode": max_ep_seen,
-            "evidence_lower_bound": max_ep_seen,
-            "needs_recheck": True,
-            "needs_recheck_reason": "pt_observed_only_no_complete_pack",
-            "reason": (
-                f"MediaFlow PT 已检测到第 {max_ep_seen} 集资源（排除较小值 {low_cand}），"
-                f"暂选 {high_cand} 集并保留复核直至出现整季完结包"
-            ),
-            "matched_torrents": matched_count,
-            "max_ep_seen": max_ep_seen,
-            "complete_votes": complete_votes,
-            "samples": evidence_samples[:5],
-        }
+    if len(sorted_cands) > 2:
+        inc_code = "multi_candidate_conflict"
+    elif flags["saw_incomplete_pack"]:
+        inc_code = "incomplete_pack"
+    elif flags["saw_bare_range"]:
+        inc_code = "range_only"
+    else:
+        inc_code = "insufficient_evidence"
 
     return {
-        "pt_status": "no_results" if matched_count == 0 else "inconclusive",
-        "evidence_level": "unavailable" if matched_count == 0 else "inconclusive",
+        "rule_version": PT_RULE_VERSION,
+        "pt_status": "inconclusive",
+        "evidence_level": "inconclusive",
         "verified_episodes": None,
         "confirmed_episodes": None,
         "tentative_episodes": None,
-        "observed_max_episode": max_ep_seen,
-        "evidence_lower_bound": max_ep_seen if max_ep_seen > 0 else None,
+        "observed_max_episode": observed_max_ep,
+        "evidence_lower_bound": observed_max_ep or None,
         "needs_recheck": True,
-        "needs_recheck_reason": "pt_no_results" if matched_count == 0 else "pt_inconclusive",
-        "reason": f"PT 当前最高仅见 E{max_ep_seen:02d}（共匹配 {matched_count} 条种子），尚不足以区分 {tmdb_episodes} 与 {douban_episodes} 集",
+        "needs_recheck_reason": inc_code,
+        "reason": (
+            f"PT 当前最高仅见 E{observed_max_ep:02d}（有效匹配 {matched_count} 条，原因: {inc_code}），"
+            f"尚不足以确认完结总集数 {sorted_cands}"
+        ),
         "matched_torrents": matched_count,
-        "max_ep_seen": max_ep_seen,
+        "max_ep_seen": observed_max_ep,
         "complete_votes": complete_votes,
         "samples": evidence_samples[:5],
+        "dropped_reasons": norm["dropped_reasons"],
     }
+
+
+def legacy_analyze_pt_for_shadow(
+    pt_payload: Any,
+    *,
+    season_number: int,
+    tmdb_episodes: int,
+    douban_episodes: int,
+) -> dict[str, Any]:
+    """仅用于 shadow/legacy 开关下的本地旧规则对比（捕获旧版异常，绝不额外访问网络）。"""
+    try:
+        low_cand = min(tmdb_episodes, douban_episodes)
+        high_cand = max(tmdb_episodes, douban_episodes)
+        cands = {tmdb_episodes, douban_episodes}
+        if isinstance(pt_payload, dict) and pt_payload.get("_pt_status"):
+            return {"confirmed_episodes": None, "tentative_episodes": None, "pt_status": str(pt_payload["_pt_status"])}
+        arbiter, raw_items = _unwrap_open_v1_payload(pt_payload)
+        votes: dict[int, int] = {}
+        max_ep = 0
+        titles: list[str] = []
+        for it in raw_items:
+            if isinstance(it, str) and it.strip():
+                titles.append(it.strip())
+            elif isinstance(it, dict) and isinstance(it.get("torrent"), dict):
+                t_obj = it["torrent"]
+                combined = f"{t_obj.get('title') or ''} {t_obj.get('subtitle') or ''}".strip()
+                if combined:
+                    titles.append(combined)
+                ep_s = it.get("episode_scope")
+                if isinstance(ep_s, dict):
+                    sc_s = _strict_season_int(ep_s.get("season_number"))
+                    if ep_s.get("season_number") is None or sc_s == season_number:
+                        eps = [v for e in (ep_s.get("episodes") or []) if (v := _strict_pos_int(e)) is not None]
+                        sk = str(ep_s.get("scope_kind") or "")
+                        if sk in ("verified_season_pack", "claimed_pack") and eps:
+                            pc = max(len(set(eps)), max(eps))
+                            votes[pc] = votes.get(pc, 0) + (3 if sk == "verified_season_pack" else 1)
+                        elif sk in ("single_episode", "multi_episode") and eps:
+                            max_ep = max(max_ep, max(eps))
+        if isinstance(arbiter, dict):
+            arb_max = _strict_pos_int(arbiter.get("max_observed_episode")) or 0
+            max_ep = max(max_ep, arb_max)
+            cons = arbiter.get("complete_pack_consensus") or {}
+            if isinstance(cons, dict) and not cons.get("conflict") and cons.get("has_consensus"):
+                cc = _strict_pos_int(cons.get("count"))
+                if cc in cands and (max_ep == 0 or max_ep <= cc):
+                    return {"confirmed_episodes": cc, "tentative_episodes": None, "pt_status": "complete_pack_consensus"}
+            if low_cand < arb_max <= high_cand:
+                return {"confirmed_episodes": None, "tentative_episodes": high_cand, "pt_status": "observed_lower_bound"}
+        old_s_re = re.compile(r"(?:\bS(\d{1,2})\b|\bSeason\s*(\d{1,2})\b|第([一二三四五六七八九十\d]{1,2})季)", re.IGNORECASE)
+        old_full_pats = [
+            re.compile(r"(?:全|共)\s*(\d{1,4})\s*[集期话話]", re.IGNORECASE),
+            re.compile(r"(\d{1,4})\s*[集期话話]全", re.IGNORECASE),
+            re.compile(r"(?:S\d{1,2})?\s*E(?:P)?0*1\s*[-~至–]\s*E?(?:P)?0*(\d{1,4})\b", re.IGNORECASE),
+            re.compile(r"\[\s*0*1\s*[-~–]\s*0*(\d{1,4})\s*\](?:\s*\[?(?:END|FIN|完结|全集)\]?)?", re.IGNORECASE),
+        ]
+        for t in titles:
+            ts: set[int] = set()
+            for m in old_s_re.finditer(t):
+                raw = m.group(1) or m.group(2) or m.group(3) or ""
+                pv = _parse_cn_number(raw)
+                if pv is not None:
+                    ts.add(pv)
+            if len(ts) > 1 or (ts and season_number not in ts) or (season_number >= 2 and not ts):
+                continue
+            found: set[int] = set()
+            for p in old_full_pats:
+                for m in p.finditer(t):
+                    cnt = int(m.group(1))
+                    if 1 <= cnt <= 2000:
+                        found.add(cnt)
+            w = 2 if COMPLETE_KEYWORD_RE.search(t) else 1
+            for cnt in found:
+                if cnt in cands:
+                    votes[cnt] = votes.get(cnt, 0) + w
+        vt = votes.get(tmdb_episodes, 0)
+        vd = votes.get(douban_episodes, 0)
+        if vt > 0 or vd > 0:
+            if vd > vt and max_ep <= douban_episodes:
+                return {"confirmed_episodes": douban_episodes, "tentative_episodes": None, "pt_status": "complete_pack_consensus"}
+            if vt > vd and max_ep <= tmdb_episodes:
+                return {"confirmed_episodes": tmdb_episodes, "tentative_episodes": None, "pt_status": "complete_pack_consensus"}
+        if low_cand < max_ep <= high_cand:
+            return {"confirmed_episodes": None, "tentative_episodes": high_cand, "pt_status": "observed_lower_bound"}
+        return {"confirmed_episodes": None, "tentative_episodes": None, "pt_status": "inconclusive"}
+    except Exception as exc:
+        return {"confirmed_episodes": None, "tentative_episodes": None, "pt_status": f"legacy_error:{type(exc).__name__}"}
 
 
 async def query_mediaflow_pt(
@@ -464,7 +1171,6 @@ async def query_mediaflow_pt(
             if resp.status_code == 200:
                 return resp.json()
 
-            # 处理 HTTP 202 Accepted 异步检索降级（读取 Location 头或 data.job_id 短轮询）
             if resp.status_code == 202:
                 body_202 = resp.json() if resp.content else {}
                 location = resp.headers.get("Location") or ""
@@ -509,7 +1215,6 @@ async def test_mediaflow_connection(runtime_cfg: dict[str, Any] | None) -> dict[
 
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            # 1. 优先探测 Open API v1 PT 站点目录端点（验证 Key 与 pt:search 权限是否就绪）
             sites_url = f"{base_url}/api/open/v1/pt/sites"
             try:
                 resp = await client.get(sites_url, headers=headers)
@@ -531,7 +1236,6 @@ async def test_mediaflow_connection(runtime_cfg: dict[str, Any] | None) -> dict[
             except Exception:
                 pass
 
-            # 2. 兼容探测 /api/open/v1/system/overview 或基础健康端点
             for probe in ("/api/open/v1/system/overview", "/health", "/api/health"):
                 try:
                     resp = await client.get(f"{base_url}{probe}", headers=headers)

@@ -58,6 +58,20 @@ def serialize_season(
 ) -> dict[str, Any]:
     pt_ev = season.pt_evidence if isinstance(season.pt_evidence, dict) else {}
     comp = pt_ev.get("_completeness") if isinstance(pt_ev.get("_completeness"), dict) else {}
+    slocks = season.field_locks or {}
+    is_ep_locked = bool(slocks.get("total_episodes"))
+    if is_ep_locked:
+        ev_level = "manual_locked"
+        confirmed_ep = season.total_episodes
+        tentative_ep = None
+    else:
+        ev_level = pt_ev.get("evidence_level") or (
+            "confirmed_dual_authority"
+            if season.adjudication_source == "tmdb_douban_consensus"
+            else ("confirmed_complete_pack" if season.adjudication_source == "mediaflow_pt_verified" else "single_source")
+        )
+        confirmed_ep = pt_ev.get("confirmed_episodes")
+        tentative_ep = None if confirmed_ep is not None else pt_ev.get("tentative_episodes")
     next_air_cst = to_cst_datetime(season.next_episode_air_date)
     data: dict[str, Any] = {
         "season_number": season.season_number,
@@ -71,12 +85,12 @@ def serialize_season(
         "continuing_announcement": season.continuing_announcement,
         "adjudication_source": season.adjudication_source,
         "pt_evidence": pt_ev,
-        "evidence_level": pt_ev.get("evidence_level") or ("confirmed_dual_authority" if season.adjudication_source == "tmdb_douban_consensus" else "single_source"),
+        "evidence_level": ev_level,
         "observed_max_episode": pt_ev.get("observed_max_episode", pt_ev.get("max_ep_seen", 0)),
-        "confirmed_episodes": pt_ev.get("confirmed_episodes"),
-        "tentative_episodes": pt_ev.get("tentative_episodes"),
-        "needs_recheck_reason": pt_ev.get("needs_recheck_reason") or "",
-        "next_recheck_at": pt_ev.get("next_recheck_at"),
+        "confirmed_episodes": confirmed_ep,
+        "tentative_episodes": tentative_ep,
+        "needs_recheck_reason": "" if is_ep_locked else (pt_ev.get("needs_recheck_reason") or ""),
+        "next_recheck_at": None if is_ep_locked else pt_ev.get("next_recheck_at"),
         "snapshot_completeness": comp.get("complete", True) if comp else True,
         "last_complete_sync_at": comp.get("last_complete_sync_at"),
         "regular_episode_count": season.regular_episode_count,

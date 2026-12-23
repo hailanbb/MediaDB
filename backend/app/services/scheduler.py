@@ -19,11 +19,12 @@ from app.core.cluster_state import (
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import write_weekly_diagnostic_summary
+from app.core.progress import patrol_trend
 from app.core.queue import TaskPriority, task_queue
 from app.core.text_utils import TZ_CST, today_cst
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import ALLOWED_SOURCES, build_default_runtime_config, get_setting_value
-from app.db.models import IngestJobItem, Season, Work, WorkChangeLog, WorkRecheckGap
+from app.db.models import DailyHealingStats, ExternalLink, IngestJobItem, Season, Work, WorkChangeLog, WorkRecheckGap
 from app.db.session import get_engine, get_session_factory
 from app.services.emby_sync import sync_from_emby_server
 from app.services.fusion import recalculate_season_aggregates, record_work_change
@@ -48,6 +49,7 @@ class PatrolScheduler:
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._last_patrol_at: str | None = None
+        self._recheck_trend: dict[str, Any] = {}
         self._last_trending_at: datetime | None = None
         self._last_emby_sync_at: datetime | None = None
         self._last_emby_enqueued: int = 0
@@ -488,6 +490,7 @@ class PatrolScheduler:
 
                 cand_work_ids = [int(w.id) for w in (airing_due_rows + recheck_due_rows)]
                 gaps_by_work: dict[int, list[WorkRecheckGap]] = {}
+                bound_srcs_by_work: dict[int, set[str]] = {}
                 if cand_work_ids:
                     g_rows = list(
                         (
@@ -501,6 +504,25 @@ class PatrolScheduler:
                     )
                     for g in g_rows:
                         gaps_by_work.setdefault(int(g.work_id), []).append(g)
+
+                    ext_rows = (
+                        await session.execute(
+                            select(ExternalLink.work_id, ExternalLink.source).where(
+                                ExternalLink.work_id.in_(cand_work_ids),
+                                ExternalLink.season_number == -1,
+                                ExternalLink.source.in_(("neodb", "douban")),
+                            )
+                        )
+                    ).all()
+                    for wid_v, src_v in ext_rows:
+                        bound_srcs_by_work.setdefault(int(wid_v), set()).add(str(src_v))
+
+                neodb_ext_op_cooling = rate_circuit_manager.is_source_blocked_or_cooling(
+                    "neodb", operation="neodb_fetch_external"
+                )
+                douban_search_op_cooling = rate_circuit_manager.is_source_blocked_or_cooling(
+                    "douban", operation="douban_search"
+                )
 
                 def _not_inflight(w: Work) -> bool:
                     return not (
@@ -518,9 +540,16 @@ class PatrolScheduler:
                         # 所有未解决缺口均为 paused（例如仅缺已禁用源）：跳过不占活跃预算
                         skipped_paused += 1
                         return False, {}
+                    work_bound_srcs = bound_srcs_by_work.get(int(w.id)) or set()
+                    eff_cooling_for_work: set[str] = set(cooling_sources)
+                    if neodb_ext_op_cooling and "neodb" not in work_bound_srcs:
+                        eff_cooling_for_work.add("neodb")
+                    if douban_search_op_cooling and "douban" not in work_bound_srcs:
+                        eff_cooling_for_work.add("douban")
+
                     runnable_g: list[WorkRecheckGap] = []
                     for g in open_g:
-                        if g.source in cooling_sources:
+                        if g.source in eff_cooling_for_work:
                             continue
                         if g.next_allowed_at is not None:
                             na_utc = (
@@ -535,8 +564,20 @@ class PatrolScheduler:
                         skipped_cooling += 1
                         return False, {}
                     if targeted_mode == "active":
-                        return True, build_target_scope_from_gaps(runnable_g, is_airing=False, cooling_sources=cooling_sources)
+                        return True, build_target_scope_from_gaps(
+                            runnable_g,
+                            is_airing=False,
+                            cooling_sources=eff_cooling_for_work,
+                        )
                     return True, {"mode": "full", "trigger": "patrol_recheck"}
+
+                db_backlog_items = int(
+                    await session.scalar(
+                        select(func.count(IngestJobItem.id)).where(IngestJobItem.status.in_(("pending", "claimed")))
+                    )
+                    or 0
+                )
+                promote_overdue_sec = max(300, int(sched_cfg.get("recheck_promote_overdue_seconds", 1800)))
 
                 eligible_airing: list[tuple[str, int, dict[str, Any]]] = []
                 for w in airing_due_rows:
@@ -544,13 +585,17 @@ class PatrolScheduler:
                         continue
                     eligible_airing.append((w.media_type, int(w.tmdb_id), {"mode": "full", "trigger": "patrol_airing"}))
 
-                eligible_recheck: list[tuple[str, int, dict[str, Any]]] = []
+                eligible_recheck: list[tuple[str, int, dict[str, Any], int]] = []
                 for w in recheck_due_rows:
                     if not _not_inflight(w):
                         continue
                     ok_run, scope = _evaluate_recheck_work(w)
                     if ok_run:
-                        eligible_recheck.append((w.media_type, int(w.tmdb_id), scope))
+                        nc_dt = w.next_check_at
+                        if nc_dt is not None and nc_dt.tzinfo is None:
+                            nc_dt = nc_dt.replace(tzinfo=timezone.utc)
+                        wait_s = max(0, int((now - nc_dt).total_seconds())) if nc_dt is not None else 0
+                        eligible_recheck.append((w.media_type, int(w.tmdb_id), scope, wait_s))
 
                 eligible_fresh: list[tuple[str, int, dict[str, Any]]] = []
                 for w in freshness_due_rows:
@@ -558,20 +603,37 @@ class PatrolScheduler:
                         continue
                     eligible_fresh.append((w.media_type, int(w.tmdb_id), {"mode": "full", "trigger": "patrol_freshness"}))
 
-                # 可借用追更份额配额：默认至少为在播追更预留 35% 名额，任一方不足自动互借
+                # 可借用份额配额（C.3）：保留在播 35% 预留与普通复核最低 25% 份额；数据库积压达到单轮上限时优先削减低价值整库保鲜
                 reserved_airing = max(1, int(patrol_batch_limit * 0.35))
+                reserved_recheck = max(1, int(patrol_batch_limit * 0.25))
                 take_airing = min(len(eligible_airing), reserved_airing)
-                rem_budget = patrol_batch_limit - take_airing
-                take_recheck = min(len(eligible_recheck), rem_budget)
-                rem_budget -= take_recheck
+                take_recheck = min(len(eligible_recheck), max(0, min(reserved_recheck, patrol_batch_limit - take_airing)))
+                rem_budget = patrol_batch_limit - take_airing - take_recheck
+
                 if rem_budget > 0 and len(eligible_airing) > take_airing:
                     extra_air = min(len(eligible_airing) - take_airing, rem_budget)
                     take_airing += extra_air
                     rem_budget -= extra_air
-                take_fresh = min(len(eligible_fresh), rem_budget)
+                if rem_budget > 0 and len(eligible_recheck) > take_recheck:
+                    extra_rec = min(len(eligible_recheck) - take_recheck, rem_budget)
+                    take_recheck += extra_rec
+                    rem_budget -= extra_rec
 
-                high_selected = eligible_airing[:take_airing] + eligible_recheck[:take_recheck]
-                bulk_selected = eligible_fresh[:take_fresh]
+                backlog_elevated = db_backlog_items >= patrol_batch_limit
+                take_fresh = 0 if backlog_elevated else min(len(eligible_fresh), rem_budget)
+
+                recheck_chosen = eligible_recheck[:take_recheck]
+                recheck_high: list[tuple[str, int, dict[str, Any]]] = []
+                recheck_bulk: list[tuple[str, int, dict[str, Any]]] = []
+                for mt, tid, sc, wait_s in recheck_chosen:
+                    # 无显著积压或等待时长已达提权阈值时进入高优池，积压期新到期普通复核走批量池给实时/追更留余量
+                    if (not backlog_elevated) or wait_s >= promote_overdue_sec:
+                        recheck_high.append((mt, tid, sc))
+                    else:
+                        recheck_bulk.append((mt, tid, sc))
+
+                high_selected = eligible_airing[:take_airing] + recheck_high
+                bulk_selected = recheck_bulk + eligible_fresh[:take_fresh]
 
                 high_patrol = [(mt, tid) for mt, tid, _ in high_selected]
                 high_scopes = {(mt, tid): sc for mt, tid, sc in high_selected}
@@ -630,11 +692,16 @@ class PatrolScheduler:
             else:
                 self._effective_changes_per_1k_requests = None
 
-            healing_net = await get_setting_value(session, "healing_net_metrics")
-            if isinstance(healing_net, dict) and healing_net.get("day_cst") == today_cst().isoformat():
-                self._gaps_resolved_today = int(healing_net.get("resolved_gaps") or 0)
+            today_str_cst = today_cst().isoformat()
+            daily_heal_row = await session.get(DailyHealingStats, today_str_cst)
+            if daily_heal_row is not None:
+                self._gaps_resolved_today = int(daily_heal_row.resolved_gaps or 0)
             else:
-                self._gaps_resolved_today = 0
+                healing_net = await get_setting_value(session, "healing_net_metrics")
+                if isinstance(healing_net, dict) and healing_net.get("day_cst") == today_str_cst:
+                    self._gaps_resolved_today = int(healing_net.get("resolved_gaps") or 0)
+                else:
+                    self._gaps_resolved_today = 0
             if total_today_requests > 0:
                 self._gaps_resolved_per_100_requests = round(self._gaps_resolved_today * 100.0 / total_today_requests, 2)
             else:
@@ -712,6 +779,11 @@ class PatrolScheduler:
                     ALLOWED_SOURCES,
                     local_scheduler_status=self.status(),
                 )
+            self._recheck_trend = await asyncio.to_thread(
+                patrol_trend, get_settings().logs_dir,
+                datetime.fromisoformat(tele["snapshot_generated_at"]), tele["adjudication_healing"],
+            )
+            tele["scheduler"]["recheck_trend"] = self._recheck_trend
             write_weekly_diagnostic_summary(
                 {
                     "last_patrol_result": {
@@ -756,6 +828,7 @@ class PatrolScheduler:
         return {
             "running": self._running,
             "last_patrol_at": self._last_patrol_at,
+            "recheck_trend": self._recheck_trend,
             "last_trending_at": self._last_trending_at.isoformat() if self._last_trending_at else None,
             "last_emby_sync_at": self._last_emby_sync_at.isoformat() if self._last_emby_sync_at else None,
             "last_emby_enqueued": self._last_emby_enqueued,

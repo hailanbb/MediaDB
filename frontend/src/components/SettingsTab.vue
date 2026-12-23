@@ -116,7 +116,14 @@ function normalizeRuntimeSection(rtCfg: any) {
       resolve_imdb_fallback: true,
       auto_sync_enabled: false,
       auto_sync_interval_hours: 12,
+      staged_batch_enabled: true,
+      batch_release_limit: 100,
+      pause_new_batches: false,
     }
+  } else {
+    if (out.emby.staged_batch_enabled === undefined) out.emby.staged_batch_enabled = true
+    if (out.emby.batch_release_limit === undefined) out.emby.batch_release_limit = 100
+    if (out.emby.pause_new_batches === undefined) out.emby.pause_new_batches = false
   }
   if (!out.scheduler) {
     out.scheduler = {
@@ -129,10 +136,16 @@ function normalizeRuntimeSection(rtCfg: any) {
       ended_refresh_days: 45,
       patrol_batch_limit: 50,
       targeted_ingest_mode: 'observe',
+      targeted_ingest_sample_percent: 100,
+      pt_adjudication_mode: 'active',
+      queue_fair_wake_enabled: true,
     }
   } else {
     if (out.scheduler.patrol_batch_limit === undefined) out.scheduler.patrol_batch_limit = 50
     if (!out.scheduler.targeted_ingest_mode) out.scheduler.targeted_ingest_mode = 'observe'
+    if (out.scheduler.targeted_ingest_sample_percent === undefined) out.scheduler.targeted_ingest_sample_percent = 100
+    if (!out.scheduler.pt_adjudication_mode) out.scheduler.pt_adjudication_mode = 'active'
+    if (out.scheduler.queue_fair_wake_enabled === undefined) out.scheduler.queue_fair_wake_enabled = true
   }
   return out
 }
@@ -698,6 +711,23 @@ onMounted(loadSettings)
             <label>自动差量同步周期（小时）</label>
             <input v-model.number="runtimeCfg.emby.auto_sync_interval_hours" type="number" min="1" max="168" />
           </div>
+          <div class="field">
+            <label>按新增作品数分批放行上限（部）</label>
+            <div class="row" style="gap: 8px;">
+              <label class="row" style="gap: 4px; cursor: pointer;">
+                <input v-model="runtimeCfg.emby.staged_batch_enabled" type="checkbox" />
+                <span>启用</span>
+              </label>
+              <input v-model.number="runtimeCfg.emby.batch_release_limit" type="number" min="0" max="5000" style="width: 96px;" />
+            </div>
+          </div>
+          <div class="field">
+            <label>暂停后续新批次（定时与手动共用）</label>
+            <label class="row" style="padding-top: 6px; cursor: pointer;">
+              <input v-model="runtimeCfg.emby.pause_new_batches" type="checkbox" />
+              <span>暂停新批次放行（不影响已入队任务）</span>
+            </label>
+          </div>
         </div>
 
         <div v-if="embyLibraries.length > 0" style="margin-bottom: 12px;">
@@ -814,6 +844,25 @@ onMounted(loadSettings)
             <option value="observe">只读演练采样 (observe · 仅记录可跳过请求，保守拉取)</option>
             <option value="active">正式启用定向采集 (active · 按缺口源/变更季精准补抓)</option>
           </select>
+        </div>
+        <div class="field">
+          <label>定向采集固定作品抽样比例（0~100%）</label>
+          <input v-model.number="runtimeCfg.scheduler.targeted_ingest_sample_percent" type="number" min="0" max="100" />
+        </div>
+        <div class="field">
+          <label>PT 集数裁决灰度模式</label>
+          <select v-model="runtimeCfg.scheduler.pt_adjudication_mode">
+            <option value="active">正式启用 v2 规范化裁决 (active)</option>
+            <option value="shadow">影子比对模式 (shadow · 仅记录新旧差异不改写)</option>
+            <option value="legacy">回退旧版规则 (legacy)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>双池公平唤醒与有界游标续取</label>
+          <label class="row" style="padding-top: 6px; cursor: pointer;">
+            <input v-model="runtimeCfg.scheduler.queue_fair_wake_enabled" type="checkbox" />
+            <span>启用快速/批量双池配额保护（满额预留 1/4 批量槽位）</span>
+          </label>
         </div>
       </div>
     </div>

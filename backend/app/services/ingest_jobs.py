@@ -182,17 +182,37 @@ async def wake_local_worker_if_running(
     max_wake: int = 64,
 ) -> int:
     """
-    仅消费进程在有界容量内唤醒本地内存队列：
+    仅消费进程在有界容量内公平唤醒本地内存队列：
     - API / scheduler / candidate 进程绝不往本地内存队列堆任务，杜绝内存无界增长与假派发；
-    - 单进程或独立 worker 进程受 available_capacity() 与 max_wake 双重背压限制。
+    - 先按 (media_type, tmdb_id) 合并取最高优先级并跳过已在本地队列中的键（不耗有效预算 B），
+      再按双池公平配额（满额预留约 1/4 给 bulk、余量互借）入队。
     """
     if not targets or not _can_wake_local_worker():
         return 0
-    budget = min(max(0, int(max_wake)), task_queue.available_capacity())
+    _ensure_recovery_epoch()
+    budget = min(64, max(0, int(max_wake)), task_queue.available_capacity())
     if budget <= 0:
         return 0
-    woken = 0
+    inflight = task_queue.snapshot_inflight_keys()
+    merged: dict[tuple[str, int], TaskPriority] = {}
+    order: list[tuple[str, int]] = []
     for mt, tid, prio_enum in targets:
+        k = (str(mt), int(tid))
+        if f"ingest_target:{k[0]}:{k[1]}" in inflight:
+            continue
+        if k not in merged:
+            merged[k] = prio_enum
+            order.append(k)
+        elif prio_enum < merged[k]:
+            merged[k] = prio_enum
+
+    fast_cands = [(mt, tid, merged[(mt, tid)]) for (mt, tid) in order if merged[(mt, tid)] <= TaskPriority.AIRING_HIGH]
+    bulk_cands = [(mt, tid, merged[(mt, tid)]) for (mt, tid) in order if merged[(mt, tid)] > TaskPriority.AIRING_HIGH]
+    take_f, take_b = _compute_fair_pool_quotas(budget, len(fast_cands), len(bulk_cands))
+    chosen = fast_cands[:take_f] + bulk_cands[:take_b]
+
+    woken = 0
+    for mt, tid, prio_enum in chosen:
         if woken >= budget:
             break
         ok = await task_queue.enqueue(
@@ -216,8 +236,40 @@ async def _acquire_target_xact_lock(session: AsyncSession, media_type: str, tmdb
         )
 
 
+def _extract_scope_targets(scope: dict[str, Any]) -> list[tuple[str, str, int]]:
+    raw_targets = scope.get("targets")
+    if not isinstance(raw_targets, list):
+        return []
+    seen: set[tuple[str, str, int]] = set()
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source") or "").strip().lower()
+        if not src:
+            continue
+        rk = str(item.get("resource_kind") or "work_meta").strip().lower()
+        sn_raw = item.get("season_number", -1)
+        sn = int(sn_raw) if isinstance(sn_raw, int) and not isinstance(sn_raw, bool) else -1
+        seen.add((src, rk, sn))
+    return sorted(seen)
+
+
+def _target_tuple_covers(exec_t: tuple[str, str, int], cand_t: tuple[str, str, int]) -> bool:
+    e_src, e_rk, e_sn = exec_t
+    c_src, c_rk, c_sn = cand_t
+    if e_src != c_src:
+        return False
+    if e_rk not in ("", "all", "work_meta") and e_rk != c_rk:
+        return False
+    if e_rk == "work_meta" and c_rk == "season" and e_sn != -1 and e_sn != c_sn:
+        return False
+    if e_sn != -1 and e_sn != c_sn:
+        return False
+    return True
+
+
 def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
-    """规范化持久化任务范围：空或 mode!='targeted' 一律视为全量范围"""
+    """规范化持久化任务范围：支持 (source, resource_kind, season_number) 精准组合，杜绝来源与季笛卡尔积误放大"""
     if not isinstance(scope, dict) or not scope:
         return {"mode": "full"}
     mode = str(scope.get("mode") or "full").strip().lower()
@@ -226,17 +278,32 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         if scope.get("trigger"):
             out["trigger"] = str(scope["trigger"])[:32]
         return out
-    sources = sorted({str(s).strip().lower() for s in (scope.get("sources") or []) if str(s).strip()})
+    targets = _extract_scope_targets(scope)
+    sources = sorted(
+        {str(s).strip().lower() for s in (scope.get("sources") or []) if str(s).strip()}
+        | {t[0] for t in targets}
+    )
     if not sources:
         return {"mode": "full"}
-    seasons = sorted({int(sn) for sn in (scope.get("seasons") or []) if isinstance(sn, int) and not isinstance(sn, bool)})
-    rkinds = sorted({str(r).strip().lower() for r in (scope.get("resource_kinds") or []) if str(r).strip()})
+    seasons = sorted(
+        {int(sn) for sn in (scope.get("seasons") or []) if isinstance(sn, int) and not isinstance(sn, bool)}
+        | {t[2] for t in targets if t[2] >= 0}
+    )
+    rkinds = sorted(
+        {str(r).strip().lower() for r in (scope.get("resource_kinds") or []) if str(r).strip()}
+        | {t[1] for t in targets if t[1]}
+    )
     out_t: dict[str, Any] = {
         "mode": "targeted",
         "sources": sources,
         "seasons": seasons,
         "resource_kinds": rkinds,
     }
+    if targets:
+        out_t["targets"] = [
+            {"source": s, "resource_kind": rk, "season_number": sn}
+            for s, rk, sn in targets
+        ]
     if scope.get("trigger"):
         out_t["trigger"] = str(scope["trigger"])[:32]
     return out_t
@@ -250,6 +317,18 @@ def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[st
         return True
     if cand_s["mode"] == "full":
         return False
+    exec_targets = _extract_scope_targets(exec_s)
+    cand_targets = _extract_scope_targets(cand_s)
+    if exec_targets and cand_targets:
+        return all(any(_target_tuple_covers(et, ct) for et in exec_targets) for ct in cand_targets)
+    if exec_targets and not cand_targets:
+        # 候选为无 targets 的整源宽定向，仅当 exec_targets 对每个候选源均具备作品级全覆盖时才算覆盖
+        cand_srcs = set(cand_s.get("sources") or [])
+        cand_rk = set(cand_s.get("resource_kinds") or [])
+        if not cand_rk:
+            return all((cs, "all", -1) in exec_targets for cs in cand_srcs)
+        return False
+
     exec_srcs = set(exec_s.get("sources") or [])
     cand_srcs = set(cand_s.get("sources") or [])
     if not cand_srcs.issubset(exec_srcs):
@@ -269,12 +348,29 @@ def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[st
 
 
 def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
-    """合并同一目标被同时领取的多条明细范围（取并集；任一条为全量则升级为全量）"""
+    """合并同一目标被同时领取的多条明细范围（按元组精确并集，不把来源集合与季集合相乘；任一条为全量则升级为全量）"""
     if not scopes:
         return {"mode": "full"}
     normed = [normalize_target_scope(s) for s in scopes]
     if any(s["mode"] == "full" for s in normed):
         return {"mode": "full"}
+
+    all_have_targets = all(bool(_extract_scope_targets(s)) for s in normed)
+    if all_have_targets:
+        merged_targets: set[tuple[str, str, int]] = set()
+        for s in normed:
+            merged_targets.update(_extract_scope_targets(s))
+        sorted_t = sorted(merged_targets)
+        return normalize_target_scope(
+            {
+                "mode": "targeted",
+                "targets": [
+                    {"source": src, "resource_kind": rk, "season_number": sn}
+                    for src, rk, sn in sorted_t
+                ],
+            }
+        )
+
     sources: set[str] = set()
     seasons: set[int] = set()
     any_all_seasons = False
@@ -1344,6 +1440,78 @@ async def handle_ingest_target_task(task: QueuedTask) -> dict[str, Any]:
     )
 
 
+# 双池公平唤醒游标与连续零唤醒诊断状态（随 task_queue.reset_epoch 自动复位）
+_RECOVERY_STATE: dict[str, Any] = {
+    "epoch": -1,
+    "cursors": {
+        "fast": (-1, 0, "", 0),
+        "bulk": (-1, 0, "", 0),
+    },
+    "last_single_slot_pool": "bulk",
+    "zero_wake_streak": 0,
+    "bulk_zero_wake_streak": 0,
+    "last_stall_reason": "",
+}
+
+
+def _ensure_recovery_epoch() -> None:
+    cur_ep = task_queue.reset_epoch
+    if _RECOVERY_STATE["epoch"] != cur_ep:
+        _RECOVERY_STATE["epoch"] = cur_ep
+        _RECOVERY_STATE["cursors"] = {
+            "fast": (-1, 0, "", 0),
+            "bulk": (-1, 0, "", 0),
+        }
+        _RECOVERY_STATE["last_single_slot_pool"] = "bulk"
+        _RECOVERY_STATE["zero_wake_streak"] = 0
+        _RECOVERY_STATE["bulk_zero_wake_streak"] = 0
+        _RECOVERY_STATE["last_stall_reason"] = ""
+
+
+def _compute_fair_pool_quotas(
+    budget: int,
+    avail_fast: int,
+    avail_bulk: int,
+    *,
+    fast_oldest_wait: int = 0,
+    bulk_oldest_wait: int = 0,
+) -> tuple[int, int]:
+    """
+    计算本次唤醒预算 B 在 fast 与 bulk 两池间的公平名额：
+    - 仅一池有未入队可运行目标时，全额借用 B；
+    - 两池均有目标且 B >= 4 时，bulk 先保留 floor(B / 4)（满额 64 时为 16），任一方不足自动余量互借；
+    - B in (2, 3) 时，bulk 保留 1、fast 保留 B - 1，不足互借；
+    - B == 1 时，按上次单槽分配与最老等待时长轮换选择，防止另一池长期拿不到名额。
+    """
+    if budget <= 0 or (avail_fast <= 0 and avail_bulk <= 0):
+        return 0, 0
+    if avail_bulk <= 0:
+        return min(budget, avail_fast), 0
+    if avail_fast <= 0:
+        return 0, min(budget, avail_bulk)
+
+    if budget == 1:
+        last_pool = str(_RECOVERY_STATE.get("last_single_slot_pool") or "bulk")
+        if bulk_oldest_wait > fast_oldest_wait + 600 and last_pool == "fast":
+            pick = "bulk"
+        elif fast_oldest_wait > bulk_oldest_wait + 600 and last_pool == "bulk":
+            pick = "fast"
+        elif last_pool == "fast":
+            pick = "bulk"
+        else:
+            pick = "fast"
+        _RECOVERY_STATE["last_single_slot_pool"] = pick
+        return (1, 0) if pick == "fast" else (0, 1)
+
+    reserved_bulk = max(1, budget // 4)
+    take_bulk = min(avail_bulk, reserved_bulk)
+    take_fast = min(avail_fast, budget - take_bulk)
+    rem = budget - (take_fast + take_bulk)
+    if rem > 0 and avail_bulk > take_bulk:
+        take_bulk += min(avail_bulk - take_bulk, rem)
+    return take_fast, take_bulk
+
+
 async def recover_pending_ingest_items(
     *,
     reclaim_other_owners: bool = False,
@@ -1352,21 +1520,27 @@ async def recover_pending_ingest_items(
     batch_limit: int = 64,
     reclaim_limit: int = 200,
     check_legacy_jobs: bool = True,
+    fair_wake_override: bool | None = None,
 ) -> dict[str, Any]:
     """
-    进程重启或定时轮询恢复未完成导入与系统补齐明细：
+    进程重启或定时轮询恢复未完成导入与系统补齐明细（C 项双池公平唤醒与有界游标续取）：
     1. 仅在 check_legacy_jobs=True 时以单条 NOT EXISTS 识别缺明细历史作业并标记 needs_reconciliation；
     2. 分批回收租约超期（或重启前死亡进程遗留）的 claimed 明细；
-    3. 按优先级和队列可用容量分批取回可执行 pending 目标，且仅消费进程才唤醒本地有界队列。
+    3. 先按 (media_type, tmdb_id) 合并取最高优先级（MIN(priority)）后分入 fast(0/1) 与 bulk(2) 两池，
+       避免同目标跨池双占名额；
+    4. 消费侧按稳定游标 (min_prio, min_id, media_type, tmdb_id) 有界续取，跳过已在本地内存队列的目标
+       （不耗有效预算 B，亦不在重复目标上死循环），满额 64 时为 bulk 预留至少 16 名额且余量互借。
     """
+    _ensure_recovery_epoch()
     owner_prefix = current_owner_prefix or PROCESS_LEASE_OWNER
     can_wake = bool(wake_queue and _can_wake_local_worker())
-    eff_limit = max(1, int(batch_limit))
-    if can_wake:
-        cap = task_queue.available_capacity()
-        eff_limit = min(eff_limit, cap) if cap > 0 else 0
+    raw_batch = max(1, int(batch_limit))
+    capped_batch = min(64, raw_batch) if can_wake else raw_batch
+    local_cap = task_queue.available_capacity() if can_wake else 0
+    eff_limit = min(capped_batch, local_cap) if can_wake else raw_batch
+    local_inflight_keys = task_queue.snapshot_inflight_keys() if can_wake else set()
 
-    async def _recover_tx() -> tuple[int, int, int, list[tuple[str, int, int]]]:
+    async def _recover_tx() -> tuple[int, int, int, list[tuple[str, int, int]], dict[str, Any]]:
         factory = get_session_factory()
         now = utcnow()
         reconciled_legacy = 0
@@ -1375,6 +1549,14 @@ async def recover_pending_ingest_items(
         affected_jobs: set[int] = set()
 
         async with factory() as session:
+            runtime_cfg = await get_setting_value(session, "runtime_config") or {}
+            sched_cfg = (runtime_cfg.get("scheduler") or {}) if isinstance(runtime_cfg, dict) else {}
+            fair_enabled = (
+                bool(fair_wake_override)
+                if fair_wake_override is not None
+                else bool(sched_cfg.get("queue_fair_wake_enabled", True))
+            )
+
             # 1. 单条 NOT EXISTS 识别缺少明细的历史未完成作业，避免轮询 N+1
             if check_legacy_jobs:
                 has_items = exists(select(1).where(IngestJobItem.job_id == IngestJob.id))
@@ -1445,62 +1627,373 @@ async def recover_pending_ingest_items(
             for jid in sorted(affected_jobs):
                 await recompute_ingest_job_summary(session, jid)
 
-            # 3. 按优先级与时间顺序有界取回可执行 pending 目标（跳过当前已有活跃有效租约的目标）
-            targets: list[tuple[str, int, int]] = []
-            query_limit = eff_limit if can_wake else max(1, int(batch_limit))
-            if query_limit > 0:
-                active_alias = aliased(IngestJobItem)
-                target_busy = exists(
-                    select(1).where(
-                        active_alias.media_type == IngestJobItem.media_type,
-                        active_alias.tmdb_id == IngestJobItem.tmdb_id,
-                        active_alias.status == "claimed",
-                        active_alias.lease_expires_at.is_not(None),
-                        active_alias.lease_expires_at > now,
-                    )
+            # 3. 统计分池可执行数、退避待重试数、活跃领取数与最老等待时长
+            active_alias = aliased(IngestJobItem)
+            target_busy = exists(
+                select(1).where(
+                    active_alias.media_type == IngestJobItem.media_type,
+                    active_alias.tmdb_id == IngestJobItem.tmdb_id,
+                    active_alias.status == "claimed",
+                    active_alias.lease_expires_at.is_not(None),
+                    active_alias.lease_expires_at > now,
                 )
-                pending_targets_rows = (
-                    await session.execute(
-                        select(
-                            IngestJobItem.media_type,
-                            IngestJobItem.tmdb_id,
-                            func.min(IngestJobItem.priority).label("min_prio"),
-                            func.min(IngestJobItem.id).label("min_id"),
+            )
+
+            runnable_grouped = (
+                select(
+                    IngestJobItem.media_type.label("mt"),
+                    IngestJobItem.tmdb_id.label("tid"),
+                    func.min(IngestJobItem.priority).label("min_prio"),
+                    func.min(IngestJobItem.id).label("min_id"),
+                    func.min(IngestJobItem.created_at).label("oldest_created"),
+                )
+                .where(
+                    IngestJobItem.status == "pending",
+                    or_(IngestJobItem.next_retry_at.is_(None), IngestJobItem.next_retry_at <= now),
+                    ~target_busy,
+                )
+                .group_by(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+                .subquery()
+            )
+            pool_expr = case((runnable_grouped.c.min_prio <= 1, "fast"), else_="bulk").label("pool")
+            pool_agg_rows = (
+                await session.execute(
+                    select(
+                        pool_expr,
+                        func.count().label("cnt"),
+                        func.min(runnable_grouped.c.oldest_created).label("oldest_dt"),
+                    ).group_by(pool_expr)
+                )
+            ).all()
+
+            pool_summary: dict[str, dict[str, Any]] = {
+                "fast": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0},
+                "bulk": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0},
+            }
+            for p_name, cnt_v, oldest_dt in pool_agg_rows:
+                pk = str(p_name)
+                pool_summary[pk]["runnable_targets"] = int(cnt_v or 0)
+                if oldest_dt is not None:
+                    odt = oldest_dt.replace(tzinfo=timezone.utc) if oldest_dt.tzinfo is None else oldest_dt.astimezone(timezone.utc)
+                    pool_summary[pk]["oldest_wait_seconds"] = max(0, int((now - odt).total_seconds()))
+
+            # 统计仅处于退避等待（next_retry_at > now）且无立即可执行同目标项的目标数
+            runnable_exists_for_backoff = exists(
+                select(1).where(
+                    active_alias.media_type == IngestJobItem.media_type,
+                    active_alias.tmdb_id == IngestJobItem.tmdb_id,
+                    active_alias.status == "pending",
+                    or_(active_alias.next_retry_at.is_(None), active_alias.next_retry_at <= now),
+                )
+            )
+            backoff_grouped = (
+                select(
+                    IngestJobItem.media_type,
+                    IngestJobItem.tmdb_id,
+                    func.min(IngestJobItem.priority).label("min_prio"),
+                )
+                .where(
+                    IngestJobItem.status == "pending",
+                    IngestJobItem.next_retry_at.is_not(None),
+                    IngestJobItem.next_retry_at > now,
+                    ~target_busy,
+                    ~runnable_exists_for_backoff,
+                )
+                .group_by(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+                .subquery()
+            )
+            bk_pool_expr = case((backoff_grouped.c.min_prio <= 1, "fast"), else_="bulk").label("pool")
+            for p_name, cnt_v in (
+                await session.execute(select(bk_pool_expr, func.count()).group_by(bk_pool_expr))
+            ).all():
+                pool_summary[str(p_name)]["retry_backoff_targets"] = int(cnt_v or 0)
+
+            claimed_grouped = (
+                select(
+                    IngestJobItem.media_type,
+                    IngestJobItem.tmdb_id,
+                    func.min(IngestJobItem.priority).label("min_prio"),
+                )
+                .where(
+                    IngestJobItem.status == "claimed",
+                    IngestJobItem.lease_expires_at.is_not(None),
+                    IngestJobItem.lease_expires_at > now,
+                )
+                .group_by(IngestJobItem.media_type, IngestJobItem.tmdb_id)
+                .subquery()
+            )
+            cl_pool_expr = case((claimed_grouped.c.min_prio <= 1, "fast"), else_="bulk").label("pool")
+            for p_name, cnt_v in (
+                await session.execute(select(cl_pool_expr, func.count()).group_by(cl_pool_expr))
+            ).all():
+                pool_summary[str(p_name)]["claimed_targets"] = int(cnt_v or 0)
+
+            targets: list[tuple[str, int, int]] = []
+            selected_by_pool = {"fast": 0, "bulk": 0}
+
+            if not fair_enabled:
+                # 回退开关：旧版全局前 query_limit 选取逻辑
+                query_limit = eff_limit if can_wake else raw_batch
+                if query_limit > 0:
+                    rows_leg = (
+                        await session.execute(
+                            select(
+                                runnable_grouped.c.mt,
+                                runnable_grouped.c.tid,
+                                runnable_grouped.c.min_prio,
+                                runnable_grouped.c.min_id,
+                            )
+                            .order_by(
+                                runnable_grouped.c.min_prio.asc(),
+                                runnable_grouped.c.min_id.asc(),
+                                runnable_grouped.c.mt.asc(),
+                                runnable_grouped.c.tid.asc(),
+                            )
+                            .limit(query_limit)
                         )
-                        .where(
-                            IngestJobItem.status == "pending",
-                            or_(IngestJobItem.next_retry_at.is_(None), IngestJobItem.next_retry_at <= now),
-                            ~target_busy,
-                        )
-                        .group_by(IngestJobItem.media_type, IngestJobItem.tmdb_id)
-                        .order_by(func.min(IngestJobItem.priority).asc(), func.min(IngestJobItem.id).asc())
-                        .limit(query_limit)
+                    ).all()
+                    targets = [(str(mt), int(tid), int(prio)) for mt, tid, prio, _ in rows_leg]
+            else:
+                query_limit = eff_limit if can_wake else raw_batch
+
+                async def _scan_pool_unqueued(
+                    pool_key: str,
+                    max_need: int,
+                ) -> tuple[list[tuple[str, int, int, tuple[int, int, str, int]]], int]:
+                    """按稳定游标 (min_prio, min_id, mt, tid) 有界扫描指定池，跳过已在本地队列中的键，最多回绕 1 次绝不死循环。"""
+                    if max_need <= 0 or pool_summary[pool_key]["runnable_targets"] <= 0:
+                        return [], 0
+                    pool_cond = (
+                        runnable_grouped.c.min_prio <= 1
+                        if pool_key == "fast"
+                        else runnable_grouped.c.min_prio >= 2
                     )
-                ).all()
-                targets = [(str(mt), int(tid), int(prio)) for mt, tid, prio, _ in pending_targets_rows]
+                    start_cur: tuple[int, int, str, int] = (
+                        _RECOVERY_STATE["cursors"][pool_key] if can_wake else (-1, 0, "", 0)
+                    )
+                    cur = start_cur
+                    wrapped = (start_cur == (-1, 0, "", 0))
+                    page_sz = min(256, max(64, max_need * 2))
+                    collected: list[tuple[str, int, int, tuple[int, int, str, int]]] = []
+                    seen_keys: set[tuple[str, int]] = set()
+                    dedup_skipped = 0
+
+                    for _page_idx in range(6):
+                        if len(collected) >= max_need:
+                            break
+                        c_prio, c_id, c_mt, c_tid = cur
+                        after_cursor = or_(
+                            runnable_grouped.c.min_prio > c_prio,
+                            and_(runnable_grouped.c.min_prio == c_prio, runnable_grouped.c.min_id > c_id),
+                            and_(
+                                runnable_grouped.c.min_prio == c_prio,
+                                runnable_grouped.c.min_id == c_id,
+                                runnable_grouped.c.mt > c_mt,
+                            ),
+                            and_(
+                                runnable_grouped.c.min_prio == c_prio,
+                                runnable_grouped.c.min_id == c_id,
+                                runnable_grouped.c.mt == c_mt,
+                                runnable_grouped.c.tid > c_tid,
+                            ),
+                        )
+                        stmt = select(
+                            runnable_grouped.c.mt,
+                            runnable_grouped.c.tid,
+                            runnable_grouped.c.min_prio,
+                            runnable_grouped.c.min_id,
+                        ).where(pool_cond, after_cursor)
+                        if wrapped and start_cur != (-1, 0, "", 0):
+                            s_prio, s_id, s_mt, s_tid = start_cur
+                            up_to_start = or_(
+                                runnable_grouped.c.min_prio < s_prio,
+                                and_(runnable_grouped.c.min_prio == s_prio, runnable_grouped.c.min_id < s_id),
+                                and_(
+                                    runnable_grouped.c.min_prio == s_prio,
+                                    runnable_grouped.c.min_id == s_id,
+                                    runnable_grouped.c.mt < s_mt,
+                                ),
+                                and_(
+                                    runnable_grouped.c.min_prio == s_prio,
+                                    runnable_grouped.c.min_id == s_id,
+                                    runnable_grouped.c.mt == s_mt,
+                                    runnable_grouped.c.tid <= s_tid,
+                                ),
+                            )
+                            stmt = stmt.where(up_to_start)
+
+                        stmt = stmt.order_by(
+                            runnable_grouped.c.min_prio.asc(),
+                            runnable_grouped.c.min_id.asc(),
+                            runnable_grouped.c.mt.asc(),
+                            runnable_grouped.c.tid.asc(),
+                        ).limit(page_sz)
+                        rows = (await session.execute(stmt)).all()
+                        if not rows:
+                            if not wrapped:
+                                wrapped = True
+                                cur = (-1, 0, "", 0)
+                                continue
+                            break
+
+                        for mt_v, tid_v, prio_v, min_id_v in rows:
+                            mt_s = str(mt_v)
+                            tid_i = int(tid_v)
+                            prio_i = int(prio_v)
+                            mid_i = int(min_id_v)
+                            row_cur = (prio_i, mid_i, mt_s, tid_i)
+                            cur = row_cur
+                            if (mt_s, tid_i) in seen_keys:
+                                continue
+                            seen_keys.add((mt_s, tid_i))
+                            if can_wake and f"ingest_target:{mt_s}:{tid_i}" in local_inflight_keys:
+                                dedup_skipped += 1
+                                continue
+                            collected.append((mt_s, tid_i, prio_i, row_cur))
+                            if len(collected) >= max_need:
+                                break
+
+                        if len(rows) < page_sz:
+                            if not wrapped:
+                                wrapped = True
+                                cur = (-1, 0, "", 0)
+                                continue
+                            break
+
+                    return collected, dedup_skipped
+
+                if query_limit > 0:
+                    fast_cands, fast_skipped = await _scan_pool_unqueued("fast", query_limit)
+                    bulk_cands, bulk_skipped = await _scan_pool_unqueued("bulk", query_limit)
+                    pool_summary["fast"]["local_dedup_skipped"] = fast_skipped
+                    pool_summary["bulk"]["local_dedup_skipped"] = bulk_skipped
+
+                    take_f, take_b = _compute_fair_pool_quotas(
+                        query_limit,
+                        len(fast_cands),
+                        len(bulk_cands),
+                        fast_oldest_wait=int(pool_summary["fast"]["oldest_wait_seconds"]),
+                        bulk_oldest_wait=int(pool_summary["bulk"]["oldest_wait_seconds"]),
+                    )
+                    chosen_f = fast_cands[:take_f]
+                    chosen_b = bulk_cands[:take_b]
+                    if can_wake:
+                        if chosen_f:
+                            _RECOVERY_STATE["cursors"]["fast"] = chosen_f[-1][3]
+                        if chosen_b:
+                            _RECOVERY_STATE["cursors"]["bulk"] = chosen_b[-1][3]
+                    selected_by_pool["fast"] = len(chosen_f)
+                    selected_by_pool["bulk"] = len(chosen_b)
+                    targets = [(mt, tid, prio) for mt, tid, prio, _ in (chosen_f + chosen_b)]
 
             await session.commit()
-            return reconciled_legacy, reclaimed_leases, exhausted_leases, targets
+            return (
+                reconciled_legacy,
+                reclaimed_leases,
+                exhausted_leases,
+                targets,
+                {
+                    "fair_enabled": fair_enabled,
+                    "budget": eff_limit if can_wake else raw_batch,
+                    "local_available_capacity": local_cap,
+                    "pools": pool_summary,
+                    "selected_by_pool": selected_by_pool,
+                },
+            )
 
-    reconciled_legacy, reclaimed_leases, exhausted_leases, targets = await _run_db_write_with_retry(_recover_tx)
+    reconciled_legacy, reclaimed_leases, exhausted_leases, targets, diag_info = await _run_db_write_with_retry(_recover_tx)
 
     enqueued = 0
+    enqueued_by_pool = {"fast": 0, "bulk": 0}
     if can_wake and targets:
-        wake_list: list[tuple[str, int, TaskPriority]] = []
         for mt, tid, prio_int in targets:
+            if enqueued >= eff_limit:
+                break
             try:
                 prio_enum = TaskPriority(prio_int)
             except ValueError:
                 prio_enum = TaskPriority.BULK_IMPORT
-            wake_list.append((mt, tid, prio_enum))
-        enqueued = await wake_local_worker_if_running(wake_list, max_wake=eff_limit)
+            p_key = "fast" if prio_enum <= TaskPriority.AIRING_HIGH else "bulk"
+            ok = await task_queue.enqueue(
+                "ingest_target",
+                {"media_type": mt, "tmdb_id": int(tid)},
+                priority=prio_enum,
+                dedup_key=f"ingest_target:{mt}:{int(tid)}",
+                require_running=True,
+            )
+            if ok:
+                enqueued += 1
+                enqueued_by_pool[p_key] += 1
 
+    pools_meta = diag_info["pools"]
+    total_runnable_db = int(pools_meta["fast"]["runnable_targets"]) + int(pools_meta["bulk"]["runnable_targets"])
+    stall_reason = ""
+    if can_wake:
+        q_now = task_queue.status()
+        pools_meta["fast"]["local_queued"] = int(q_now["fast_queue_size"])
+        pools_meta["bulk"]["local_queued"] = int(q_now["bulk_queue_size"])
+        pools_meta["fast"]["woken_this_round"] = enqueued_by_pool["fast"]
+        pools_meta["bulk"]["woken_this_round"] = enqueued_by_pool["bulk"]
+        pools_meta["fast"]["completed_total"] = int(q_now["pool_stats"]["fast"]["completed"])
+        pools_meta["bulk"]["completed_total"] = int(q_now["pool_stats"]["bulk"]["completed"])
+
+        # 连续两轮存在未入队可执行目标与本地容量却零新增唤醒时记录原因
+        unqueued_fast_est = max(0, int(pools_meta["fast"]["runnable_targets"]) - int(pools_meta["fast"]["local_dedup_skipped"]))
+        unqueued_bulk_est = max(0, int(pools_meta["bulk"]["runnable_targets"]) - int(pools_meta["bulk"]["local_dedup_skipped"]))
+        if local_cap > 0 and (unqueued_fast_est + unqueued_bulk_est) > 0 and enqueued == 0:
+            _RECOVERY_STATE["zero_wake_streak"] = int(_RECOVERY_STATE["zero_wake_streak"]) + 1
+            if _RECOVERY_STATE["zero_wake_streak"] >= 2:
+                stall_reason = "runnable_candidates_and_capacity_present_but_zero_woken"
+                logger.warning(
+                    "队列连续 %d 轮存在可执行候选与本地容量却零唤醒: cap=%d pools=%s",
+                    _RECOVERY_STATE["zero_wake_streak"],
+                    local_cap,
+                    pools_meta,
+                )
+        else:
+            _RECOVERY_STATE["zero_wake_streak"] = 0
+            if local_cap <= 0 and total_runnable_db > 0:
+                stall_reason = "local_queue_capacity_full"
+            elif total_runnable_db > 0 and enqueued == 0:
+                stall_reason = "all_runnable_already_queued_locally"
+
+        if local_cap > 0 and unqueued_bulk_est > 0 and enqueued_by_pool["bulk"] == 0:
+            _RECOVERY_STATE["bulk_zero_wake_streak"] = int(_RECOVERY_STATE["bulk_zero_wake_streak"]) + 1
+            if _RECOVERY_STATE["bulk_zero_wake_streak"] >= 2:
+                stall_reason = stall_reason or "bulk_starvation_two_rounds"
+                logger.warning(
+                    "批量池连续 %d 轮存在未入队候选与容量却零唤醒: cap=%d bulk=%s",
+                    _RECOVERY_STATE["bulk_zero_wake_streak"],
+                    local_cap,
+                    pools_meta["bulk"],
+                )
+        else:
+            _RECOVERY_STATE["bulk_zero_wake_streak"] = 0
+
+        _RECOVERY_STATE["last_stall_reason"] = stall_reason
+        task_queue.update_recovery_metrics(
+            {
+                "fair_enabled": diag_info["fair_enabled"],
+                "budget": diag_info["budget"],
+                "enqueued_by_pool": enqueued_by_pool,
+                "pools": pools_meta,
+                "stall_reason": stall_reason,
+                "zero_wake_streak": _RECOVERY_STATE["zero_wake_streak"],
+                "bulk_zero_wake_streak": _RECOVERY_STATE["bulk_zero_wake_streak"],
+            }
+        )
+
+    pending_targets_out = len(targets) if (not can_wake or targets) else total_runnable_db
     return {
         "reconciled_legacy_jobs": reconciled_legacy,
         "reclaimed_leases": reclaimed_leases,
         "exhausted_leases": exhausted_leases,
-        "pending_targets": len(targets),
+        "pending_targets": len(targets) if not can_wake else (len(targets) if len(targets) > 0 else 0),
+        "runnable_targets_total": total_runnable_db,
         "enqueued": enqueued,
+        "enqueued_by_pool": enqueued_by_pool,
+        "pools": pools_meta,
+        "stall_reason": stall_reason,
     }
 
 

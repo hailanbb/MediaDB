@@ -14,17 +14,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import APP_VERSION
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
-from app.core.log_archiver import redact_sensitive_mapping, redact_sensitive_text
+from app.core.log_archiver import redact_sensitive_mapping, redact_sensitive_text, sanitize_exception_message
 from app.core.queue import task_queue
 from app.core.text_utils import today_cst
 from app.core.usage_buffer import usage_buffer
 from app.db.init_db import get_setting_value, set_setting_value
 from app.db.models import (
+    DailyHealingStats,
     IngestJob,
     IngestJobItem,
     Season,
     ServiceHeartbeat,
     SourceDailyUsage,
+    SystemSetting,
     Work,
     WorkRecheckGap,
     utcnow,
@@ -328,39 +330,60 @@ async def build_aggregated_runtime_telemetry(
 
     hb_rows = list((await session.scalars(select(ServiceHeartbeat))).all())
     today_str = today_cst().isoformat()
-    today_rows = (
+    usage_rows = (
         await session.execute(
-            select(SourceDailyUsage.source, SourceDailyUsage.request_count).where(SourceDailyUsage.day_cst == today_str)
+            select(
+                SourceDailyUsage.source,
+                func.sum(case((SourceDailyUsage.day_cst == today_str, SourceDailyUsage.request_count), else_=0)),
+                func.sum(SourceDailyUsage.request_count),
+            ).group_by(SourceDailyUsage.source)
         )
     ).all()
-    today_usage = {str(src): int(cnt or 0) for src, cnt in today_rows}
+    today_usage = {str(src): int(cnt or 0) for src, cnt, _ in usage_rows}
+    all_time_usage = {str(src): int(cnt or 0) for src, _, cnt in usage_rows}
     pending_today_usage = usage_buffer.get_pending_source_usage(today_str)
     for src, pcnt in pending_today_usage.items():
         today_usage[src] = today_usage.get(src, 0) + int(pcnt)
-
-    total_rows = (
-        await session.execute(
-            select(SourceDailyUsage.source, func.sum(SourceDailyUsage.request_count)).group_by(SourceDailyUsage.source)
-        )
-    ).all()
-    all_time_usage = {str(src): int(cnt or 0) for src, cnt in total_rows}
-    for src, pcnt in pending_today_usage.items():
         all_time_usage[src] = all_time_usage.get(src, 0) + int(pcnt)
 
-    rev_cfg = await get_setting_value(session, "sources_config_revision") or {}
+    setting_rows = list(
+        (
+            await session.scalars(
+                select(SystemSetting).where(
+                    SystemSetting.key.in_(
+                        ("sources_config_revision", "sources_config", "circuit_reset_signals", "healing_net_metrics")
+                    )
+                )
+            )
+        ).all()
+    )
+    settings_kv = {str(r.key): r.value for r in setting_rows}
+    rev_cfg = settings_kv.get("sources_config_revision") or {}
     saved_sources_revision = int(rev_cfg.get("revision", 1)) if isinstance(rev_cfg, dict) else 1
+    sources_cfg_db = settings_kv.get("sources_config") or {}
+    sources_cfg_map = (sources_cfg_db.get("sources") or {}) if isinstance(sources_cfg_db, dict) else {}
 
-    reset_cfg = await get_setting_value(session, "circuit_reset_signals") or {}
+    reset_cfg = settings_kv.get("circuit_reset_signals") or {}
     reset_signals = reset_cfg.get("signals") if isinstance(reset_cfg, dict) else {}
     if not isinstance(reset_signals, dict):
         reset_signals = {}
 
+    failure_kind = case(
+        (IngestJobItem.status == "failed", IngestJobItem.error_category), else_=""
+    ).label("failure_kind")
     item_status_rows = (
         await session.execute(
-            select(IngestJobItem.status, func.count(IngestJobItem.id)).group_by(IngestJobItem.status)
+            select(IngestJobItem.status, failure_kind, func.count(IngestJobItem.id))
+            .group_by(IngestJobItem.status, "failure_kind")
         )
     ).all()
-    item_counts = {str(st): int(cnt or 0) for st, cnt in item_status_rows}
+    item_counts: dict[str, int] = {}
+    failed_by_category: dict[str, int] = {}
+    for st, category, count in item_status_rows:
+        item_counts[st] = item_counts.get(st, 0) + count
+        if st == "failed":
+            name = category or "unknown"
+            failed_by_category[name] = failed_by_category.get(name, 0) + count
     db_pending_items = item_counts.get("pending", 0)
     db_claimed_items = item_counts.get("claimed", 0)
 
@@ -416,14 +439,29 @@ async def build_aggregated_runtime_telemetry(
 
     local_health = rate_circuit_manager.snapshot_status()
     local_rev, local_sync_err = rate_circuit_manager.get_applied_sources_revision()
-    remote_snaps: list[tuple[str, bool, float, dict[str, Any]]] = []
+    remote_snaps: list[tuple[str, str, bool, float, dict[str, Any]]] = []
     worker_hb_alive = False
     worker_meta: dict[str, Any] = {}
+    worker_best_ts = -1.0
     scheduler_hb_alive = False
     scheduler_meta: dict[str, Any] = {}
+    scheduler_best_ts = -1.0
     roles_freshness: dict[str, dict[str, Any]] = {}
 
+    # 按 instance_id（或 service_key）去重，只保留每个实例最新心跳，防止重启残留旧行重复累加或覆盖存活状态
+    dedup_hb_by_inst: dict[str, ServiceHeartbeat] = {}
     for row in hb_rows:
+        inst_key = str(row.instance_id or row.service_key)
+        prev_row = dedup_hb_by_inst.get(inst_key)
+        if prev_row is None:
+            dedup_hb_by_inst[inst_key] = row
+            continue
+        r_upd = row.updated_at.replace(tzinfo=timezone.utc) if row.updated_at.tzinfo is None else row.updated_at
+        p_upd = prev_row.updated_at.replace(tzinfo=timezone.utc) if prev_row.updated_at.tzinfo is None else prev_row.updated_at
+        if r_upd >= p_upd:
+            dedup_hb_by_inst[inst_key] = row
+
+    for row in dedup_hb_by_inst.values():
         upd = row.updated_at
         if upd.tzinfo is None:
             upd = upd.replace(tzinfo=timezone.utc)
@@ -434,6 +472,7 @@ async def build_aggregated_runtime_telemetry(
         meta = row.meta_json if isinstance(row.meta_json, dict) else {}
         roles_freshness[row.service_key] = {
             "role": row.role,
+            "instance_id": row.instance_id,
             "alive": alive,
             "stale": age_sec > threshold,
             "age_seconds": age_sec,
@@ -443,18 +482,26 @@ async def build_aggregated_runtime_telemetry(
             "policy_sync_error": str(meta.get("policy_sync_error") or ""),
         }
         if row.role == "worker":
-            worker_hb_alive = alive
-            worker_meta = meta
+            if alive:
+                worker_hb_alive = True
+            if (alive and not worker_meta) or upd_epoch >= worker_best_ts:
+                if alive or not worker_hb_alive:
+                    worker_meta = meta
+                    worker_best_ts = upd_epoch
         elif row.role == "scheduler":
-            scheduler_hb_alive = alive
-            scheduler_meta = meta
+            if alive:
+                scheduler_hb_alive = True
+            if (alive and not scheduler_meta) or upd_epoch >= scheduler_best_ts:
+                if alive or not scheduler_hb_alive:
+                    scheduler_meta = meta
+                    scheduler_best_ts = upd_epoch
 
         # 仅排除本进程自身写入的精确 instance_id，绝不按裸 PID 误杀不同容器的同号进程（修复 E02）
         if row.instance_id in _OWN_INSTANCE_IDS:
             continue
         sh = meta.get("sources_health")
         if isinstance(sh, dict):
-            remote_snaps.append((row.role, alive, upd_epoch, sh))
+            remote_snaps.append((row.role, str(row.instance_id or row.service_key), alive, upd_epoch, sh))
 
     split_mode = settings.normalized_app_role in ("api", "candidate")
     telemetry_incomplete = bool(split_mode and not worker_hb_alive)
@@ -465,11 +512,61 @@ async def build_aggregated_runtime_telemetry(
         if not scheduler_hb_alive:
             missing_roles.append("scheduler")
 
+    sampled_roles_set: set[str] = {settings.normalized_app_role}
+    for r_role, _, r_alive, _, _ in remote_snaps:
+        if r_alive:
+            sampled_roles_set.add(r_role)
+    sampled_roles = sorted(sampled_roles_set)
+
+    policy_unsynced = bool(local_sync_err) or (local_rev != saved_sources_revision)
+    if worker_hb_alive and worker_meta:
+        w_rev = worker_meta.get("applied_sources_revision")
+        if (w_rev is not None and int(w_rev) != saved_sources_revision) or bool(worker_meta.get("policy_sync_error")):
+            policy_unsynced = True
+    if scheduler_hb_alive and scheduler_meta:
+        s_rev = scheduler_meta.get("applied_sources_revision")
+        if (s_rev is not None and int(s_rev) != saved_sources_revision) or bool(scheduler_meta.get("policy_sync_error")):
+            policy_unsynced = True
+
+    def _parse_iso_epoch(val: Any) -> float:
+        if not isinstance(val, str) or not val.strip():
+            return 0.0
+        try:
+            dt_p = datetime.fromisoformat(val.strip())
+            if dt_p.tzinfo is None:
+                dt_p = dt_p.replace(tzinfo=timezone.utc)
+            return dt_p.timestamp()
+        except ValueError:
+            return 0.0
+
+    def _classify_source_error_category(err_text: str, risk_text: str) -> str:
+        merged = f"{err_text} {risk_text}".lower()
+        if not merged.strip():
+            return "none"
+        if "429" in merged or "rate" in merged or "频控" in merged:
+            return "http_429"
+        if "403" in merged or "418" in merged:
+            return "http_403_418"
+        if "风控" in merged or "sec.douban" in merged or "captcha" in merged or "challenge" in merged:
+            return "risk_challenge"
+        if "timeout" in merged or "超时" in merged:
+            return "timeout"
+        if "401" in merged or "auth" in merged or "鉴权" in merged:
+            return "auth"
+        return "upstream_error"
+
     merged_sources: dict[str, dict[str, Any]] = {}
     for src in allowed_sources:
         base = dict(local_health.get(src) or {})
         if not base:
             continue
+        scfg = sources_cfg_map.get(src) if isinstance(sources_cfg_map.get(src), dict) else {}
+        src_enabled = bool(scfg.get("enabled", True))
+        if src == "tmdb":
+            src_configured = bool(str(scfg.get("api_key") or "").strip())
+        else:
+            src_configured = True
+
         proc_req = int(base.get("total_requests") or 0)
         proc_fail = int(base.get("total_failures") or 0)
         consec_fail = int(base.get("consecutive_failures") or 0)
@@ -483,9 +580,29 @@ async def build_aggregated_runtime_telemetry(
         retries_cnt = int(base.get("retries_count") or 0)
         status = str(base.get("status") or "closed")
         retry_after = int(base.get("retry_after_seconds") or 0)
-        last_err = str(base.get("last_error") or "")
-        last_risk_err = str(base.get("last_risk_error") or "")
+        max_cooldown_until_epoch = _parse_iso_epoch(base.get("cooldown_until"))
+        if status == "open" and retry_after > 0 and max_cooldown_until_epoch <= 0:
+            max_cooldown_until_epoch = now_epoch + retry_after
+
+        merged_op_cooldown_epochs: dict[str, float] = {}
+        for op_k, op_iso in (base.get("operation_cooldowns") or {}).items():
+            op_ep = _parse_iso_epoch(op_iso)
+            if op_ep > now_epoch:
+                merged_op_cooldown_epochs[str(op_k)] = op_ep
+
+        merged_op_stats: dict[str, dict[str, int]] = {}
+        for op_k, op_dict in (base.get("operation_stats") or {}).items():
+            if isinstance(op_dict, dict):
+                merged_op_stats[str(op_k)] = {str(mk): int(mv or 0) for mk, mv in op_dict.items()}
+
+        coord_degraded = bool(base.get("coordination_degraded"))
+        last_err = redact_sensitive_text(str(base.get("last_error") or ""))[:240]
+        last_risk_err = redact_sensitive_text(str(base.get("last_risk_error") or ""))[:240]
         last_risk_at = base.get("last_risk_at")
+        last_known_status = status
+        last_known_at: str | None = now.isoformat() if not split_mode else None
+        reset_unsynced_roles: list[str] = []
+
         channel_stats: dict[str, int] = {
             str(k): int(v or 0) for k, v in (base.get("channel_stats") or {}).items()
         }
@@ -498,35 +615,39 @@ async def build_aggregated_runtime_telemetry(
         p95_candidates: list[float] = [float(base["p95_latency_ms_5m"])] if base.get("p95_latency_ms_5m") is not None else []
         reset_ts = float(reset_signals.get(src) or 0.0)
 
-        # 按 worker -> scheduler 优先级合并跨容器实时指标
-        for role_name, is_alive, hb_epoch, sh_map in sorted(
+        # 按 worker -> scheduler 优先级合并跨实例指标（每个实例已去重）
+        for role_name, _inst_id, is_alive, hb_epoch, sh_map in sorted(
             remote_snaps,
             key=lambda x: 0 if x[0] == "worker" else 1,
         ):
             r_item = sh_map.get(src)
             if not isinstance(r_item, dict):
                 continue
-            proc_req += int(r_item.get("total_requests") or 0)
-            proc_fail += int(r_item.get("total_failures") or 0)
-            cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
-            blocked_skips += int(r_item.get("blocked_skips") or 0)
-            http_403_418 += int(r_item.get("http_403_418_count") or 0)
-            risk_blocks += int(r_item.get("risk_block_count") or 0)
-            http_429 += int(r_item.get("http_429_count") or 0)
-            timeout_cnt += int(r_item.get("timeout_count") or 0)
-            redirect_hops += int(r_item.get("redirect_hops_count") or 0)
-            retries_cnt += int(r_item.get("retries_count") or 0)
-            for ck, cv in (r_item.get("channel_stats") or {}).items():
-                channel_stats[str(ck)] = channel_stats.get(str(ck), 0) + int(cv or 0)
-
-            r_risk_err = str(r_item.get("last_risk_error") or "").strip()
-            r_risk_at = r_item.get("last_risk_at")
-            if r_risk_err:
-                if not last_risk_at or (r_risk_at and str(r_risk_at) >= str(last_risk_at)):
-                    last_risk_err = r_risk_err
-                    last_risk_at = r_risk_at
+            hb_iso = datetime.fromtimestamp(hb_epoch, tz=timezone.utc).isoformat()
+            if role_name == "worker" or last_known_at is None:
+                last_known_status = str(r_item.get("status") or last_known_status)
+                last_known_at = hb_iso
 
             if is_alive:
+                proc_req += int(r_item.get("total_requests") or 0)
+                proc_fail += int(r_item.get("total_failures") or 0)
+                cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
+                blocked_skips += int(r_item.get("blocked_skips") or 0)
+                http_403_418 += int(r_item.get("http_403_418_count") or 0)
+                risk_blocks += int(r_item.get("risk_block_count") or 0)
+                http_429 += int(r_item.get("http_429_count") or 0)
+                timeout_cnt += int(r_item.get("timeout_count") or 0)
+                redirect_hops += int(r_item.get("redirect_hops_count") or 0)
+                retries_cnt += int(r_item.get("retries_count") or 0)
+                coord_degraded = coord_degraded or bool(r_item.get("coordination_degraded"))
+                for ck, cv in (r_item.get("channel_stats") or {}).items():
+                    channel_stats[str(ck)] = channel_stats.get(str(ck), 0) + int(cv or 0)
+                for op_k, op_dict in (r_item.get("operation_stats") or {}).items():
+                    if isinstance(op_dict, dict):
+                        tgt = merged_op_stats.setdefault(str(op_k), {})
+                        for mk, mv in op_dict.items():
+                            tgt[str(mk)] = tgt.get(str(mk), 0) + int(mv or 0)
+
                 sent_1m += int(r_item.get("sent_1m") or 0)
                 sent_5m += int(r_item.get("sent_5m") or 0)
                 completed_5m += int(r_item.get("completed_5m") or 0)
@@ -537,23 +658,74 @@ async def build_aggregated_runtime_telemetry(
                 if r_item.get("p95_latency_ms_5m") is not None:
                     p95_candidates.append(float(r_item["p95_latency_ms_5m"]))
 
+            r_risk_err = redact_sensitive_text(str(r_item.get("last_risk_error") or "").strip())[:240]
+            r_risk_at = r_item.get("last_risk_at")
+            if r_risk_err:
+                if not last_risk_at or (r_risk_at and str(r_risk_at) >= str(last_risk_at)):
+                    last_risk_err = r_risk_err
+                    last_risk_at = r_risk_at
+
             was_reset_after_hb = reset_ts > 0 and hb_epoch < reset_ts and (now_epoch - reset_ts) < 120
             if was_reset_after_hb:
+                if is_alive and (
+                    str(r_item.get("status") or "closed") != "closed"
+                    or bool(r_item.get("operation_cooldowns"))
+                    or bool(r_item.get("last_error"))
+                ):
+                    reset_unsynced_roles.append(role_name)
                 continue
 
-            consec_fail = max(consec_fail, int(r_item.get("consecutive_failures") or 0))
-            r_err = str(r_item.get("last_error") or "").strip()
+            if is_alive:
+                consec_fail = max(consec_fail, int(r_item.get("consecutive_failures") or 0))
+            r_err = redact_sensitive_text(str(r_item.get("last_error") or "").strip())[:240]
             if r_err and (role_name == "worker" or not last_err):
                 last_err = r_err
 
-            if is_alive:
-                r_st = str(r_item.get("status") or "closed")
-                r_rem = int(r_item.get("retry_after_seconds") or 0)
-                if r_st == "open":
+            # 合并操作级冷却（取相同来源与操作的最晚有效截止，绝不把单操作 429 扩大成整源 open）
+            for op_k, op_iso in (r_item.get("operation_cooldowns") or {}).items():
+                op_ep = _parse_iso_epoch(op_iso)
+                if op_ep > now_epoch:
+                    prev_op_ep = merged_op_cooldown_epochs.get(str(op_k), 0.0)
+                    if op_ep > prev_op_ep:
+                        merged_op_cooldown_epochs[str(op_k)] = op_ep
+
+            r_st = str(r_item.get("status") or "closed")
+            r_cd_epoch = _parse_iso_epoch(r_item.get("cooldown_until"))
+            r_rem_raw = int(r_item.get("retry_after_seconds") or 0)
+            if r_cd_epoch <= 0 and r_st == "open" and r_rem_raw > 0:
+                r_cd_epoch = hb_epoch + r_rem_raw
+
+            # 存活实例正常合并；即使心跳过期（采样不全），若已知整源暂停仍未过截止时间也保留暂停提示（B1）
+            if r_st == "open":
+                if r_cd_epoch > now_epoch:
                     status = "open"
-                    retry_after = max(retry_after, r_rem)
-                elif r_st == "half_open" and status == "closed":
+                    max_cooldown_until_epoch = max(max_cooldown_until_epoch, r_cd_epoch)
+                elif is_alive and status == "closed":
+                    # 已过截止时间但尚未完成探测，转为 half_open 等待实际探测，绝不自行判为正常 closed
                     status = "half_open"
+            elif is_alive and r_st == "half_open" and status == "closed":
+                status = "half_open"
+
+        if status == "open":
+            if max_cooldown_until_epoch > now_epoch:
+                rem_sec = max(1, int((max_cooldown_until_epoch - now_epoch) + 0.999))
+                retry_after = max(retry_after, rem_sec)
+                cooldown_until_out: str | None = datetime.fromtimestamp(max_cooldown_until_epoch, tz=timezone.utc).isoformat()
+            elif retry_after > 0:
+                cooldown_until_out = datetime.fromtimestamp(now_epoch + retry_after, tz=timezone.utc).isoformat()
+            else:
+                status = "half_open"
+                retry_after = 0
+                cooldown_until_out = None
+        else:
+            retry_after = 0
+            cooldown_until_out = None
+
+        merged_op_cooldowns = {
+            op_k: datetime.fromtimestamp(op_ep, tz=timezone.utc).isoformat()
+            for op_k, op_ep in sorted(merged_op_cooldown_epochs.items())
+            if op_ep > now_epoch
+        }
 
         total_req = max(proc_req, all_time_usage.get(src, 0))
         today_req = max(today_usage.get(src, 0), proc_req if all_time_usage.get(src, 0) == 0 else 0)
@@ -562,7 +734,15 @@ async def build_aggregated_runtime_telemetry(
         p95_lat = round(max(p95_candidates), 1) if p95_candidates else None
         base.update(
             {
+                "enabled": src_enabled,
+                "configured": src_configured,
                 "status": status,
+                "last_known_status": last_known_status,
+                "last_known_at": last_known_at,
+                "sampled_roles": sampled_roles,
+                "policy_unsynced": policy_unsynced,
+                "coordination_degraded": coord_degraded,
+                "reset_pending_roles": sorted(set(reset_unsynced_roles)),
                 "consecutive_failures": consec_fail,
                 "total_requests": total_req,
                 "today_requests": today_req,
@@ -577,8 +757,12 @@ async def build_aggregated_runtime_telemetry(
                 "retries_count": retries_cnt,
                 "last_risk_error": last_risk_err,
                 "last_risk_at": last_risk_at,
+                "error_category": _classify_source_error_category(last_err, last_risk_err),
                 "channel_stats": channel_stats,
-                "retry_after_seconds": retry_after if status == "open" else 0,
+                "operation_stats": merged_op_stats,
+                "operation_cooldowns": merged_op_cooldowns,
+                "retry_after_seconds": retry_after,
+                "cooldown_until": cooldown_until_out,
                 "last_error": last_err,
                 "sent_1m": sent_1m,
                 "sent_5m": sent_5m,
@@ -617,6 +801,8 @@ async def build_aggregated_runtime_telemetry(
     q_stats["completed"] = max(int(q_stats.get("completed") or 0), db_done_total)
     q_stats["failed"] = max(int(q_stats.get("failed") or 0), db_fail_total)
     eff_q["stats"] = q_stats
+    eff_q["persisted_counts"] = item_counts
+    eff_q["failed_by_category"] = failed_by_category
     eff_q["worker_online"] = worker_online
     eff_q["telemetry_incomplete"] = telemetry_incomplete
     eff_q["db_pending_items"] = db_pending_items
@@ -642,37 +828,65 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
-    # 全自动裁决与周期自愈进度聚合（严格排除演示数据，修正 PT 暂定分类 E03，按作品去重归类生命周期）
-    season_adj_rows = (
+    # 与资料库一级分类、筛选条件一致。ready 也可能仍有集数分歧。
+    tv = (
         await session.execute(
-            select(Season.work_id, Season.adjudication_source, Season.field_locks)
-            .join(Work, Work.id == Season.work_id)
-            .where(Work.is_demo.is_(False), Season.season_number >= 1)
+            select(
+                func.count(Work.id),
+                func.count(case((and_(Work.sync_status == "ready", Work.needs_recheck.is_(False)), 1))),
+                func.count(case((Work.needs_recheck.is_(True), 1))),
+            ).where(Work.category_group == "tv", Work.is_demo.is_(False))
         )
-    ).all()
-    dual_consensus_seasons = 0
-    pt_verified_seasons = 0
-    single_authority_seasons = 0
-    pending_recheck_seasons = 0
-    manual_locked_seasons = 0
-    unknown_adjudication_seasons = 0
-    dispute_work_ids: set[int] = set()
-    for wid, adj_src, flocks in season_adj_rows:
-        key = str(adj_src or "")
-        is_locked_ep = bool((flocks or {}).get("total_episodes"))
-        if is_locked_ep:
-            manual_locked_seasons += 1
-        elif key == "tmdb_douban_consensus":
-            dual_consensus_seasons += 1
-        elif key == "mediaflow_pt_verified":
-            pt_verified_seasons += 1
-        elif key in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound"):
-            pending_recheck_seasons += 1
-            dispute_work_ids.add(int(wid))
-        elif key == "single_authority" or key.startswith("single_"):
-            single_authority_seasons += 1
-        else:
-            unknown_adjudication_seasons += 1
+    ).one()
+    tv_progress = {"total": tv[0], "complete": tv[1], "recheck": tv[2], "other": tv[0] - tv[1] - tv[2]}
+
+    # 先在数据库投影正片季的结论，避免每次刷新传输整库的锁、证据和日期。
+    locked = func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False)
+    seasons = (
+        select(
+            Season.work_id,
+            case((locked, "locked"), else_=Season.adjudication_source).label("kind"),
+            case(
+                (or_(Work.needs_recheck.is_(False), Work.next_check_at.is_(None)), "unscheduled"),
+                (Work.next_check_at <= now, "due"),
+                else_="future",
+            ).label("plan"),
+        )
+        .join(Work, Work.id == Season.work_id)
+        .where(Work.is_demo.is_(False), Season.season_number >= 1)
+        .subquery()
+    )
+    kind = seasons.c.kind
+    dispute = kind.in_(("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound"))
+
+    def count_if(condition):
+        return func.count(case((condition, 1)))
+
+    season_stats = (
+        await session.execute(
+            select(
+                func.count().label("total"),
+                count_if(kind == "locked").label("locked"),
+                count_if(kind == "tmdb_douban_consensus").label("dual"),
+                count_if(kind == "mediaflow_pt_verified").label("verified"),
+                count_if(kind.startswith("single_", autoescape=True)).label("single"),
+                count_if(kind == "mediaflow_pt_tentative_lower_bound").label("tentative"),
+                count_if(kind == "auto_priority_recheck").label("fallback"),
+                count_if(and_(dispute, seasons.c.plan == "due")).label("due"),
+                count_if(and_(dispute, seasons.c.plan == "future")).label("future"),
+                count_if(and_(dispute, seasons.c.plan == "unscheduled")).label("unscheduled"),
+                func.count(func.distinct(case((dispute, seasons.c.work_id)))).label("works"),
+            )
+        )
+    ).one()
+    pending_season_progress = {
+        k: season_stats._mapping[k] for k in ("tentative", "fallback", "due", "future", "unscheduled", "works")
+    }
+    pending_recheck_seasons = season_stats.tentative + season_stats.fallback
+    unknown_adjudication_seasons = (
+        season_stats.total - season_stats.locked - season_stats.dual
+        - season_stats.verified - season_stats.single - pending_recheck_seasons
+    )
 
     # 单 SQL LEFT JOIN 聚合所有待复核作品的生命周期阶段（彻底消除 500 ID 分片循环，恒定 1 条 SQL）
     active_items_agg = (
@@ -841,6 +1055,7 @@ async def build_aggregated_runtime_telemetry(
         "legacy_unknown": max(0, recheck_works_total - works_with_structured_gaps),
     }
     gaps_by_source: dict[str, dict[str, int]] = {}
+    open_gap_kinds: dict[str, int] = {}
     open_gaps_total = 0
     paused_gaps_total = 0
 
@@ -858,6 +1073,7 @@ async def build_aggregated_runtime_telemetry(
             continue
         open_gaps_total += cnt_i
         sb["open"] += cnt_i
+        open_gap_kinds[rk_s] = open_gap_kinds.get(rk_s, 0) + cnt_i
         if rk_s == "work_meta":
             reason_counts["source_cooldown_or_error"] += wks_i
         elif rk_s == "episode_dispute":
@@ -871,9 +1087,8 @@ async def build_aggregated_runtime_telemetry(
         else:
             reason_counts["legacy_unknown"] += wks_i
 
-    # 仅当某些历史待复核作品还没有结构化缺口且存在明确分歧季时，用真实 dispute_work_ids 补齐集数分歧统计（不猜摘要词）
-    if reason_counts["episode_dispute"] == 0 and dispute_work_ids:
-        reason_counts["episode_dispute"] = len(dispute_work_ids)
+    if reason_counts["episode_dispute"] == 0:
+        reason_counts["episode_dispute"] = season_stats.works
 
     oldest_overdue_recheck_sec = (
         max(0, int((now - oldest_overdue_dt).total_seconds())) if oldest_overdue_dt is not None else 0
@@ -890,8 +1105,17 @@ async def build_aggregated_runtime_telemetry(
     ).all()
     sys_heal_counts = {str(st): int(cnt or 0) for st, cnt in sys_heal_rows}
 
-    healing_net_raw = await get_setting_value(session, "healing_net_metrics")
-    if isinstance(healing_net_raw, dict) and healing_net_raw.get("day_cst") == today_str:
+    daily_stats_row = await session.get(DailyHealingStats, today_str)
+    healing_net_raw = settings_kv.get("healing_net_metrics")
+    if daily_stats_row is not None:
+        net_healing_today = {
+            "day_cst": today_str,
+            "opened_gaps": int(daily_stats_row.opened_gaps or 0),
+            "resolved_gaps": int(daily_stats_row.resolved_gaps or 0),
+            "recovered_works_count": int(daily_stats_row.recovered_works_count or 0),
+            "updated_at": daily_stats_row.updated_at.isoformat() if daily_stats_row.updated_at else None,
+        }
+    elif isinstance(healing_net_raw, dict) and healing_net_raw.get("day_cst") == today_str:
         net_healing_today = {
             "day_cst": today_str,
             "opened_gaps": int(healing_net_raw.get("opened_gaps") or 0),
@@ -909,11 +1133,22 @@ async def build_aggregated_runtime_telemetry(
         }
 
     adjudication_healing = {
-        "dual_consensus_seasons": dual_consensus_seasons,
-        "pt_verified_seasons": pt_verified_seasons,
-        "single_authority_seasons": single_authority_seasons,
+        "units": {
+            "recheck_works_total": "works",
+            "pending_recheck_seasons": "seasons",
+            "open_gaps_total": "gaps",
+            "paused_gaps_total": "gaps",
+            "healing_pending": "task_items",
+            "recovered_works_count": "works",
+            "resolved_gaps": "gaps",
+        },
+        "tv_progress": tv_progress,
+        "pending_season_progress": pending_season_progress,
+        "dual_consensus_seasons": season_stats.dual,
+        "pt_verified_seasons": season_stats.verified,
+        "single_authority_seasons": season_stats.single,
         "pending_recheck_seasons": pending_recheck_seasons,
-        "manual_locked_seasons": manual_locked_seasons,
+        "manual_locked_seasons": season_stats.locked,
         "unknown_adjudication_seasons": unknown_adjudication_seasons,
         "recheck_works_total": recheck_works_total,
         "due_recheck_works": due_recheck_works,
@@ -923,6 +1158,7 @@ async def build_aggregated_runtime_telemetry(
         "open_gaps_total": open_gaps_total,
         "paused_gaps_total": paused_gaps_total,
         "gaps_by_source": gaps_by_source,
+        "open_gap_kinds": open_gap_kinds,
         "net_healing_today": net_healing_today,
         "oldest_overdue_recheck_at": oldest_overdue_dt.isoformat() if oldest_overdue_dt else None,
         "oldest_overdue_recheck_seconds": oldest_overdue_recheck_sec,
@@ -946,6 +1182,28 @@ async def build_aggregated_runtime_telemetry(
         "scheduler_alive": scheduler_hb_alive,
     }
 
+    today_four_req = sum(int((merged_sources.get(src) or {}).get("today_requests") or 0) for src in allowed_sources)
+    today_resolved_gaps = int(net_healing_today.get("resolved_gaps") or 0)
+    resolved_per_100 = round((today_resolved_gaps * 100.0) / today_four_req, 2) if today_four_req > 0 else None
+
+    q_enq_proc = int(q_stats.get("enqueued") or 0)
+    q_dedup_proc = int(q_stats.get("deduplicated") or 0)
+    q_wake_total = q_enq_proc + q_dedup_proc
+    dup_wake_rate_pct = round((q_dedup_proc * 100.0) / q_wake_total, 1) if q_wake_total > 0 else None
+
+    efficiency_metrics = {
+        "today_four_sources_requests": today_four_req,
+        "today_resolved_gaps": today_resolved_gaps,
+        "resolved_gaps_per_100_requests": resolved_per_100,
+        "queue_enqueued_process": q_enq_proc,
+        "queue_deduplicated_process": q_dedup_proc,
+        "duplicate_wake_rate_pct": dup_wake_rate_pct,
+        "fast_queue_size": int(eff_q.get("fast_queue_size") or 0),
+        "bulk_queue_size": int(eff_q.get("bulk_queue_size") or 0),
+        "pool_active": dict(eff_q.get("pool_active") or {"fast": 0, "bulk": 0}),
+        "recovery_metrics": dict(eff_q.get("recovery_metrics") or {}),
+    }
+
     return {
         "snapshot_generated_at": now.isoformat(),
         "roles_freshness": roles_freshness,
@@ -957,4 +1215,5 @@ async def build_aggregated_runtime_telemetry(
         "queue": eff_q,
         "scheduler": eff_sched,
         "adjudication_healing": adjudication_healing,
+        "efficiency_metrics": efficiency_metrics,
     }

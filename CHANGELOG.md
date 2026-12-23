@@ -2,6 +2,20 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.9] - 2026-12-23
+
+### Fixed
+- **PT 集数裁决规范化与防误判完结（Task A）**：重写 `mediaflow_pt.py` 纯函数解析与规范化管线（`PT_RULE_VERSION = "v2"`），拦截裸区间（`S01E01-E10`）、异季混入（`S02E01-E10`）、缺集清单、转载重复投票、同版已播更高正片集/未来排期与多版本时长差异（`edition_mismatch`）；引入人工锁定优先、临时超时保留旧确认、解锁重评、`pt_adjudication_mode`（`active`/`shadow`/`legacy`）灰度开关、事务外按季 PT 预取，以及只关闭本季分歧而不误清其他缺项的闭环语义。
+- **跨进程四源遥测聚合与操作级冷却隔离（Task B）**：按实例去重有效心跳并合并 4 条配置查询为单次读取；单操作 429 冷却（如 NeoDB 外部链接反查）不再误放大为整源 `open` 暂停，已过期 `open` 转 `half_open` 等待实探，采样不全时仍保留已知未到期整源暂停提示；日志与异常文本全链路脱敏。
+- **双池导入排队公平性与防前 64 重复唤醒（Task C）**：`recover_pending_ingest_items` 与 `wake_local_worker_if_running` 改为按 `(media_type, tmdb_id)` 取最优优先级合并后分池配额（默认预算 64 时批量池保底 16、余量互借、容量为 1 轮换），游标有界跳过本地在途键避免空耗预算；积压期削减整库低优保鲜并按 1800 秒等待时长提权，连续两轮零唤醒输出诊断日志。
+- **历史待确认渐进拆解、原子自愈台账与慢源提速（Task D）**：新增向前兼容增量 Schema（`20261222_04_v128_evidence_healing_and_emby_staged`）与 `work_verification_facts` / `daily_healing_stats` / `daily_work_recoveries` 表，按 `(source, resource_kind, season_number)` 元组精准定向补缺，跨轮复用有效验证逐步拆解 `legacy_unclassified`（绝不批量删除历史标记）；日级恢复计数改用原子 SQL UPSERT 消除 5,000 ID 上限和并发覆盖；支持 TMDB 稳定季确定性抽样（5%→20%→100%）、豆瓣限流 25 秒有界等待释放协程、NeoDB 外部 URL 单飞合并与纯 404 短期负缓存、Bangumi 核心与可选演职员/人物拆解，以及热门榜同步网络请求移出数据库事务。
+
+### Added
+- **全新运行总览进度面板与全库积压三线趋势图**：新增 `ProgressPanel.vue`（电视剧三分类完成进度、全库 6 阶段分布、6/12 小时净变化估时、集数核对/历史失败/缺项抽屉与分页详情 `GET /api/admin/dashboard/items`、存量 PT 只读影子审计弹窗 `GET /api/admin/dashboard/pt-audit`）与 `BacklogTrendPanel.vue`（按需查询 `GET /api/admin/dashboard/backlog-history`，蓝/橙/绿三线展示待复核总量、按计划已到期与全队列等待去重，支持时间滑块、长断点断线不插零）。
+- **正式四大核心数据源健康看板（`SourceHealthPanel.vue`）**：支持 1/5 分钟实测速率切换、10 级状态优先级、原始计数利用率条、展开限流/风控/豆瓣分通道明细、前端「收起提示」与弹窗二次确认「手动重置保护」分离，以及按需拉取的单源巡检历史曲线（`GET /api/admin/dashboard/source-history`，识别 >15 分钟断采与进程重启计数器归零）。
+- **总览运行效率辅助指标**：零额外 SQL 展示双池排队/运行数、进程内重复唤醒率与今日每百次请求解决缺项数。
+- **Emby 按新增作品数持久化分批扩库（Task E）**：扫描与入队分离，新增 `emby_scan_runs` 与 `emby_staged_candidates` 持久化待发清单、按库扫描对账明细表、单批放行上限（默认 100 部）、自动与手动共用的暂停/恢复控制（`POST /api/admin/imports/emby/pause`）、幂等防重与原子事务发放；进度看板拆分「已扫描 / 待发放 / 已入队 / 首次可检索 / 资料完成 / 待补项 / 失败待处理」，提供近 2 小时首次入库/资料完成速率、首次可检索中位耗时与分类估时，并在自动/手动同步回执中展示已存在/在途/无 ID/隔离四类明细。
+
 ## [v1.2.8] - 2026-12-22
 
 ### Added

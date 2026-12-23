@@ -1312,7 +1312,7 @@ async function saveEpisode(ep: any) {
           </span>
           <span
             v-if="work.media_type === 'tv' && currentSeason?.adjudication_source"
-            :class="['db-sys-chip', currentSeason.adjudication_source === 'auto_priority_recheck' ? 'is-warn' : 'is-muted']"
+            :class="['db-sys-chip', ['auto_priority_recheck', 'mediaflow_pt_tentative_lower_bound'].includes(currentSeason.adjudication_source) ? 'is-warn' : 'is-muted']"
             :title="work.adjudication_summary || ''"
           >
             {{ adjudicationBadgeText(currentSeason.adjudication_source) }}

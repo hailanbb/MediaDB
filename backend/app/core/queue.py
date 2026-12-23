@@ -41,11 +41,19 @@ class PriorityTaskQueue:
         self._fast_queue: asyncio.PriorityQueue[QueuedTask] = asyncio.PriorityQueue()
         self._bulk_queue: asyncio.PriorityQueue[QueuedTask] = asyncio.PriorityQueue()
         self._in_flight: set[str] = set()
+        self._in_flight_pool: dict[str, str] = {}
         self._seq = 0
+        self._reset_epoch = 1
         self._handlers: dict[str, TaskHandler] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._running = False
         self._stats = {"enqueued": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0, "backpressure_skipped": 0}
+        self._pool_stats: dict[str, dict[str, int]] = {
+            "fast": {"enqueued": 0, "started": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0},
+            "bulk": {"enqueued": 0, "started": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0},
+        }
+        self._pool_active: dict[str, int] = {"fast": 0, "bulk": 0}
+        self._last_recovery_metrics: dict[str, Any] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=60)
         self._partial_window_counts: dict[str, int] = {}
         self._partial_window_samples: list[str] = []
@@ -56,6 +64,16 @@ class PriorityTaskQueue:
 
     def has_inflight(self, dedup_key: str) -> bool:
         return dedup_key in self._in_flight
+
+    @property
+    def reset_epoch(self) -> int:
+        return self._reset_epoch
+
+    def snapshot_inflight_keys(self) -> set[str]:
+        return set(self._in_flight)
+
+    def update_recovery_metrics(self, metrics: dict[str, Any]) -> None:
+        self._last_recovery_metrics = dict(metrics)
 
     @property
     def is_running(self) -> bool:
@@ -77,8 +95,11 @@ class PriorityTaskQueue:
         if require_running and not self._running:
             return False
         key = dedup_key or f"{task_type}:{sorted(payload.items())}"
+        target_pool = "fast" if priority <= TaskPriority.AIRING_HIGH else "bulk"
         if key in self._in_flight:
             self._stats["deduplicated"] += 1
+            existing_pool = self._in_flight_pool.get(key, target_pool)
+            self._pool_stats[existing_pool]["deduplicated"] += 1
             return False
         if (self._fast_queue.qsize() + self._bulk_queue.qsize()) >= self._max_queue_size:
             self._stats["backpressure_skipped"] += 1
@@ -94,8 +115,10 @@ class PriorityTaskQueue:
             enqueued_at=datetime.now(timezone.utc).isoformat(),
         )
         self._in_flight.add(key)
+        self._in_flight_pool[key] = target_pool
         self._stats["enqueued"] += 1
-        if priority <= TaskPriority.AIRING_HIGH:
+        self._pool_stats[target_pool]["enqueued"] += 1
+        if target_pool == "fast":
             await self._fast_queue.put(task)
         else:
             await self._bulk_queue.put(task)
@@ -112,16 +135,27 @@ class PriorityTaskQueue:
 
     async def stop(self) -> None:
         self._running = False
+        self._reset_epoch += 1
         for w in self._workers:
             w.cancel()
         if self._workers:
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+        self._pool_active = {"fast": 0, "bulk": 0}
 
     def clear(self) -> None:
         self._fast_queue = asyncio.PriorityQueue()
         self._bulk_queue = asyncio.PriorityQueue()
         self._in_flight.clear()
+        self._in_flight_pool.clear()
+        self._pool_active = {"fast": 0, "bulk": 0}
+        self._last_recovery_metrics = {}
+        self._reset_epoch += 1
+        self._stats = {"enqueued": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0, "backpressure_skipped": 0}
+        self._pool_stats = {
+            "fast": {"enqueued": 0, "started": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0},
+            "bulk": {"enqueued": 0, "started": 0, "completed": 0, "partial": 0, "failed": 0, "deduplicated": 0},
+        }
 
     async def _worker_loop(self, worker_name: str, queue: asyncio.PriorityQueue[QueuedTask]) -> None:
         while self._running:
@@ -132,6 +166,9 @@ class PriorityTaskQueue:
             except asyncio.CancelledError:
                 break
 
+            pool_name = "fast" if worker_name.startswith("fast") else "bulk"
+            self._pool_active[pool_name] = self._pool_active.get(pool_name, 0) + 1
+            self._pool_stats[pool_name]["started"] += 1
             started_at = datetime.now(timezone.utc).isoformat()
             try:
                 handler = self._handlers.get(task.task_type)
@@ -140,6 +177,7 @@ class PriorityTaskQueue:
                 result = await handler(task)
                 if isinstance(result, dict) and result.get("ok") is False:
                     self._stats["failed"] += 1
+                    self._pool_stats[pool_name]["failed"] += 1
                     err_clean = redact_sensitive_text(str(result.get("error") or "task returned ok=false"))[:400]
                     self._recent_events.appendleft({
                         "worker": worker_name,
@@ -161,6 +199,8 @@ class PriorityTaskQueue:
                 elif isinstance(result, dict) and result.get("partial") is True:
                     self._stats["completed"] += 1
                     self._stats["partial"] += 1
+                    self._pool_stats[pool_name]["completed"] += 1
+                    self._pool_stats[pool_name]["partial"] += 1
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
@@ -187,6 +227,7 @@ class PriorityTaskQueue:
                         self._last_partial_summary_at = now_m
                 else:
                     self._stats["completed"] += 1
+                    self._pool_stats[pool_name]["completed"] += 1
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
@@ -200,6 +241,7 @@ class PriorityTaskQueue:
                 break
             except Exception as exc:
                 self._stats["failed"] += 1
+                self._pool_stats[pool_name]["failed"] += 1
                 err_clean = sanitize_exception_message(exc, max_len=400)
                 self._recent_events.appendleft({
                     "worker": worker_name,
@@ -212,7 +254,9 @@ class PriorityTaskQueue:
                 })
                 logger.error("Worker 任务抛出未捕获异常: worker=%s key=%s err=%s", worker_name, task.dedup_key, err_clean)
             finally:
+                self._pool_active[pool_name] = max(0, self._pool_active.get(pool_name, 1) - 1)
                 self._in_flight.discard(task.dedup_key)
+                self._in_flight_pool.pop(task.dedup_key, None)
                 queue.task_done()
 
     def status(self) -> dict[str, Any]:
@@ -223,6 +267,9 @@ class PriorityTaskQueue:
             "fast_queue_size": self._fast_queue.qsize(),
             "bulk_queue_size": self._bulk_queue.qsize(),
             "in_flight_count": len(self._in_flight),
+            "pool_active": dict(self._pool_active),
+            "pool_stats": {k: dict(v) for k, v in self._pool_stats.items()},
+            "recovery_metrics": dict(self._last_recovery_metrics),
             "stats": dict(self._stats),
             "recent_events": list(self._recent_events)[:25],
         }

@@ -44,7 +44,12 @@ from app.db.models import (
     WorkEpisodeGroup,
     utcnow,
 )
-from app.services.mediaflow_pt import analyze_pt_torrents_for_episodes, query_mediaflow_pt
+from app.services.mediaflow_pt import (
+    PT_RULE_VERSION,
+    analyze_pt_torrents_for_episodes,
+    legacy_analyze_pt_for_shadow,
+    query_mediaflow_pt,
+)
 
 
 async def _allocate_change_seq(session: AsyncSession) -> int:
@@ -246,6 +251,9 @@ async def compute_work_business_fingerprint(
                 "season_broadcast_status": s.season_broadcast_status,
                 "continuing_announcement": bool(s.continuing_announcement),
                 "adjudication_source": s.adjudication_source,
+                "evidence_level": (s.pt_evidence or {}).get("evidence_level") if isinstance(s.pt_evidence, dict) else None,
+                "confirmed_episodes": (s.pt_evidence or {}).get("confirmed_episodes") if isinstance(s.pt_evidence, dict) else None,
+                "tentative_episodes": (s.pt_evidence or {}).get("tentative_episodes") if isinstance(s.pt_evidence, dict) else None,
                 "regular_episode_count": s.regular_episode_count,
                 "aired_regular_count": s.aired_regular_count,
                 "dated_regular_count": s.dated_regular_count,
@@ -627,11 +635,40 @@ def _infer_season_broadcast_status(
         return "airing" if aired_count > 0 else "upcoming"
 
     total = season.total_episodes or regular_count
+    is_tentative_dispute = (
+        not _is_locked(season.field_locks, "total_episodes")
+        and season.adjudication_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")
+    )
+    pt_ev = season.pt_evidence if isinstance(season.pt_evidence, dict) else {}
+    max_cand = max(
+        [
+            int(v)
+            for v in (pt_ev.get("tmdb"), pt_ev.get("douban"), pt_ev.get("bangumi"))
+            if type(v) is int and v > 0
+        ]
+        or [0]
+    )
+
     if total and total > 0:
         if aired_count >= total:
-            return "airing" if season.continuing_announcement else "finished"
+            if season.continuing_announcement:
+                return "airing"
+            # 暂定值等于已播数（如暂用 10 且已播 10，但另一源报 20 或剧集仍在连载）不得单凭该等式宣告完结
+            if is_tentative_dispute and (
+                regular_count > total
+                or max_cand > total
+                or work.work_status != "ended"
+            ):
+                if work.work_status == "ended" and regular_count <= total and (
+                    last_air is None or (today - last_air).days > 180
+                ):
+                    return "finished"
+                return "airing"
+            return "finished"
         if dated_count > 0 and aired_count < total:
-            if work.work_status == "ended" and (last_air is None or (today - last_air).days > 180):
+            if work.work_status == "ended" and not is_tentative_dispute and (
+                last_air is None or (today - last_air).days > 180
+            ):
                 return "finished"
             return "airing"
 
@@ -651,6 +688,7 @@ async def fuse_work_from_snapshots(
     runtime_cfg: dict[str, Any] | None = None,
     pt_torrents_override: dict[int, Any] | None = None,
     season_completeness: dict[int, dict[str, Any]] | None = None,
+    allow_network_pt: bool = True,
 ) -> dict[str, Any]:
     """
     100% 全自动免人工审核多源融合引擎（四大源 TMDB + 豆瓣 + Bangumi + NeoDB）：
@@ -920,47 +958,179 @@ async def fuse_work_from_snapshots(
             profile=profile,
         )
 
-        # 全自动总集数智能裁决：TMDB + 豆瓣双权威一致直通 -> 不一致调 MediaFlow 搜 PT 印证 -> 未决则暂定并延时自动复核
-        if snum > 0 and not _is_locked(slocks, "total_episodes"):
+        # 全自动总集数智能裁决：人工锁定优先 -> 同版正片分集/排期与版本核查 -> 双源一致直通 -> PT 强证据印证 -> 暂定并复核
+        if snum > 0 and _is_locked(slocks, "total_episodes"):
+            prev_ev = dict(season.pt_evidence) if isinstance(season.pt_evidence, dict) else {}
+            prev_ev["manual_locked"] = True
+            prev_ev["evidence_level"] = "manual_locked"
+            prev_ev["confirmed_episodes"] = season.total_episodes
+            prev_ev["tentative_episodes"] = None
+            prev_ev["needs_recheck"] = False
+            prev_ev["needs_recheck_reason"] = ""
+            prev_ev["next_recheck_at"] = None
+            season.pt_evidence = prev_ev
+            summary_notes.append(f"S{snum}: 人工锁定总集数({season.total_episodes}集)")
+        elif snum > 0:
+            prev_ev = dict(season.pt_evidence) if isinstance(season.pt_evidence, dict) else {}
+            was_manual_locked = bool(prev_ev.pop("manual_locked", False))
+            prev_completeness = prev_ev.get("_completeness") if isinstance(prev_ev.get("_completeness"), dict) else None
+            prev_history = list(prev_ev.get("decision_history") or []) if isinstance(prev_ev.get("decision_history"), list) else []
+            prev_adj_source = str(season.adjudication_source or "")
+            prev_total_ep = (
+                season.total_episodes
+                if (not was_manual_locked and type(season.total_episodes) is int and season.total_episodes > 0)
+                else None
+            )
+            prev_was_pt_confirmed = (
+                not was_manual_locked
+                and prev_adj_source == "mediaflow_pt_verified"
+                and prev_total_ep is not None
+            )
+
             candidates: dict[str, int] = {}
             cand_srcs = ("tmdb", "douban", "bangumi", "neodb") if profile == "anime" else ("tmdb", "douban", "neodb")
             for src in cand_srcs:
                 val = (s_snaps.get(src) or {}).get("total_episodes")
-                if isinstance(val, int) and val > 0:
+                if type(val) is int and val > 0:
                     candidates[src] = val
             if "tmdb" not in candidates and tmdb_s_overview.get("episode_count"):
-                ec = int(tmdb_s_overview["episode_count"])
-                if ec > 0:
-                    candidates["tmdb"] = ec
+                raw_ec = tmdb_s_overview.get("episode_count")
+                if not isinstance(raw_ec, bool) and isinstance(raw_ec, (int, str)) and str(raw_ec).isdigit():
+                    ec = int(raw_ec)
+                    if ec > 0:
+                        candidates["tmdb"] = ec
+
+            # 采集同版已存正片分集的已播集号、未来排期集号与时长，用于防止错判完结与核查剪辑版本
+            season_eps_rows = list(
+                (
+                    await session.scalars(
+                        select(Episode).where(Episode.work_id == work.id, Episode.season_number == snum)
+                    )
+                ).all()
+            )
+            today_d = today_cst()
+            now_d = now_cst()
+            eff_now = (
+                datetime(today_d.year, today_d.month, today_d.day, now_d.hour, now_d.minute, now_d.second, tzinfo=TZ_CST)
+                if now_d.date() != today_d
+                else now_d
+            )
+            aired_reg_nums: list[int] = []
+            future_reg_nums: list[int] = []
+            non_reg_nums: list[int] = []
+            ep_runtimes: list[int] = []
+            for ep_r in season_eps_rows:
+                if not ep_r.is_regular:
+                    non_reg_nums.append(int(ep_r.episode_number))
+                    continue
+                if type(ep_r.episode_runtime) is int and ep_r.episode_runtime > 0:
+                    ep_runtimes.append(int(ep_r.episode_runtime))
+                ts_c = to_cst_datetime(ep_r.episode_air_timestamp)
+                if ts_c is not None and ep_r.episode_air_date is not None and ts_c.date() != ep_r.episode_air_date:
+                    ts_c = None
+                if ts_c is not None:
+                    if ts_c <= eff_now:
+                        aired_reg_nums.append(int(ep_r.episode_number))
+                    else:
+                        future_reg_nums.append(int(ep_r.episode_number))
+                elif ep_r.episode_air_date is not None:
+                    if ep_r.episode_air_date <= today_d:
+                        aired_reg_nums.append(int(ep_r.episode_number))
+                    else:
+                        future_reg_nums.append(int(ep_r.episode_number))
+
+            source_runtimes: dict[str, int] = {}
+            for r_src in ("tmdb", "douban", "bangumi"):
+                rt_v = (s_snaps.get(r_src) or {}).get("episode_run_time") or (work_snaps.get(r_src) or {}).get("episode_run_time")
+                if type(rt_v) is int and rt_v > 0:
+                    source_runtimes[r_src] = rt_v
+
+            has_split_group = False
+            for eg in (tmdb_w.get("episode_groups_detailed") or []):
+                if isinstance(eg, dict):
+                    g_cnt = eg.get("group_count")
+                    e_cnt = eg.get("episode_count")
+                    if type(g_cnt) is int and g_cnt >= 2 and type(e_cnt) is int and e_cnt in set(candidates.values()):
+                        has_split_group = True
+                        break
 
             tmdb_ep = candidates.get("tmdb")
             douban_ep = candidates.get("douban")
-            recheck_h = max(1, int(((runtime_cfg or {}).get("scheduler") or {}).get("recheck_interval_hours", 12)))
+            extra_cands = {k: v for k, v in candidates.items() if k not in ("tmdb", "douban")}
+            sched_cfg = ((runtime_cfg or {}).get("scheduler") or {}) if isinstance(runtime_cfg, dict) else {}
+            recheck_h = max(1, int(sched_cfg.get("recheck_interval_hours", 12)))
+            pt_mode = str(sched_cfg.get("pt_adjudication_mode") or "active").strip().lower()
+            if pt_mode not in ("active", "shadow", "legacy"):
+                pt_mode = "active"
+            now_utc_iso = datetime.now(timezone.utc).isoformat()
             next_recheck_iso = (datetime.now(timezone.utc) + timedelta(hours=recheck_h)).isoformat()
-            prev_completeness = (season.pt_evidence or {}).get("_completeness") if isinstance(season.pt_evidence, dict) else None
+
+            def _record_transition(new_source: str, new_total: int | None, reason_code: str) -> list[dict[str, Any]]:
+                was_dispute = prev_adj_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")
+                is_dispute = new_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")
+                if not prev_adj_source and is_dispute:
+                    trans = "opened"
+                elif was_dispute and new_source == "tmdb_douban_consensus":
+                    trans = "to_dual_consensus"
+                elif was_dispute and not is_dispute:
+                    trans = "resolved"
+                elif not was_dispute and prev_adj_source and is_dispute:
+                    trans = "reopened"
+                elif is_dispute:
+                    trans = "unchanged_pending"
+                else:
+                    trans = "steady_confirmed"
+                last_entry = prev_history[-1] if prev_history and isinstance(prev_history[-1], dict) else None
+                if (
+                    last_entry
+                    and last_entry.get("adjudication_source") == new_source
+                    and last_entry.get("total_episodes") == new_total
+                    and last_entry.get("reason") == reason_code
+                ):
+                    return prev_history[-10:]
+                return [
+                    *prev_history[-9:],
+                    {
+                        "transition": trans,
+                        "from_source": prev_adj_source or None,
+                        "adjudication_source": new_source,
+                        "from_episodes": prev_total_ep,
+                        "total_episodes": new_total,
+                        "reason": reason_code,
+                        "at": now_utc_iso,
+                    },
+                ]
+
+            distinct_all_cands = set(candidates.values())
+            max_known_ep = max([*aired_reg_nums, *future_reg_nums, 0])
 
             if tmdb_ep and douban_ep:
-                if tmdb_ep == douban_ep:
+                if tmdb_ep == douban_ep and len(distinct_all_cands) == 1 and max_known_ep <= tmdb_ep:
                     season.total_episodes = tmdb_ep
                     season.adjudication_source = "tmdb_douban_consensus"
                     season.pt_evidence = {
+                        "rule_version": PT_RULE_VERSION,
+                        "tmdb": tmdb_ep,
+                        "douban": douban_ep,
                         "consensus": tmdb_ep,
                         "pt_status": "dual_authority_consensus",
                         "evidence_level": "confirmed_dual_authority",
                         "confirmed_episodes": tmdb_ep,
                         "tentative_episodes": None,
-                        "observed_max_episode": 0,
+                        "observed_max_episode": max(aired_reg_nums) if aired_reg_nums else 0,
                         "needs_recheck": False,
                         "needs_recheck_reason": "",
+                        "last_confirmed_episodes": tmdb_ep,
+                        "last_confirmed_at": prev_ev.get("last_confirmed_at") if prev_total_ep == tmdb_ep and prev_adj_source == "tmdb_douban_consensus" else now_utc_iso,
                         "next_recheck_at": None,
+                        "decision_history": _record_transition("tmdb_douban_consensus", tmdb_ep, "dual_authority_consensus"),
                     }
                     summary_notes.append(f"S{snum}: TMDB与豆瓣一致({tmdb_ep}集)自动采纳")
                 else:
-                    # 双源不一致：优先消费预取的 PT 负载（写事务外完成 HTTP），否则调用 MediaFlow PT 接口
-                    pt_payload = (
-                        pt_torrents_override.get(snum)
-                        if pt_torrents_override and snum in pt_torrents_override
-                        else await query_mediaflow_pt(
+                    if pt_torrents_override and snum in pt_torrents_override:
+                        pt_payload = pt_torrents_override[snum]
+                    elif allow_network_pt:
+                        pt_payload = await query_mediaflow_pt(
                             runtime_cfg,
                             title=work.title,
                             original_title=work.original_title,
@@ -971,60 +1141,259 @@ async def fuse_work_from_snapshots(
                             season_number=snum,
                             year=season.season_year or work.release_year,
                         )
-                    )
-                    pt_analysis = analyze_pt_torrents_for_episodes(
+                    else:
+                        pt_payload = {"_pt_status": "not_requested"}
+
+                    v2_analysis = analyze_pt_torrents_for_episodes(
                         pt_payload,
                         season_number=snum,
                         tmdb_episodes=tmdb_ep,
                         douban_episodes=douban_ep,
+                        extra_candidates=extra_cands or None,
+                        aired_regular_episodes=aired_reg_nums,
+                        scheduled_future_episodes=future_reg_nums,
+                        non_regular_episodes=non_reg_nums,
+                        expected_year=season.season_year or work.release_year,
+                        work_title=work.title or "",
+                        source_runtimes=source_runtimes or None,
+                        episode_runtimes=ep_runtimes or None,
+                        has_split_episode_group=has_split_group,
                     )
-                    item_needs_recheck = bool(pt_analysis.get("needs_recheck", not pt_analysis.get("confirmed_episodes")))
-                    season.pt_evidence = {
-                        "tmdb": tmdb_ep,
-                        "douban": douban_ep,
-                        **pt_analysis,
-                        "next_recheck_at": next_recheck_iso if item_needs_recheck else None,
-                    }
+
+                    shadow_diff: dict[str, Any] | None = None
+                    if pt_mode in ("shadow", "legacy"):
+                        leg_res = legacy_analyze_pt_for_shadow(
+                            pt_payload,
+                            season_number=snum,
+                            tmdb_episodes=tmdb_ep,
+                            douban_episodes=douban_ep,
+                        )
+                        shadow_diff = {
+                            "mode": pt_mode,
+                            "legacy_confirmed": leg_res.get("confirmed_episodes"),
+                            "legacy_tentative": leg_res.get("tentative_episodes"),
+                            "v2_confirmed": v2_analysis.get("confirmed_episodes"),
+                            "v2_tentative": v2_analysis.get("tentative_episodes"),
+                            "v2_reason": v2_analysis.get("needs_recheck_reason") or v2_analysis.get("pt_status"),
+                        }
+                        if pt_mode == "shadow" or pt_mode == "legacy":
+                            pt_analysis = {
+                                **v2_analysis,
+                                "confirmed_episodes": leg_res.get("confirmed_episodes"),
+                                "tentative_episodes": leg_res.get("tentative_episodes"),
+                                "verified_episodes": leg_res.get("confirmed_episodes") or leg_res.get("tentative_episodes"),
+                                "pt_status": str(leg_res.get("pt_status") or v2_analysis.get("pt_status") or "inconclusive"),
+                                "needs_recheck": leg_res.get("confirmed_episodes") is None,
+                                "_shadow_v2": shadow_diff,
+                            }
+                        else:
+                            pt_analysis = v2_analysis
+                    else:
+                        pt_analysis = v2_analysis
+
+                    pt_st = str(pt_analysis.get("pt_status") or "")
+                    is_transient_unavailable = pt_st in (
+                        "timeout",
+                        "pending_202",
+                        "error",
+                        "not_configured",
+                        "not_requested",
+                    )
+                    reason_code = str(pt_analysis.get("needs_recheck_reason") or pt_st or "")
+                    has_counter_evidence = (
+                        reason_code in ("higher_regular_episode", "future_episode_conflict", "out_of_range", "edition_mismatch", "consensus_conflict")
+                        or (prev_total_ep is not None and prev_total_ep not in distinct_all_cands)
+                        or (prev_total_ep is not None and max_known_ep > prev_total_ep)
+                    )
+
+                    last_confirmed_ep = prev_ev.get("last_confirmed_episodes")
+                    last_confirmed_at = prev_ev.get("last_confirmed_at")
+                    if prev_was_pt_confirmed and last_confirmed_ep is None:
+                        last_confirmed_ep = prev_total_ep
+                        last_confirmed_at = prev_ev.get("checked_at") or now_utc_iso
+
+                    previous_confirmed_archive = prev_ev.get("previous_confirmed")
+
                     if pt_analysis.get("confirmed_episodes"):
                         adopted = int(pt_analysis["confirmed_episodes"])
                         season.total_episodes = adopted
                         season.adjudication_source = "mediaflow_pt_verified"
-                        summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
-                    elif pt_analysis.get("tentative_episodes"):
-                        # 并行新规则：仅观测到超过较小值的单集，暂选较大候选并保留复核标志与证据下限
-                        adopted = int(pt_analysis["tentative_episodes"])
-                        season.total_episodes = adopted
-                        season.adjudication_source = "mediaflow_pt_tentative_lower_bound"
-                        needs_recheck = True
-                        summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
-                    else:
-                        chosen = None
-                        for pref in ep_fallback_order:
-                            if pref in candidates:
-                                chosen = candidates[pref]
-                                break
-                        season.total_episodes = chosen or douban_ep
-                        season.adjudication_source = "auto_priority_recheck"
-                        needs_recheck = True
-                        summary_notes.append(
-                            f"S{snum}: TMDB({tmdb_ep})与豆瓣({douban_ep})暂不一致({pt_analysis.get('pt_status')})，"
-                            f"已暂采纳 {season.total_episodes} 集并排入周期自动重抓对齐"
+                        confirmed_at_val = (
+                            last_confirmed_at
+                            if prev_was_pt_confirmed and prev_total_ep == adopted and last_confirmed_at
+                            else now_utc_iso
                         )
+                        season.pt_evidence = {
+                            "tmdb": tmdb_ep,
+                            "douban": douban_ep,
+                            **({k: v for k, v in extra_cands.items()}),
+                            **pt_analysis,
+                            "confirmed_episodes": adopted,
+                            "tentative_episodes": None,
+                            "last_confirmed_episodes": adopted,
+                            "last_confirmed_at": confirmed_at_val,
+                            "previous_confirmed": previous_confirmed_archive,
+                            "last_fetch_status": pt_st,
+                            "next_recheck_at": None,
+                            "decision_history": _record_transition("mediaflow_pt_verified", adopted, "complete_pack_consensus"),
+                        }
+                        summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
+                    elif prev_was_pt_confirmed and is_transient_unavailable and not has_counter_evidence:
+                        # 旧确认遇暂时超时/202/未请求且无实质反证：保留已确认值与时间，不退回暂定，但若为超时/202/异常仍登记重试
+                        need_retry = pt_st in ("timeout", "pending_202", "error")
+                        if need_retry:
+                            needs_recheck = True
+                        season.total_episodes = prev_total_ep
+                        season.adjudication_source = "mediaflow_pt_verified"
+                        season.pt_evidence = {
+                            **prev_ev,
+                            "rule_version": PT_RULE_VERSION,
+                            "tmdb": tmdb_ep,
+                            "douban": douban_ep,
+                            "confirmed_episodes": prev_total_ep,
+                            "tentative_episodes": None,
+                            "evidence_level": "confirmed_complete_pack",
+                            "last_confirmed_episodes": prev_total_ep,
+                            "last_confirmed_at": last_confirmed_at,
+                            "last_fetch_status": pt_st,
+                            "needs_recheck": need_retry,
+                            "needs_recheck_reason": f"pt_reverify_{pt_st}" if need_retry else "",
+                            "next_recheck_at": next_recheck_iso if need_retry else None,
+                            "decision_history": _record_transition("mediaflow_pt_verified", prev_total_ep, f"keep_confirmed_on_{pt_st}"),
+                        }
+                        if shadow_diff:
+                            season.pt_evidence["_shadow_v2"] = shadow_diff
+                        summary_notes.append(
+                            f"S{snum}: 沿用既有 PT 确认({prev_total_ep}集)，本轮取证状态({pt_st})"
+                            + ("，已登记取证复验" if need_retry else "")
+                        )
+                    else:
+                        if prev_was_pt_confirmed and has_counter_evidence:
+                            previous_confirmed_archive = {
+                                "episodes": prev_total_ep,
+                                "confirmed_at": last_confirmed_at,
+                                "invalidated_reason": reason_code or "counter_evidence",
+                            }
+
+                        if reason_code == "out_of_range":
+                            # 全部上游候选均已被更高同版正片排除：保留上次显示值并标冲突，若无旧值遵循空值契约不凭空造数
+                            adopted_out = prev_total_ep
+                            season.total_episodes = adopted_out
+                            season.adjudication_source = "auto_priority_recheck"
+                            needs_recheck = True
+                            season.pt_evidence = {
+                                "tmdb": tmdb_ep,
+                                "douban": douban_ep,
+                                **({k: v for k, v in extra_cands.items()}),
+                                **pt_analysis,
+                                "confirmed_episodes": None,
+                                "tentative_episodes": adopted_out,
+                                "previous_confirmed": previous_confirmed_archive,
+                                "last_fetch_status": pt_st,
+                                "next_recheck_at": next_recheck_iso,
+                                "decision_history": _record_transition("auto_priority_recheck", adopted_out, "out_of_range"),
+                            }
+                            summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
+                        elif pt_analysis.get("tentative_episodes"):
+                            adopted = int(pt_analysis["tentative_episodes"])
+                            season.total_episodes = adopted
+                            season.adjudication_source = "mediaflow_pt_tentative_lower_bound"
+                            needs_recheck = True
+                            season.pt_evidence = {
+                                "tmdb": tmdb_ep,
+                                "douban": douban_ep,
+                                **({k: v for k, v in extra_cands.items()}),
+                                **pt_analysis,
+                                "confirmed_episodes": None,
+                                "tentative_episodes": adopted,
+                                "previous_confirmed": previous_confirmed_archive,
+                                "last_fetch_status": pt_st,
+                                "next_recheck_at": next_recheck_iso,
+                                "decision_history": _record_transition(
+                                    "mediaflow_pt_tentative_lower_bound",
+                                    adopted,
+                                    reason_code or "observed_lower_bound",
+                                ),
+                            }
+                            summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
+                        else:
+                            # 未排除任何候选：优先沿用仍在有效候选集合内且无反证的既有自动裁决结果；首次或刚解锁则按品类来源优先级暂用
+                            valid_remaining = {c for c in distinct_all_cands if c >= max_known_ep}
+                            if (
+                                prev_total_ep is not None
+                                and pt_st != "recheck_after_unlock"
+                                and prev_total_ep in valid_remaining
+                                and not has_counter_evidence
+                            ):
+                                chosen = prev_total_ep
+                            else:
+                                chosen = None
+                                for pref in ep_fallback_order:
+                                    if pref in candidates and candidates[pref] in valid_remaining:
+                                        chosen = candidates[pref]
+                                        break
+                                if chosen is None:
+                                    for pref in ep_fallback_order:
+                                        if pref in candidates:
+                                            chosen = candidates[pref]
+                                            break
+                            adopted_fb = chosen if chosen is not None else douban_ep
+                            season.total_episodes = adopted_fb
+                            season.adjudication_source = "auto_priority_recheck"
+                            needs_recheck = True
+                            season.pt_evidence = {
+                                "tmdb": tmdb_ep,
+                                "douban": douban_ep,
+                                **({k: v for k, v in extra_cands.items()}),
+                                **pt_analysis,
+                                "confirmed_episodes": None,
+                                "tentative_episodes": adopted_fb,
+                                "previous_confirmed": previous_confirmed_archive,
+                                "last_fetch_status": pt_st,
+                                "next_recheck_at": next_recheck_iso,
+                                "decision_history": _record_transition(
+                                    "auto_priority_recheck",
+                                    adopted_fb,
+                                    reason_code or "insufficient_evidence",
+                                ),
+                            }
+                            summary_notes.append(
+                                f"S{snum}: TMDB({tmdb_ep})与豆瓣({douban_ep})暂不一致({reason_code or pt_st})，"
+                                f"已暂采纳 {season.total_episodes} 集并排入周期自动重抓对齐"
+                            )
             elif candidates:
                 for pref in ep_fallback_order:
                     if pref in candidates:
-                        season.total_episodes = candidates[pref]
-                        season.adjudication_source = f"single_{pref}"
-                        season.pt_evidence = {
-                            "pt_status": "single_authority",
-                            "evidence_level": "single_source",
-                            "confirmed_episodes": None,
-                            "tentative_episodes": candidates[pref],
-                            "observed_max_episode": 0,
-                            "needs_recheck": False,
-                            "needs_recheck_reason": "",
-                            "next_recheck_at": None,
-                        }
+                        c_val = candidates[pref]
+                        if max_known_ep > c_val:
+                            season.total_episodes = max(prev_total_ep or 0, c_val) or None
+                            season.adjudication_source = "auto_priority_recheck"
+                            needs_recheck = True
+                            season.pt_evidence = {
+                                "rule_version": PT_RULE_VERSION,
+                                "pt_status": "out_of_range",
+                                "evidence_level": "conflict",
+                                "confirmed_episodes": None,
+                                "tentative_episodes": season.total_episodes,
+                                "observed_max_episode": max(aired_reg_nums) if aired_reg_nums else 0,
+                                "needs_recheck": True,
+                                "needs_recheck_reason": "out_of_range",
+                                "next_recheck_at": next_recheck_iso,
+                            }
+                        else:
+                            season.total_episodes = c_val
+                            season.adjudication_source = f"single_{pref}"
+                            season.pt_evidence = {
+                                "rule_version": PT_RULE_VERSION,
+                                "pt_status": "single_authority",
+                                "evidence_level": "single_source",
+                                "confirmed_episodes": None,
+                                "tentative_episodes": c_val,
+                                "observed_max_episode": max(aired_reg_nums) if aired_reg_nums else 0,
+                                "needs_recheck": False,
+                                "needs_recheck_reason": "",
+                                "next_recheck_at": None,
+                            }
                         break
 
             # 合并保留或更新单季快照完整性与最后完整同步时间（跳过稳定季绝不伪造 complete=true 或清除历史失败）
@@ -1626,3 +1995,190 @@ def compute_next_check_at(work: Work, seasons: list[Season], scheduler_cfg: dict
     if "upcoming" in statuses or work.work_status == "upcoming":
         return now + timedelta(hours=max(2, upcoming_h)) + stagger
     return now + timedelta(days=max(7, ended_d)) + timedelta(hours=stagger_minutes % 12)
+
+
+async def audit_existing_pt_seasons(session: AsyncSession) -> dict[str, Any]:
+    """
+    只读存量 PT 集数裁决抽查与影子分类（任务书第 7 节）：
+    将涉及 PT 确认或待确认的正片季划分为 keep（保留）、suspect（可疑）、needs_refetch（需重新取证）、locked_skip（锁定跳过），
+    输出变更前后值及判定依据；缺少旧证据时绝不猜测历史事实，全程零数据库写操作。
+    """
+    rows = (
+        await session.execute(
+            select(Season, Work)
+            .join(Work, Work.id == Season.work_id)
+            .where(
+                Work.is_demo.is_(False),
+                Season.season_number >= 1,
+            )
+            .order_by(Work.id.asc(), Season.season_number.asc())
+        )
+    ).all()
+    if not rows:
+        return {
+            "counts": {"keep": 0, "suspect": 0, "needs_refetch": 0, "locked_skip": 0},
+            "items": [],
+        }
+
+    work_ids = sorted({int(w.id) for _, w in rows})
+    eps_all = list(
+        (
+            await session.scalars(
+                select(Episode).where(Episode.work_id.in_(work_ids), Episode.season_number >= 1)
+            )
+        ).all()
+    )
+    eps_by_ws: dict[tuple[int, int], list[Episode]] = {}
+    for ep in eps_all:
+        eps_by_ws.setdefault((int(ep.work_id), int(ep.season_number)), []).append(ep)
+
+    today_d = today_cst()
+    now_d = now_cst()
+    eff_now = (
+        datetime(today_d.year, today_d.month, today_d.day, now_d.hour, now_d.minute, now_d.second, tzinfo=TZ_CST)
+        if now_d.date() != today_d
+        else now_d
+    )
+
+    counts = {"keep": 0, "suspect": 0, "needs_refetch": 0, "locked_skip": 0}
+    items: list[dict[str, Any]] = []
+
+    for s, w in rows:
+        is_locked = _is_locked(s.field_locks, "total_episodes")
+        adj = str(s.adjudication_source or "")
+        ev = s.pt_evidence if isinstance(s.pt_evidence, dict) else {}
+        if not is_locked and adj not in (
+            "mediaflow_pt_verified",
+            "mediaflow_pt_tentative_lower_bound",
+            "auto_priority_recheck",
+        ):
+            continue
+
+        if is_locked:
+            counts["locked_skip"] += 1
+            items.append(
+                {
+                    "title": w.title,
+                    "tmdb_id": int(w.tmdb_id),
+                    "media_type": w.media_type,
+                    "season_number": int(s.season_number),
+                    "category": "locked_skip",
+                    "before_episodes": s.total_episodes,
+                    "proposed_episodes": s.total_episodes,
+                    "before_source": adj,
+                    "proposed_source": "manual_locked",
+                    "basis": "manual_field_lock",
+                }
+            )
+            continue
+
+        tmdb_ep = ev.get("tmdb") if type(ev.get("tmdb")) is int and ev.get("tmdb") > 0 else None
+        douban_ep = ev.get("douban") if type(ev.get("douban")) is int and ev.get("douban") > 0 else None
+        samples = [str(x) for x in (ev.get("samples") or []) if isinstance(x, str) and x.strip()]
+
+        s_eps = eps_by_ws.get((int(w.id), int(s.season_number)), [])
+        aired_nums: list[int] = []
+        future_nums: list[int] = []
+        for ep in s_eps:
+            if not ep.is_regular:
+                continue
+            ts_c = to_cst_datetime(ep.episode_air_timestamp)
+            if ts_c is not None and ep.episode_air_date is not None and ts_c.date() != ep.episode_air_date:
+                ts_c = None
+            if ts_c is not None:
+                (aired_nums if ts_c <= eff_now else future_nums).append(int(ep.episode_number))
+            elif ep.episode_air_date is not None:
+                (aired_nums if ep.episode_air_date <= today_d else future_nums).append(int(ep.episode_number))
+
+        max_known = max([*aired_nums, *future_nums, 0])
+        if adj == "mediaflow_pt_verified" and type(s.total_episodes) is int and max_known > s.total_episodes:
+            counts["suspect"] += 1
+            proposed = max(x for x in (tmdb_ep, douban_ep) if x is not None) if (tmdb_ep or douban_ep) else None
+            items.append(
+                {
+                    "title": w.title,
+                    "tmdb_id": int(w.tmdb_id),
+                    "media_type": w.media_type,
+                    "season_number": int(s.season_number),
+                    "category": "suspect",
+                    "before_episodes": s.total_episodes,
+                    "proposed_episodes": proposed,
+                    "before_source": adj,
+                    "proposed_source": "mediaflow_pt_tentative_lower_bound" if proposed else "auto_priority_recheck",
+                    "basis": "higher_regular_or_future_episode",
+                }
+            )
+            continue
+
+        if not tmdb_ep or not douban_ep or (not samples and ev.get("rule_version") != PT_RULE_VERSION):
+            counts["needs_refetch"] += 1
+            items.append(
+                {
+                    "title": w.title,
+                    "tmdb_id": int(w.tmdb_id),
+                    "media_type": w.media_type,
+                    "season_number": int(s.season_number),
+                    "category": "needs_refetch",
+                    "before_episodes": s.total_episodes,
+                    "proposed_episodes": s.total_episodes,
+                    "before_source": adj,
+                    "proposed_source": adj,
+                    "basis": "missing_historical_raw_evidence",
+                }
+            )
+            continue
+
+        re_eval = analyze_pt_torrents_for_episodes(
+            samples,
+            season_number=int(s.season_number),
+            tmdb_episodes=tmdb_ep,
+            douban_episodes=douban_ep,
+            aired_regular_episodes=aired_nums,
+            scheduled_future_episodes=future_nums,
+            work_title=w.title or "",
+        )
+        if adj == "mediaflow_pt_verified":
+            if re_eval.get("confirmed_episodes") == s.total_episodes:
+                counts["keep"] += 1
+                cat = "keep"
+                prop_ep = s.total_episodes
+                prop_src = "mediaflow_pt_verified"
+                basis = "verified_under_v2_rules"
+            else:
+                counts["suspect"] += 1
+                cat = "suspect"
+                prop_ep = re_eval.get("tentative_episodes") or tmdb_ep
+                prop_src = (
+                    "mediaflow_pt_tentative_lower_bound"
+                    if re_eval.get("tentative_episodes")
+                    else "auto_priority_recheck"
+                )
+                basis = str(re_eval.get("needs_recheck_reason") or "insufficient_evidence")
+        else:
+            counts["needs_refetch"] += 1
+            cat = "needs_refetch"
+            prop_ep = re_eval.get("confirmed_episodes") or re_eval.get("tentative_episodes") or s.total_episodes
+            prop_src = (
+                "mediaflow_pt_verified"
+                if re_eval.get("confirmed_episodes")
+                else ("mediaflow_pt_tentative_lower_bound" if re_eval.get("tentative_episodes") else "auto_priority_recheck")
+            )
+            basis = str(re_eval.get("needs_recheck_reason") or "pending_recheck")
+
+        items.append(
+            {
+                "title": w.title,
+                "tmdb_id": int(w.tmdb_id),
+                "media_type": w.media_type,
+                "season_number": int(s.season_number),
+                "category": cat,
+                "before_episodes": s.total_episodes,
+                "proposed_episodes": prop_ep,
+                "before_source": adj,
+                "proposed_source": prop_src,
+                "basis": basis,
+            }
+        )
+
+    return {"counts": counts, "items": items}
+

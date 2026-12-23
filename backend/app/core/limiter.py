@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import random
 import secrets
@@ -581,10 +581,12 @@ class SourceRateAndCircuitManager:
         operation: str = "",
         is_redirect_hop: bool = False,
         is_retry: bool = False,
+        max_wait_seconds: float | None = None,
     ) -> AcquireLease:
         """
         申请一次受代次与取消保护的放行租约：
         - 任意 await 点发生 CancelledError 或异常均立即释放半开探测资格；
+        - 若预计限流排队等待超过 max_wait_seconds，绝不消耗令牌也不长阻塞协程，立即抛 CircuitOpenError 释放执行槽；
         - 按事件发生时刻北京时间入桶 usage_buffer（无同步 DB 写锁阻塞）。
         """
         await self.sync_shared_cooldown(source, operation=operation)
@@ -595,23 +597,36 @@ class SourceRateAndCircuitManager:
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
 
-        circuit.queued_count += 1
+        jitter_sec = random.uniform(0.0, policy.jitter_max_sec) if policy.jitter_max_sec > 0 else 0.0
         t_wait_start = time.perf_counter()
         wait_sec = 0.0
         async with bucket.get_lock():
             now = time.monotonic()
             elapsed = now - bucket.last_refill
-            bucket.tokens = min(policy.burst, bucket.tokens + elapsed * policy.rate_per_sec)
+            avail_tokens = min(policy.burst, bucket.tokens + elapsed * policy.rate_per_sec)
+            need_wait = 0.0 if avail_tokens >= 1.0 else (1.0 - avail_tokens) / policy.rate_per_sec
+            projected_total_wait = need_wait + jitter_sec
+            if max_wait_seconds is not None and projected_total_wait > max(0.0, float(max_wait_seconds)):
+                circuit.blocked_skips += 1
+                circuit.rejected_count += 1
+                ra_dt = datetime.now(timezone.utc) + timedelta(seconds=max(1.0, projected_total_wait))
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(projected_total_wait) + 1),
+                    f"限流排队等待({projected_total_wait:.1f}s)超过单次允许窗口({float(max_wait_seconds):.1f}s)，已释放执行槽延后补齐",
+                    operation=operation,
+                    retry_after_at=ra_dt,
+                )
+            circuit.queued_count += 1
             bucket.last_refill = now
-            if bucket.tokens >= 1.0:
-                bucket.tokens -= 1.0
+            if avail_tokens >= 1.0:
+                bucket.tokens = avail_tokens - 1.0
             else:
-                wait_sec = (1.0 - bucket.tokens) / policy.rate_per_sec
+                wait_sec = need_wait
                 bucket.tokens = 0.0
                 bucket.last_refill = now + wait_sec
 
-        if policy.jitter_max_sec > 0:
-            wait_sec += random.uniform(0.0, policy.jitter_max_sec)
+        wait_sec += jitter_sec
         if wait_sec > 0:
             await asyncio.sleep(wait_sec)
 
@@ -647,8 +662,12 @@ class SourceRateAndCircuitManager:
             if is_retry:
                 circuit.retries_count += 1
             if operation:
-                op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+                op_st = circuit.operation_stats.setdefault(
+                    operation,
+                    {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+                )
                 op_st["sent"] += 1
+                op_st["token_wait_ms_sum"] = int(op_st.get("token_wait_ms_sum") or 0) + int(round(token_wait_ms))
             window.record_send()
             # 异步批量冲刷按源每日用量（按事件发生北京时间分桶，零同步 WAL 提交阻塞）
             usage_buffer.record_source_request(source, 1)
@@ -744,8 +763,13 @@ class SourceRateAndCircuitManager:
         if channel:
             circuit.channel_stats[channel] = int(circuit.channel_stats.get(channel, 0)) + 1
         if operation:
-            op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+            op_st = circuit.operation_stats.setdefault(
+                operation,
+                {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+            )
             op_st["ok"] += 1
+            if latency_ms is not None:
+                op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
 
         if circuit.status == "open":
             return
@@ -813,8 +837,13 @@ class SourceRateAndCircuitManager:
             circuit.timeout_count += 1
 
         if operation:
-            op_st = circuit.operation_stats.setdefault(operation, {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0})
+            op_st = circuit.operation_stats.setdefault(
+                operation,
+                {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+            )
             op_st["fail"] += 1
+            if latency_ms is not None:
+                op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
             if status_code == 429:
                 op_st["http_429"] += 1
             if is_timeout:

@@ -85,6 +85,8 @@ def build_api_v1_markdown(origin: str, app_version: str = APP_VERSION) -> str:
 - `season_broadcast_status`：`finished`（已完结） | `airing`（在播连载） | `upcoming`（未开播） | `unknown`
 - `sync_status`：`skeleton`（TMDB 快速骨架） | `enriching`（补抓中） | `partial`（部分源待自愈复核） | `ready`（权威齐备）
 - `adjudication_source`：`tmdb_douban_consensus`（双源一致） | `mediaflow_pt_verified`（PT 完结包印证） | `mediaflow_pt_tentative_lower_bound`（PT 暂定下界待复核） | `auto_priority_recheck`（分歧暂定待复核） | `single_tmdb` / `single_douban` / `single_bangumi` / `single_authority` | `manual`（人工锁定）
+- `evidence_level`：`confirmed_dual_authority` | `confirmed_complete_pack` | `manual_locked` | `tentative_lower_bound` | `inconclusive` | `conflict` | `single_source` | `unavailable`（注：`confirmed_episodes` 与 `tentative_episodes` 互斥表示本轮确认态或暂定态，暂定值绝不单凭等于已播集数宣告整季完结）
+- `needs_recheck_reason`：`""`（已确认） | `range_only` | `insufficient_evidence` | `higher_regular_episode` | `future_episode_conflict` | `season_mismatch` | `incomplete_pack` | `consensus_conflict` | `edition_mismatch` | `observed_lower_bound` | `out_of_range` | `pt_reverify_*`
 - `episode_type`：`standard`（正片） | `finale`（季终正片） | `special`（特典/S00） | `trailer`（预告/花絮）
 - `episode_air_time_precision`：`exact`（精确到时刻） | `date`（仅日期） | `none`（无排期）
 

@@ -23,9 +23,10 @@ from app.db.session import get_engine, get_session_factory
 ALLOWED_SOURCES = ("tmdb", "douban", "bangumi", "neodb")
 LEGACY_SCHEMA_VERSION_01 = "20261220_01_p0_changelog_and_job_items"
 LEGACY_SCHEMA_VERSION_02 = "20261220_02_r1_r2_r4_leases_and_heartbeats"
-CURRENT_SCHEMA_VERSION = "20261222_03_v126_gaps_scope_and_usage_batches"
+LEGACY_SCHEMA_VERSION_03 = "20261222_03_v126_gaps_scope_and_usage_batches"
+CURRENT_SCHEMA_VERSION = "20261222_04_v128_evidence_healing_and_emby_staged"
 CURRENT_SCHEMA_DESCRIPTION = (
-    "无损结构升级：结构化复核缺口台账(work_recheck_gaps)、任务定向范围(target_scope)与按源用量批冲刷幂等防重表"
+    "向前兼容增量升级：按源验证事实台账(work_verification_facts)、每日原子恢复表(daily_healing_stats/daily_work_recoveries)与 Emby 持久化分批扩库清单"
 )
 
 
@@ -102,6 +103,9 @@ def build_default_runtime_config() -> dict[str, Any]:
             "resolve_imdb_fallback": True,
             "auto_sync_enabled": False,
             "auto_sync_interval_hours": 12,
+            "staged_batch_enabled": True,
+            "batch_release_limit": 100,
+            "pause_new_batches": False,
         },
         "scheduler": {
             "enabled": s.enable_scheduler,
@@ -114,6 +118,8 @@ def build_default_runtime_config() -> dict[str, Any]:
             "patrol_batch_limit": 50,
             "targeted_ingest_mode": "observe",
             "targeted_ingest_sample_percent": 100,
+            "pt_adjudication_mode": "active",
+            "queue_fair_wake_enabled": True,
         },
         "fusion": {
             "short_drama_max_minutes": 20,
@@ -297,6 +303,9 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
         "work_change_log": [
             ("action", "VARCHAR(20) NOT NULL DEFAULT 'upsert'", "VARCHAR(20) NOT NULL DEFAULT 'upsert'"),
             ("data_version", "BIGINT", "BIGINT"),
+        ],
+        "work_recheck_gaps": [
+            ("evidence_json", "JSON NOT NULL DEFAULT '{}'", "JSONB NOT NULL DEFAULT '{}'::jsonb"),
         ],
     }
 

@@ -652,6 +652,10 @@ def write_weekly_diagnostic_summary(
                 "oldest_overdue_seconds": int(lpr.get("oldest_overdue_seconds") or 0),
                 "recheck_works_total": int(adj.get("recheck_works_total") or 0),
                 "due_recheck_works": int(adj.get("due_recheck_works") or 0),
+                "tv_progress": adj.get("tv_progress"),
+                "pending_recheck_seasons": adj.get("pending_recheck_seasons"),
+                "pt_verified_seasons": adj.get("pt_verified_seasons"),
+                "failed_by_category": q_info.get("failed_by_category"),
                 "recheck_stages": adj.get("recheck_stages") or {},
                 "db_pending_unique": int(q_info.get("db_pending_unique_works") or 0),
                 "db_claimed": int(q_info.get("db_claimed_items") or 0),
@@ -662,6 +666,9 @@ def write_weekly_diagnostic_summary(
                         "http_429": int(v.get("http_429_count") or 0),
                         "risk_blocks": int(v.get("risk_block_count") or 0),
                         "avg_latency_ms": v.get("avg_latency_ms"),
+                        "operation_cooldowns": sorted((v.get("operation_cooldowns") or {}).keys()) if isinstance(v.get("operation_cooldowns"), dict) else [],
+                        "rate_per_sec": v.get("rate_per_sec"),
+                        "sampled_roles": v.get("sampled_roles"),
                     }
                     for k, v in sh.items()
                     if isinstance(v, dict)

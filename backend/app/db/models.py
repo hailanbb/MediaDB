@@ -538,6 +538,117 @@ class WorkRecheckGap(Base):
     next_allowed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+
+
+class WorkVerificationFact(Base):
+    """
+    按作品 + 来源 + 资源类型 + 季号持久化的最近有效验证事实台账（D1）：
+    - 允许有效期内跨轮复用证据，逐步把 legacy_unclassified 拆解为具体未验证源任务，绝不一轮因某源 429 无限重跑其他已验证源；
+    - 外部绑定 ID、季映射或关键内容签名变化时仅精确失效受影响范围；
+    - 区分 verified / no_match_confirmed / low_confidence / error / paused_disabled / accepted_pending。
+    """
+
+    __tablename__ = "work_verification_facts"
+    __table_args__ = (
+        UniqueConstraint("work_id", "source", "resource_kind", "season_number", name="uq_work_verif_fact_key"),
+        Index("idx_verif_facts_work_source", "work_id", "source"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    work_id: Mapped[int] = mapped_column(ForeignKey("works.id", ondelete="CASCADE"), nullable=False)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
+    resource_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="work_meta")
+    season_number: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=-1)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="unverified")
+    evidence_version: Mapped[str] = mapped_column(String(24), nullable=False, default="v1")
+    bound_external_id: Mapped[str] = mapped_column(String(96), nullable=False, default="")
+    content_sig: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    last_verified_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    next_allowed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class DailyHealingStats(Base):
+    """按北京时间自然日原子累加的缺口净消化计数表（D5：消除 SystemSetting JSON 并发读改写竞争）"""
+
+    __tablename__ = "daily_healing_stats"
+
+    day_cst: Mapped[str] = mapped_column(String(16), primary_key=True)
+    opened_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    resolved_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    recovered_works_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class DailyWorkRecovery(Base):
+    """按北京时间自然日 + 作品 ID 唯一的恢复事实表（D5：突破 5,000 ID 截断上限，同日反复重开恢复仅计 1 次）"""
+
+    __tablename__ = "daily_work_recoveries"
+    __table_args__ = (
+        UniqueConstraint("day_cst", "work_id", name="uq_daily_work_recovery_day_work"),
+        Index("idx_daily_work_recovery_day", "day_cst"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    day_cst: Mapped[str] = mapped_column(String(16), nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(10), nullable=False, default="tv")
+    tmdb_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    recovery_events_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    first_recovered_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    last_recovered_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class EmbyScanRun(Base):
+    """Emby 媒体库扫描轮次记录（E.1/E.2：分离只读预览与正式分批发放，保存按库对账与完整性状态）"""
+
+    __tablename__ = "emby_scan_runs"
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    run_uid: Mapped[str] = mapped_column(String(48), nullable=False, unique=True, index=True)
+    scan_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    triggered_by: Mapped[str] = mapped_column(String(24), nullable=False, default="manual")
+    scope_status: Mapped[str] = mapped_column(String(24), nullable=False, default="ok")
+    scan_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    scanned_library_ids: Mapped[list[str]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    per_library_stats: Mapped[list[dict[str, Any]]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    emby_raw_items: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    resolved_unique_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    already_in_db_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    already_queued_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    quarantined_failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_no_id_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    staged_new_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    released_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+
+
+class EmbyStagedCandidate(Base):
+    """Emby 待发候选持久化清单（E.2/E.3：跨库按 (media_type, tmdb_id) 唯一去重、保留多库归属、崩溃幂等续传）"""
+
+    __tablename__ = "emby_staged_candidates"
+    __table_args__ = (
+        UniqueConstraint("media_type", "tmdb_id", name="uq_emby_staged_candidate_target"),
+        Index("idx_emby_staged_status_order", "status", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    media_type: Mapped[str] = mapped_column(String(10), nullable=False)
+    tmdb_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    release_year: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    library_ids: Mapped[list[str]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="staged")  # staged | enqueued | existing | in_flight | quarantined
+    scan_run_uid: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    idempotency_key: Mapped[str] = mapped_column(String(96), nullable=False, default="")
+    released_job_id: Mapped[int | None] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), nullable=True)
+    first_staged_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+    released_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)

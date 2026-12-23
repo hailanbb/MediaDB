@@ -471,8 +471,10 @@ onMounted(loadWorks)
           </select>
           <select v-model="recheckFilter" aria-label="自愈复核筛选" @change="applyFilters">
             <option value="">全部复核状态</option>
-            <option value="needs_recheck">仅看待周期复核</option>
-            <option value="overdue">仅看已到期待派发</option>
+            <option value="complete">已处理完成</option>
+            <option value="needs_recheck">待复核</option>
+            <option value="incomplete">其他未完成</option>
+            <option value="overdue">已到期（含排队和处理中）</option>
             <option value="partial">仅看部分源待补齐</option>
           </select>
           <select v-model="sortBy" @change="applyFilters">

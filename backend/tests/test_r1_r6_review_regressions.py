@@ -147,7 +147,14 @@ async def test_r1_cross_process_three_roles_task_delivery_and_orphan_reconcile(r
         await set_setting_value(
             s,
             "sources_config",
-            {"sources": {"tmdb": {"enabled": True, "api_key": "synthetic_tmdb_key"}}},
+            {
+                "sources": {
+                    "tmdb": {"enabled": True, "api_key": "synthetic_tmdb_key"},
+                    "douban": {"enabled": False},
+                    "bangumi": {"enabled": False},
+                    "neodb": {"enabled": False},
+                }
+            },
         )
         s.add(
             Work(

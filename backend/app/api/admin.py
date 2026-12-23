@@ -30,6 +30,7 @@ from app.core.log_archiver import (
     sanitize_exception_message,
 )
 from app.core.queue import TaskPriority, task_queue
+from app.core.progress import query_backlog_patrol_history, query_source_patrol_history
 from app.core.security import (
     create_access_token,
     generate_api_key,
@@ -59,11 +60,13 @@ from app.db.models import (
     Episode,
     ExternalLink,
     IngestJob,
+    IngestJobItem,
     Person,
     Season,
     SourceSnapshot,
     Work,
     WorkCredit,
+    WorkRecheckGap,
     utcnow,
 )
 from app.db.session import get_db
@@ -76,16 +79,28 @@ from app.services.bulk_parser import (
     parse_uploaded_import_report,
 )
 from app.services.emby_sync import (
+    build_emby_staged_progress,
     scan_emby_inventory_delta,
+    set_emby_pause_state,
     sync_from_emby_server,
     test_emby_connection_and_libraries,
 )
 from app.services.fusion import (
+    audit_existing_pt_seasons,
     compute_next_check_at,
+    fuse_work_from_snapshots,
     recalculate_season_aggregates,
     record_work_change,
     record_work_deleted,
     upsert_external_link,
+)
+from app.services.gaps import (
+    GAP_STATUS_OPEN,
+    GAP_STATUS_PAUSED,
+    GAP_STATUS_RESOLVED,
+    compute_effective_next_check_at,
+    resolve_work_gap,
+    upsert_work_gap,
 )
 from app.services.ingest import (
     clear_demo_samples,
@@ -206,6 +221,13 @@ class EmbySyncRequest(BaseModel):
     mode: str = Field(default="delta", pattern="^(delta|all)$")
     library_ids: list[str] | None = None
     job_name: str = ""
+    batch_limit: int | None = Field(default=None, ge=1, le=5000)
+    idempotency_key: str = ""
+    release_staged_only: bool = False
+
+
+class EmbyPauseRequest(BaseModel):
+    paused: bool = True
 
 
 async def _compute_category_breakdown(session: AsyncSession) -> dict[str, Any]:
@@ -510,6 +532,7 @@ async def get_dashboard(
         "queue": telemetry["queue"],
         "scheduler": telemetry["scheduler"],
         "adjudication_healing": telemetry["adjudication_healing"],
+        "efficiency_metrics": telemetry["efficiency_metrics"],
         "weekly_logs": {
             "logs_root": str(settings.logs_dir),
             "current_week": current_cst_week_key(),
@@ -518,6 +541,102 @@ async def get_dashboard(
         "storage": storage_stats,
         "diagnostics_timing": timing,
     }
+
+
+@router.get("/dashboard/items")
+async def dashboard_items(
+    kind: Literal["failed", "pending", "verified"],
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=50),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按需查看历史失败任务或当前正片季结论，不传原始异常、种子名和上游响应。"""
+    offset = (page - 1) * page_size
+    if kind == "failed":
+        item = IngestJobItem
+        active = item.__table__.alias("other_task")
+        in_progress = (
+            select(1).select_from(active)
+            .where(
+                active.c.media_type == item.media_type,
+                active.c.tmdb_id == item.tmdb_id,
+                active.c.status.in_(("pending", "claimed")),
+            ).exists()
+        )
+        stmt = (
+            select(
+                item.job_id, item.media_type, item.tmdb_id, item.error_category, item.attempt_count,
+                item.finished_at, item.result_summary["error_source"].as_string().label("source"),
+                Work.title, Work.sync_status, Work.needs_recheck, in_progress.label("active"),
+            )
+            .select_from(item)
+            .outerjoin(Work, and_(Work.media_type == item.media_type, Work.tmdb_id == item.tmdb_id))
+            .where(item.status == "failed")
+            .order_by(item.id.desc())
+        )
+    else:
+        sources = ("mediaflow_pt_verified",) if kind == "verified" else (
+            "auto_priority_recheck", "mediaflow_pt_tentative_lower_bound",
+        )
+        stmt = (
+            select(
+                Work.title, Work.tmdb_id, Work.media_type, Work.needs_recheck, Work.next_check_at,
+                Season.season_number, Season.total_episodes, Season.adjudication_source,
+                Season.pt_evidence["pt_status"].as_string().label("pt_status"),
+                Season.pt_evidence["tmdb"].as_string().label("tmdb"),
+                Season.pt_evidence["douban"].as_string().label("douban"),
+                Season.pt_evidence["observed_max_episode"].as_string().label("observed"),
+            )
+            .select_from(Season).join(Work, Work.id == Season.work_id)
+            .where(
+                Work.is_demo.is_(False), Season.season_number >= 1,
+                Season.adjudication_source.in_(sources),
+                func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False).is_(False),
+            )
+            .order_by(Season.id.desc())
+        )
+    rows = (await session.execute(stmt.offset(offset).limit(page_size + 1))).mappings().all()
+    return {"items": [dict(r) for r in rows[:page_size]], "has_more": len(rows) > page_size}
+
+
+@router.get("/dashboard/pt-audit")
+async def dashboard_pt_audit(
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只读输出存量 PT 集数确认与待确认季的保留/可疑/需重新取证/锁定跳过清单，不改动数据库。"""
+    return await audit_existing_pt_seasons(session)
+
+
+@router.get("/dashboard/source-history")
+async def dashboard_source_history(
+    source: Literal["tmdb", "douban", "bangumi", "neodb"],
+    range: Literal["1h", "6h", "available"] = Query(default="6h"),
+    _admin: AdminUser = Depends(require_admin),
+) -> dict[str, Any]:
+    """按需读取单个核心数据源的巡检历史请求量与保护状态（有界解析最近两周归档，不阻塞主总览刷新）。"""
+    logs_root = get_settings().logs_dir
+    return await asyncio.to_thread(
+        query_source_patrol_history,
+        logs_root,
+        source=source,
+        range_key=range,
+    )
+
+
+@router.get("/dashboard/backlog-history")
+async def dashboard_backlog_history(
+    range: Literal["6h", "24h", "available"] = Query(default="24h"),
+    _admin: AdminUser = Depends(require_admin),
+) -> dict[str, Any]:
+    """按需读取全库积压巡检三线历史趋势（待复核总量 / 按计划已到期 / 全队列等待去重，零额外 DB 查询）。"""
+    logs_root = get_settings().logs_dir
+    return await asyncio.to_thread(
+        query_backlog_patrol_history,
+        logs_root,
+        range_key=range,
+    )
 
 
 @router.get("/cluster-health")
@@ -1297,15 +1416,83 @@ async def admin_patch_season(
     locks_changed = locks != dict(season.field_locks or {})
     season.field_locks = locks
 
-    if changed_fields:
+    unlocked_total_ep = "total_episodes" in body.unlock_fields and not locks.get("total_episodes")
+    locked_total_ep = bool(locks.get("total_episodes"))
+
+    if changed_fields or locks_changed:
+        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+        if locked_total_ep:
+            prev_ev = dict(season.pt_evidence) if isinstance(season.pt_evidence, dict) else {}
+            prev_ev["manual_locked"] = True
+            prev_ev["evidence_level"] = "manual_locked"
+            prev_ev["confirmed_episodes"] = season.total_episodes
+            prev_ev["tentative_episodes"] = None
+            prev_ev["needs_recheck"] = False
+            prev_ev["needs_recheck_reason"] = ""
+            prev_ev["next_recheck_at"] = None
+            season.pt_evidence = prev_ev
+            await resolve_work_gap(
+                session,
+                work_id=work_id,
+                source="tmdb",
+                resource_kind="episode_dispute",
+                season_number=season_number,
+                resolve_reason="manual_locked",
+            )
+        elif unlocked_total_ep:
+            await fuse_work_from_snapshots(
+                session,
+                work,
+                runtime_cfg=runtime_cfg,
+                pt_torrents_override={season_number: {"_pt_status": "recheck_after_unlock"}},
+                allow_network_pt=False,
+            )
+            s_ev = season.pt_evidence if isinstance(season.pt_evidence, dict) else {}
+            if season.adjudication_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound") or bool(s_ev.get("needs_recheck")):
+                await upsert_work_gap(
+                    session,
+                    work_id=work_id,
+                    source="tmdb",
+                    resource_kind="episode_dispute",
+                    season_number=season_number,
+                    reason="episode_count_dispute",
+                    status=GAP_STATUS_OPEN,
+                )
+
         all_seasons = list((await session.scalars(select(Season).where(Season.work_id == work_id))).all())
         await recalculate_season_aggregates(session, work, season)
-        runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
-        work.next_check_at = compute_next_check_at(work, all_seasons, runtime_cfg.get("scheduler") or {})
-        await record_work_change(session, work, "season", f"更新第 {season_number} 季: {changed_fields}")
-        await session.commit()
-        await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
-    elif locks_changed:
+        rem_gaps = list(
+            (
+                await session.scalars(
+                    select(WorkRecheckGap).where(
+                        WorkRecheckGap.work_id == work_id,
+                        WorkRecheckGap.status.in_((GAP_STATUS_OPEN, GAP_STATUS_PAUSED)),
+                    )
+                )
+            ).all()
+        )
+        open_gaps_only = [g for g in rem_gaps if g.status == GAP_STATUS_OPEN]
+        if work.media_type != "movie":
+            any_dispute_season = any(
+                not bool((sr.field_locks or {}).get("total_episodes"))
+                and (
+                    sr.adjudication_source in ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")
+                    or bool((sr.pt_evidence or {}).get("needs_recheck"))
+                )
+                for sr in all_seasons
+                if sr.season_number > 0
+            )
+            work.needs_recheck = bool(rem_gaps or any_dispute_season)
+        work.next_check_at = compute_effective_next_check_at(
+            work, all_seasons, open_gaps_only, runtime_cfg.get("scheduler") or {}
+        )
+        if changed_fields or unlocked_total_ep:
+            await record_work_change(
+                session,
+                work,
+                "season",
+                f"更新第 {season_number} 季: {changed_fields or ['unlock:total_episodes']}",
+            )
         await session.commit()
         await cache.delete_prefix(f"work:{work.media_type}:{work.tmdb_id}")
 
@@ -2073,13 +2260,27 @@ async def admin_get_emby_sync_status(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """返回 Emby 最近一次定时同步与手动同步的持久化回执（扫描完成 / 任务已持久化 / 错误摘要）"""
+    """返回 Emby 最近一次定时同步与手动同步的持久化回执及分批扩库进度/估时"""
     auto_state = await get_setting_value(session, "emby_auto_sync_state") or {}
     manual_state = await get_setting_value(session, "emby_last_manual_sync_state") or {}
+    staged_progress = await build_emby_staged_progress(session)
     return {
         "auto_sync": auto_state if isinstance(auto_state, dict) else {},
         "manual_sync": manual_state if isinstance(manual_state, dict) else {},
+        "staged_progress": staged_progress,
     }
+
+
+@router.post("/imports/emby/pause")
+async def admin_set_emby_pause(
+    body: EmbyPauseRequest,
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """暂停或恢复 Emby 自动与手动后续新批次发放（不影响已入队任务，不删在库作品）"""
+    res = await set_emby_pause_state(session, paused=bool(body.paused))
+    await cache.clear()
+    return res
 
 
 @router.post("/imports/emby/sync")
@@ -2088,7 +2289,7 @@ async def admin_sync_emby_inventory(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """一键将 Emby 新增存量（delta）或全量（all）投递至后台批量采集队列"""
+    """将 Emby 新增存量（支持分批限量放行与从待发清单续传）或全量投递至后台批量采集队列"""
     try:
         return await sync_from_emby_server(
             session,
@@ -2096,6 +2297,9 @@ async def admin_sync_emby_inventory(
             library_ids_override=body.library_ids,
             job_name=body.job_name,
             triggered_by="manual",
+            batch_limit_override=body.batch_limit,
+            idempotency_key=body.idempotency_key,
+            release_staged_only=body.release_staged_only,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2316,6 +2520,36 @@ async def admin_update_runtime_settings(
             if tm not in ("observe", "active"):
                 raise HTTPException(status_code=422, detail="targeted_ingest_mode 必须为 observe 或 active")
             sched["targeted_ingest_mode"] = tm
+        if "targeted_ingest_sample_percent" in sched:
+            try:
+                sp = int(sched["targeted_ingest_sample_percent"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="targeted_ingest_sample_percent 必须为 0~100 整数")
+            if sp < 0 or sp > 100 or isinstance(sched["targeted_ingest_sample_percent"], bool):
+                raise HTTPException(status_code=422, detail="targeted_ingest_sample_percent 必须在 0~100 之间")
+            sched["targeted_ingest_sample_percent"] = sp
+        if "pt_adjudication_mode" in sched:
+            pm = str(sched["pt_adjudication_mode"] or "").strip().lower()
+            if pm not in ("active", "shadow", "legacy"):
+                raise HTTPException(status_code=422, detail="pt_adjudication_mode 必须为 active、shadow 或 legacy")
+            sched["pt_adjudication_mode"] = pm
+        if "queue_fair_wake_enabled" in sched:
+            sched["queue_fair_wake_enabled"] = bool(sched["queue_fair_wake_enabled"])
+
+    emby_sec = merged.get("emby")
+    if isinstance(emby_sec, dict):
+        if "staged_batch_enabled" in emby_sec:
+            emby_sec["staged_batch_enabled"] = bool(emby_sec["staged_batch_enabled"])
+        if "pause_new_batches" in emby_sec:
+            emby_sec["pause_new_batches"] = bool(emby_sec["pause_new_batches"])
+        if "batch_release_limit" in emby_sec:
+            try:
+                bl = int(emby_sec["batch_release_limit"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="batch_release_limit 必须为 0~5000 整数")
+            if bl < 0 or bl > 5000 or isinstance(emby_sec["batch_release_limit"], bool):
+                raise HTTPException(status_code=422, detail="batch_release_limit 必须在 0~5000 之间")
+            emby_sec["batch_release_limit"] = bl
     await set_setting_value(session, "runtime_config", merged)
     await session.commit()
     await cache.clear()
@@ -2431,10 +2665,23 @@ async def admin_reset_circuit(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if source not in ALLOWED_SOURCES:
+        raise HTTPException(status_code=422, detail=f"不支持的数据源: {source}")
     rate_circuit_manager.reset_circuit(source)
     await record_circuit_reset_signal(session, source)
+    await session.commit()
     telemetry = await build_aggregated_runtime_telemetry(session, ALLOWED_SOURCES)
-    return {"ok": True, "status": telemetry["sources_health"].get(source) or rate_circuit_manager.snapshot_status().get(source)}
+    src_st = telemetry["sources_health"].get(source) or rate_circuit_manager.snapshot_status().get(source) or {}
+    pending_roles = list(src_st.get("reset_pending_roles") or [])
+    if telemetry["queue"].get("telemetry_incomplete"):
+        pending_roles.append("worker_offline")
+    return {
+        "ok": True,
+        "reset_synced": len(pending_roles) == 0,
+        "pending_roles": sorted(set(pending_roles)),
+        "roles_freshness": telemetry["roles_freshness"],
+        "status": src_st,
+    }
 
 
 @router.post("/scheduler/run-now")

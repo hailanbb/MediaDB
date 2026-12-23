@@ -26,6 +26,8 @@ from app.core.text_utils import contains_japanese_kana, to_simplified
 from app.db.init_db import (
     CURRENT_SCHEMA_VERSION,
     LEGACY_SCHEMA_VERSION_01,
+    LEGACY_SCHEMA_VERSION_02,
+    LEGACY_SCHEMA_VERSION_03,
     apply_non_destructive_schema_upgrade,
     build_default_runtime_config,
     build_default_sources_config,
@@ -220,7 +222,12 @@ def _sha256_file(path: Path) -> str:
 
 
 def _compatible_schema_versions() -> set[str]:
-    return {CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION_01}
+    return {
+        CURRENT_SCHEMA_VERSION,
+        LEGACY_SCHEMA_VERSION_03,
+        LEGACY_SCHEMA_VERSION_02,
+        LEGACY_SCHEMA_VERSION_01,
+    }
 
 
 def create_online_sqlite_backup(

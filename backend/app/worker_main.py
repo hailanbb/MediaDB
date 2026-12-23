@@ -107,7 +107,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                     wake_queue=True,
                     check_legacy_jobs=False,
                 )
-                pending_cnt = int(rec.get("pending_targets", 0))
+                pending_cnt = int(rec.get("runnable_targets_total", rec.get("pending_targets", 0)))
             except Exception as exc:
                 poll_err = str(exc)[:400]
                 logger.warning("worker poll failed: %s", exc)

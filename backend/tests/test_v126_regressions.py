@@ -30,6 +30,7 @@ from app.core.log_archiver import (
     write_weekly_diagnostic_summary,
 )
 from app.core.security import merge_sources_config_secrets
+from app.core.progress import patrol_trend
 from app.core.usage_buffer import UsageStatsBuffer, usage_buffer
 from app.db.init_db import ALLOWED_SOURCES, CURRENT_SCHEMA_VERSION, init_database, set_setting_value
 from app.db.models import (
@@ -770,6 +771,7 @@ async def test_v126_dashboard_sql_converged_and_cold_storage_zero_walk(v126_env,
     dash = r.json()
     assert main_thread_walks == 0, "冷启动主请求内 os.walk 必须严格为 0"
     assert dash["adjudication_healing"]["recheck_works_total"] == 600
+    assert sum(dash["adjudication_healing"]["open_gap_kinds"].values()) == dash["adjudication_healing"]["open_gaps_total"]
     assert dash["adjudication_healing"]["recheck_reasons"]["source_cooldown_or_error"] == 10, (
         "复核原因必须与结构化缺口台账对账，不得把正常摘要含'豆瓣'的作品误计入外部源异常"
     )
@@ -779,6 +781,78 @@ async def test_v126_dashboard_sql_converged_and_cold_storage_zero_walk(v126_env,
     in_chunk_queries = [s for s in select_sqls if "tmdb_id in (" in s.lower()]
     assert len(in_chunk_queries) == 0, f"不应再存在按 tmdb_id IN 分片查询: {in_chunk_queries}"
     assert len(select_sqls) <= 22, f"看板总 SELECT 次数应显著收敛，实得 {len(select_sqls)}"
+
+
+def test_patrol_projection_across_weeks_and_interruptions(tmp_path: Path):
+    now = datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
+    current = {"recheck_works_total": 600, "due_recheck_works": 120, "pending_recheck_seasons": 4}
+    for n in range(144, 0, -1):
+        stamp = now - timedelta(minutes=n * 5)
+        path = tmp_path / current_cst_week_key(stamp) / "weekly-patrol-history.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        with path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({
+                "ts_cst": stamp.isoformat(), "recheck_works_total": 600 + n,
+                "due_recheck_works": 90, "pending_recheck_seasons": 7,
+            }) + "\n")
+    with path.open("a", encoding="utf-8") as file:
+        file.write('{"ts_cst":')
+    trend = patrol_trend(tmp_path, now, current)
+    assert trend["status"] == "estimated"
+    assert [s["hours"] for s in trend["windows"]] == [3, 6, 12]
+    assert trend["windows"][1]["due_change"] == 30
+    assert trend["windows"][1]["pending_seasons_change"] == -3
+    assert trend["windows"][1]["projected_hours"] == 50
+    assert patrol_trend(tmp_path, now + timedelta(hours=1), current)["status"] == "insufficient"
+    assert patrol_trend(tmp_path, now, {**current, "recheck_works_total": 660})["status"] == "stalled"
+    assert patrol_trend(tmp_path, now, {**current, "recheck_works_total": 0})["status"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_progress_counts_and_drilldown(v126_env):
+    client, _ = v126_env
+    headers = await _login_admin(client)
+    async with get_session_factory()() as db:
+        tv = Work(media_type="tv", tmdb_id=711, title="待复核", category_group="tv", sync_status="ready",
+                  needs_recheck=True, next_check_at=utcnow() - timedelta(hours=1))
+        job = IngestJob(job_name="历史批次", status="failed")
+        db.add_all([
+            tv, job,
+            Work(media_type="tv", tmdb_id=712, category_group="tv", title="已完成", sync_status="ready"),
+            Work(media_type="tv", tmdb_id=713, category_group="tv", title="样本", sync_status="ready", is_demo=True),
+            Work(media_type="tv", tmdb_id=714, category_group="anime", title="动漫", sync_status="ready"),
+            Work(media_type="tv", tmdb_id=715, category_group="tv", title="建档中", sync_status="enriching"),
+        ])
+        await db.flush()
+        for sn, kind in enumerate(("auto_priority_recheck", "auto_priority_recheck",
+                                   "mediaflow_pt_tentative_lower_bound", "mediaflow_pt_verified", "mediaflow_pt_verified")):
+            db.add(Season(work_id=tv.id, season_number=sn, adjudication_source=kind,
+                          field_locks={"total_episodes": True} if sn == 4 else {},
+                          pt_evidence={"tmdb": 12, "douban": 24, "samples": ["DO_NOT_EXPORT"]}))
+        for tid, code in ((712, "network"), (716, "not_found")):
+            db.add(IngestJobItem(job_id=job.id, media_type="tv", tmdb_id=tid, status="failed",
+                                 error_message="DO_NOT_EXPORT", error_category=code,
+                                 result_summary={"error_source": "tmdb", "note": "DO_NOT_EXPORT"}))
+        await db.commit()
+    dash = (await client.get("/api/admin/dashboard", headers=headers)).json()
+    adj = dash["adjudication_healing"]
+    assert adj["tv_progress"] == {"total": 3, "complete": 1, "recheck": 1, "other": 1}
+    assert adj["pending_season_progress"] == {"tentative": 1, "fallback": 1, "due": 2, "future": 0, "unscheduled": 0, "works": 1}
+    assert adj["pt_verified_seasons"] == 1
+    assert dash["queue"]["failed_by_category"] == {"network": 1, "not_found": 1}
+    for kind, tid in (("complete", 712), ("incomplete", 715), ("needs_recheck", 711)):
+        works = (await client.get(f"/api/admin/works?category_group=tv&recheck_filter={kind}", headers=headers)).json()
+        assert [r["tmdb_id"] for r in works["items"]] == [tid]
+    url = "/api/admin/dashboard/items"
+    assert (await client.get(url + "?kind=failed")).status_code in (401, 403)
+    for kind, count in (("failed", 2), ("pending", 2), ("verified", 1)):
+        response = await client.get(f"{url}?kind={kind}", headers=headers)
+        assert response.status_code == 200 and "DO_NOT_EXPORT" not in response.text
+        assert len(response.json()["items"]) == count
+    page = (await client.get(url + "?kind=failed&page_size=1", headers=headers)).json()
+    assert page["has_more"] and page["items"][0]["title"] is None
+    page = (await client.get(url + "?kind=failed&page_size=1&page=2", headers=headers)).json()
+    assert not page["has_more"] and page["items"][0]["sync_status"] == "ready"
 
 
 # ---------------------------------------------------------------------------

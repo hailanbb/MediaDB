@@ -8,7 +8,11 @@ const importVue = fs.readFileSync(path.join(root, 'src/components/ImportDiscover
 const settingsVue = fs.readFileSync(path.join(root, 'src/components/SettingsTab.vue'), 'utf8')
 const worksVue = fs.readFileSync(path.join(root, 'src/components/WorksTab.vue'), 'utf8')
 const appVue = fs.readFileSync(path.join(root, 'src/App.vue'), 'utf8')
-const dashVue = fs.readFileSync(path.join(root, 'src/components/DashboardTab.vue'), 'utf8')
+const dashRawVue = fs.readFileSync(path.join(root, 'src/components/DashboardTab.vue'), 'utf8')
+const progressVue = fs.readFileSync(path.join(root, 'src/components/ProgressPanel.vue'), 'utf8')
+const sourceHealthVue = fs.readFileSync(path.join(root, 'src/components/SourceHealthPanel.vue'), 'utf8')
+const backlogTrendVue = fs.readFileSync(path.join(root, 'src/components/BacklogTrendPanel.vue'), 'utf8')
+const dashVue = `${dashRawVue}\n${progressVue}\n${sourceHealthVue}\n${backlogTrendVue}`
 const apiTs = fs.readFileSync(path.join(root, 'src/api.ts'), 'utf8')
 
 // 1. 验证 WorkDetailView.vue 跨季懒加载不覆盖第 1 季未保存草稿
@@ -105,7 +109,7 @@ for (const field of ['workExtBindForm', 'tagline', 'content_rating', 'tags_text'
   assert.ok(detailVue.includes(field), `WorkDetailView 必须支持全量字段编辑: ${field}`)
 }
 assert.ok(dashVue.includes('effectiveDocsEnabled') && dashVue.includes('regular_seasons_total'), 'DashboardTab 必须按 docs_enabled 门控文档入口并拆分正片/S00 统计')
-assert.ok(dashVue.includes('本次成功') && dashVue.includes('actual_rps_1m') && dashVue.includes('last_risk_error') && dashVue.includes('recheck_stages'), 'DashboardTab 必须展示中文批次状态、实测速率、风控记录与复核生命周期')
+assert.ok(dashVue.includes('本次成功') && (dashVue.includes('actual_rps_1m') || dashVue.includes('actualRps')) && dashVue.includes('last_risk_error') && dashVue.includes('recheck_stages'), 'DashboardTab 必须展示中文批次状态、实测速率、风控记录与复核生命周期')
 assert.ok(importVue.includes('openJobDetail') && importVue.includes('/items?') && importVue.includes('retry-failed') && importVue.includes('embySyncReceipt'), 'ImportDiscoveryTab 必须支持任务明细分页抽屉、幂等重试与 Emby 回执')
 assert.ok(settingsVue.includes("saveRuntimeSection('scheduler')"), 'SettingsTab 必须支持分区独立保存定时调度策略')
 assert.ok(worksVue.includes('recheckFilter'), 'WorksTab 必须支持待周期自愈复核筛选')
@@ -164,6 +168,50 @@ assert.ok(
     dashVue.includes('下载 Proto 定义') &&
     dashVue.includes('/api/admin/api-docs/'),
   'DashboardTab API 文档说明弹窗必须提供「下载 MD」与「下载 Proto 定义」两个下载按钮'
+)
+
+// 11. 验证四源健康看板组件 SourceHealthPanel 契约（快照比率、状态顺序、独立历史拉取、收起提示与重置保护分离）
+assert.ok(
+  dashRawVue.includes('SourceHealthPanel') &&
+    sourceHealthVue.includes('/api/admin/dashboard/source-history') &&
+    sourceHealthVue.includes('toggleDismissAlert') &&
+    sourceHealthVue.includes('confirmManualResetCircuit') &&
+    sourceHealthVue.includes('gap_before') &&
+    sourceHealthVue.includes('restart_reset') &&
+    !sourceHealthVue.includes('触发 91 次熔断'),
+  'SourceHealthPanel 必须支持按需历史曲线、断采断线、重启计数重计标识，并将收起提示与手动重置保护分离'
+)
+
+// 12. 验证 Emby 分批扩库面板与设置页灰度开关（按库明细、限量放行、暂停续传、首次可检索与资料完成估时）
+assert.ok(
+  importVue.includes('/api/admin/imports/emby/pause') &&
+    importVue.includes('per_library_stats') &&
+    importVue.includes('staged_progress') &&
+    importVue.includes('first_searchable_count') &&
+    importVue.includes('complete_ready_count') &&
+    importVue.includes('batch_release_limit') &&
+    settingsVue.includes('targeted_ingest_sample_percent') &&
+    settingsVue.includes('pt_adjudication_mode') &&
+    settingsVue.includes('queue_fair_wake_enabled'),
+  'ImportDiscoveryTab 与 SettingsTab 必须完整接线 Emby 分批扩库对账、暂停续传及四项灰度控制开关'
+)
+
+// 13. 验证全库积压三线趋势图、PT 只读审计入口、总览效率指标与 Emby 定时同步原因明细
+assert.ok(
+  dashRawVue.includes('BacklogTrendPanel') &&
+    dashRawVue.includes('efficiency_metrics') &&
+    dashRawVue.includes('duplicate_wake_rate_pct') &&
+    dashRawVue.includes('resolved_gaps_per_100_requests') &&
+    backlogTrendVue.includes('/api/admin/dashboard/backlog-history') &&
+    backlogTrendVue.includes('gap_before') &&
+    progressVue.includes('/api/admin/dashboard/pt-audit') &&
+    progressVue.includes('openPtAudit') &&
+    importVue.includes('already_in_db_count') &&
+    importVue.includes('already_queued_count') &&
+    importVue.includes('skipped_no_id_count') &&
+    importVue.includes('complete_ready_per_hour') &&
+    importVue.includes('median_first_searchable_seconds'),
+  '总览必须接入全库积压趋势图、PT 只读抽查弹窗、效率辅助指标，且 Emby 回执需展示四类明细与完成速率'
 )
 
 console.log('UI_INTERACTION_REGRESSIONS_OK')

@@ -512,6 +512,10 @@ async def search_works_local(
         stmt = stmt.where(Work.work_status == work_status)
     if recheck_filter == "needs_recheck":
         stmt = stmt.where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+    elif recheck_filter == "complete":
+        stmt = stmt.where(Work.is_demo.is_(False), Work.sync_status == "ready", Work.needs_recheck.is_(False))
+    elif recheck_filter == "incomplete":
+        stmt = stmt.where(Work.is_demo.is_(False), Work.sync_status != "ready", Work.needs_recheck.is_(False))
     elif recheck_filter == "overdue":
         stmt = stmt.where(
             Work.is_demo.is_(False),
