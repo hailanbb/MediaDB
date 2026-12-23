@@ -16,6 +16,7 @@ const q = computed(() => props.dashboard.queue)
 const scheduler = computed(() => props.dashboard.scheduler)
 const trend = computed(() => scheduler.value?.recheck_trend)
 const windows = computed(() => trend.value?.windows || [])
+const three = computed(() => windows.value.find((w: any) => w.hours === 3))
 const six = computed(() => windows.value.find((w: any) => w.hours === 6))
 const failed = computed(() => q.value.persisted_counts ? q.value.persisted_counts.failed || 0 : null)
 const online = computed(() => q.value.worker_online && scheduler.value?.scheduler_online)
@@ -210,13 +211,19 @@ async function show(which: Kind, next = 1) {
       <article>
         <h4>全库复核预计还需</h4>
         <div class="figure"><b class="eta">{{ eta }}</b></div>
-        <template v-if="fresh && six && a.recheck_works_total">
-          <p>近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}。</p>
-          <p class="warning" v-if="six.due_change > 0">到期积压在增加，建议暂缓大批量导入。</p>
+        <template v-if="fresh && (three || six) && a.recheck_works_total">
+          <p v-if="trend.status === 'stalled' && three">
+            近 3 小时总量{{ delta(-three.net_removed) }}{{ three.net_removed ? ' 部' : '' }}<template v-if="six">；近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}</template>。
+          </p>
+          <p v-else-if="six">
+            近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}。
+          </p>
+          <p class="warning" v-if="six && six.due_change > 0">到期积压在增加，建议暂缓大批量导入。</p>
         </template>
         <p v-if="!a.recheck_works_total">当前没有待复核作品。</p>
         <p v-else-if="hasPaused">部分资料源暂停或作品尚未排期，暂不估算全部完成时间。</p>
         <p v-else-if="fresh && online && trend.status === 'estimated'">按近 {{ windows.filter((w: any) => w.projected_hours).map((w: any) => w.hours).join('、') }} 小时净减少速度推算。新增、限流或长期分歧会延长时间。</p>
+        <p v-else-if="fresh && online && trend.status === 'stalled'">近期存在新增或回流导致待复核总量未持续下降，恢复连续净减少后自动恢复估算。</p>
         <p v-else>至少需要连续 6 小时的巡检记录，且待复核量持续下降，才能估算。</p>
       </article>
     </div>

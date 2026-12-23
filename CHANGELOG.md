@@ -2,6 +2,15 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.10] - 2026-12-23
+
+### Fixed
+- **豆瓣等慢源熔断期防已完成作品回流待复核**：
+  - 修复 `merge_claimed_scopes` 与 `process_ingest_target` 在全量任务中丢失 `patrol_airing` / `patrol_recheck` / `patrol_freshness` 触发源标识的问题（混入用户导入或手动刷新时仍按全量执行，绝不跳过外部源）；
+  - 已完成且无未解决缺口的作品在执行 `patrol_airing` 在播追更期间，若豆瓣/NeoDB/Bangumi 处于整源熔断冷却期，跳过冷却中的辅助源并保留本地既有快照，正常刷新 TMDB 播期更新，彻底杜绝豆瓣熔断把已完结/已完成剧集批量打回 `needs_recheck=True`；
+  - 调度器在核心源（TMDB/豆瓣）熔断期间暂停派发低价值常规保鲜（`freshness`），已排队的纯冷却源复核与常规保鲜任务在 Worker 端零外网请求短路延后至冷却结束后错峰重试，防止熔断期 10 倍速空跑导致 TMDB 飙高与 NeoDB 429 雪崩。
+- **总览复核估算卡片滞涨窗口明细**：`patrol_trend` 在近 3 小时触发 `stalled` 时继续补齐 6 小时与 12 小时实际增减数据（仍不输出误导性估算小时数），总览卡片同步展示近 3 小时与近 6 小时待复核及到期变化量。
+
 ## [v1.2.9] - 2026-12-23
 
 ### Fixed

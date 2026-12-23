@@ -214,4 +214,12 @@ assert.ok(
   '总览必须接入全库积压趋势图、PT 只读抽查弹窗、效率辅助指标，且 Emby 回执需展示四类明细与完成速率'
 )
 
+// 14. 验证 v1.2.10 复核估算滞涨时保留近 3 小时与近 6 小时明细展示
+assert.ok(
+  progressVue.includes("w.hours === 3") &&
+    progressVue.includes("trend.status === 'stalled'") &&
+    progressVue.includes('近 3 小时总量'),
+  'ProgressPanel 在存量未持续下降时必须展示近 3 小时与近 6 小时变化明细'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

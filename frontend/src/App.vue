@@ -7,7 +7,7 @@ import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
-const appVersion = ref('1.2.9')
+const appVersion = ref('1.2.10')
 const docsEnabled = ref<boolean | null>(null)
 const healthLoadFailed = ref(false)
 const username = ref('admin')

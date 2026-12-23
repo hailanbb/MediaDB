@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.9)
+# MediaDB · Ubuntu 交互式部署与运维脚本 (v1.2.10)
 # 适用系统：Ubuntu 22.04 / 24.04 LTS (Bash 5 + Docker Compose v2)
 # 特性：
 #   - 可单文件下载直接安装，安装后从任意工作目录运行均定位同一套服务与数据
@@ -12,7 +12,7 @@
 set -u
 set -o pipefail
 
-SCRIPT_VERSION="1.2.9"
+SCRIPT_VERSION="1.2.10"
 DEFAULT_REPO_URL="${MEDIADB_REPO_URL:-https://github.com/hailanbb/MediaDB.git}"
 DEFAULT_INSTALL_DIR="${MEDIADB_INSTALL_DIR:-/root/docker/MediaDB}"
 DEFAULT_DATA_DIR="${MEDIADB_DEFAULT_DATA_DIR:-./data}"

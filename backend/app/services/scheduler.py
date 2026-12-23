@@ -620,7 +620,8 @@ class PatrolScheduler:
                     rem_budget -= extra_rec
 
                 backlog_elevated = db_backlog_items >= patrol_batch_limit
-                take_fresh = 0 if backlog_elevated else min(len(eligible_fresh), rem_budget)
+                aux_core_cooling = bool(cooling_sources & {"tmdb", "douban"})
+                take_fresh = 0 if (backlog_elevated or aux_core_cooling) else min(len(eligible_fresh), rem_budget)
 
                 recheck_chosen = eligible_recheck[:take_recheck]
                 recheck_high: list[tuple[str, int, dict[str, Any]]] = []

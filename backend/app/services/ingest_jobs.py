@@ -347,29 +347,44 @@ def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[st
     return True
 
 
+def _merge_patrol_trigger(normed_scopes: list[dict[str, Any]]) -> str | None:
+    """仅当合并集内全部条目均来自后台巡检时保留 patrol_* 触发源；一旦混入用户导入或手动刷新则清空，确保绝不跳过外部源"""
+    triggers = [str(s.get("trigger") or "").strip().lower() for s in normed_scopes]
+    if not triggers or any(not t.startswith("patrol_") for t in triggers):
+        return None
+    for pref in ("patrol_airing", "patrol_recheck", "patrol_freshness"):
+        if pref in triggers:
+            return pref
+    return triggers[0]
+
+
 def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
     """合并同一目标被同时领取的多条明细范围（按元组精确并集，不把来源集合与季集合相乘；任一条为全量则升级为全量）"""
     if not scopes:
         return {"mode": "full"}
     normed = [normalize_target_scope(s) for s in scopes]
     if any(s["mode"] == "full" for s in normed):
-        return {"mode": "full"}
+        full_scopes = [s for s in normed if s["mode"] == "full"]
+        trig = _merge_patrol_trigger(full_scopes)
+        return {"mode": "full", "trigger": trig} if trig else {"mode": "full"}
 
+    trig = _merge_patrol_trigger(normed)
     all_have_targets = all(bool(_extract_scope_targets(s)) for s in normed)
     if all_have_targets:
         merged_targets: set[tuple[str, str, int]] = set()
         for s in normed:
             merged_targets.update(_extract_scope_targets(s))
         sorted_t = sorted(merged_targets)
-        return normalize_target_scope(
-            {
-                "mode": "targeted",
-                "targets": [
-                    {"source": src, "resource_kind": rk, "season_number": sn}
-                    for src, rk, sn in sorted_t
-                ],
-            }
-        )
+        merged_payload: dict[str, Any] = {
+            "mode": "targeted",
+            "targets": [
+                {"source": src, "resource_kind": rk, "season_number": sn}
+                for src, rk, sn in sorted_t
+            ],
+        }
+        if trig:
+            merged_payload["trigger"] = trig
+        return normalize_target_scope(merged_payload)
 
     sources: set[str] = set()
     seasons: set[int] = set()
@@ -388,12 +403,15 @@ def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
             any_all_rkinds = True
         else:
             rkinds.update(s_rk)
-    return {
+    out_targeted: dict[str, Any] = {
         "mode": "targeted",
         "sources": sorted(sources),
         "seasons": [] if any_all_seasons else sorted(seasons),
         "resource_kinds": [] if any_all_rkinds else sorted(rkinds),
     }
+    if trig:
+        out_targeted["trigger"] = trig
+    return out_targeted
 
 
 async def enqueue_system_enrich_in_tx(
@@ -1302,7 +1320,7 @@ async def process_ingest_target(
         call_kwargs: dict[str, Any] = {"media_type": media_type, "tmdb_id": tmdb_id}
         if accepts_lease_guard:
             call_kwargs["lease_guard"] = _lease_guard
-        if accepts_target_scope and executed_scope.get("mode") == "targeted":
+        if accepts_target_scope and (executed_scope.get("mode") == "targeted" or executed_scope.get("trigger")):
             call_kwargs["target_scope"] = executed_scope
         res = await enrich_fn(**call_kwargs)
         errors = res.get("errors") or {}
@@ -1315,6 +1333,7 @@ async def process_ingest_target(
             "enrichment_complete": enrichment_complete,
             "data_available": bool(res.get("data_available", True)),
             "executed_scope": executed_scope,
+            "deferred_cooling": bool(res.get("deferred_cooling")),
         }
         if enrichment_complete:
             settle_res = await _run_db_write_with_retry(
@@ -1337,8 +1356,13 @@ async def process_ingest_target(
                 **settle_res,
             }
 
-        err_cat = "partial_season" if failed_seasons else "partial_source"
-        err_msg = redact_sensitive_text("; ".join(f"{k}: {v}" for k, v in errors.items()))[:500]
+        if res.get("deferred_cooling"):
+            err_cat = "source_cooling_deferred"
+            def_srcs = ",".join(str(x) for x in (res.get("deferred_sources") or []))
+            err_msg = redact_sensitive_text(f"来源冷却延后重试 ({def_srcs or 'cooling'})")[:500]
+        else:
+            err_cat = "partial_season" if failed_seasons else "partial_source"
+            err_msg = redact_sensitive_text("; ".join(f"{k}: {v}" for k, v in errors.items()))[:500]
         settle_res = await _run_db_write_with_retry(
             _settle_items_tx,
             claimed_ids,

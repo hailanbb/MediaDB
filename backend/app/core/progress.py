@@ -133,6 +133,7 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
     if not total:
         trend["status"] = "empty"
         return trend
+    stalled_any = False
     for hours in (3, 6, 12):
         target = now_ref - timedelta(hours=hours)
         if not stamps:
@@ -157,12 +158,17 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
             sample["pending_seasons_change"] = current["pending_recheck_seasons"] - previous
         trend["windows"].append(sample)
         if removed <= 0:
-            trend["status"] = "stalled"
-            return trend
+            stalled_any = True
+            continue
         if hours == 3:
             continue
-        sample["projected_hours"] = ceil(total / rate)
-        trend["status"] = "estimated"
+        if not stalled_any:
+            sample["projected_hours"] = ceil(total / rate)
+            trend["status"] = "estimated"
+    if stalled_any:
+        trend["status"] = "stalled"
+        for s in trend["windows"]:
+            s.pop("projected_hours", None)
     return trend
 
 

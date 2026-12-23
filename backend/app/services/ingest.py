@@ -14,6 +14,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import cache
+from app.core.limiter import rate_circuit_manager
 from app.core.log_archiver import redact_sensitive_text, sanitize_exception_message
 from app.core.queue import QueuedTask, TaskPriority, task_queue
 from app.core.taxonomy import classify_work, get_short_drama_max_minutes
@@ -642,6 +643,120 @@ async def enrich_work_full(
             allowed = {"tmdb", "neodb", "bangumi", "douban"}
     else:
         allowed = {"tmdb", "neodb", "bangumi", "douban"}
+
+    scope_trigger = str(scope_dict.get("trigger") or "").strip().lower()
+    cooling_now: set[str] = set()
+    for _csrc in ("tmdb", "neodb", "bangumi", "douban"):
+        await rate_circuit_manager.sync_shared_cooldown(_csrc)
+        if rate_circuit_manager.is_source_blocked_or_cooling(_csrc):
+            cooling_now.add(_csrc)
+
+    # 1) 熔断空跑短路：避免豆瓣等慢源熔断期 10 倍速狂扫已排队复核/保鲜任务，防止空耗 TMDB 额度与触发 NeoDB 429 雪崩
+    should_defer_cooling = False
+    defer_sources: set[str] = set()
+    if (
+        cooling_now
+        and not is_first_ingest
+        and not force_all_seasons
+        and sources_filter is None
+    ):
+        if scope_trigger == "patrol_recheck" and not is_work_airing:
+            if explicit_targeted_scope and allowed and allowed.issubset(cooling_now):
+                should_defer_cooling = True
+                defer_sources = set(allowed)
+            elif open_gaps_ctx and all(g["source"] in cooling_now for g in open_gaps_ctx):
+                should_defer_cooling = True
+                defer_sources = {g["source"] for g in open_gaps_ctx}
+        elif (
+            scope_trigger == "patrol_freshness"
+            and not work_ctx["needs_recheck"]
+            and work_ctx["sync_status"] == "ready"
+            and not open_gaps_ctx
+            and bool(cooling_now & {"tmdb", "douban"})
+        ):
+            should_defer_cooling = True
+            defer_sources = cooling_now & {"tmdb", "douban"}
+
+    if should_defer_cooling:
+        cd_candidates: list[datetime] = []
+        for _ds in defer_sources:
+            _cd = rate_circuit_manager.get_source_cooldown_until(_ds)
+            if _cd is not None:
+                if _cd.tzinfo is None:
+                    _cd = _cd.replace(tzinfo=timezone.utc)
+                cd_candidates.append(_cd)
+        base_defer = max(cd_candidates) if cd_candidates else (now_utc + timedelta(minutes=10))
+        stagger_min = (int(tmdb_id) * 7) % 15 + 1
+        defer_until = max(base_defer, now_utc + timedelta(minutes=1)) + timedelta(minutes=stagger_min)
+        async with factory() as defer_session:
+            if lease_guard is not None and not await lease_guard(defer_session):
+                from app.services.ingest_jobs import LeaseLostError
+
+                raise LeaseLostError(f"租约在延后冷却排期前已失效 ({media_type}:{tmdb_id})")
+            w_def = await defer_session.get(Work, work_id)
+            cur_ver = int(w_def.data_version) if w_def is not None else 0
+            cur_sync = str(w_def.sync_status) if w_def is not None else work_ctx["sync_status"]
+            cur_recheck = bool(w_def.needs_recheck) if w_def is not None else work_ctx["needs_recheck"]
+            if w_def is not None:
+                prev_nc = w_def.next_check_at
+                if prev_nc is not None and prev_nc.tzinfo is None:
+                    prev_nc = prev_nc.replace(tzinfo=timezone.utc)
+                if prev_nc is None or prev_nc < defer_until:
+                    w_def.next_check_at = defer_until
+                if scope_trigger == "patrol_recheck" and defer_sources:
+                    open_g_rows = list(
+                        (
+                            await defer_session.scalars(
+                                select(WorkRecheckGap).where(
+                                    WorkRecheckGap.work_id == work_id,
+                                    WorkRecheckGap.status == GAP_STATUS_OPEN,
+                                    WorkRecheckGap.source.in_(sorted(defer_sources)),
+                                )
+                            )
+                        ).all()
+                    )
+                    for og in open_g_rows:
+                        prev_na = og.next_allowed_at
+                        if prev_na is not None and prev_na.tzinfo is None:
+                            prev_na = prev_na.replace(tzinfo=timezone.utc)
+                        if prev_na is None or prev_na < defer_until:
+                            og.next_allowed_at = defer_until
+                            og.updated_at = now_utc
+                await defer_session.commit()
+        return {
+            "ok": True,
+            "work_id": work_id,
+            "media_type": media_type,
+            "tmdb_id": tmdb_id,
+            "title": work_ctx["title"],
+            "fetched_sources": [],
+            "errors": {},
+            "failed_seasons": {},
+            "enrichment_complete": False,
+            "deferred_cooling": True,
+            "deferred_sources": sorted(defer_sources),
+            "deferred_until": defer_until.isoformat(),
+            "sync_status": cur_sync,
+            "needs_recheck": cur_recheck,
+            "data_version": cur_ver,
+            "data_available": True,
+        }
+
+    # 2) 熔断防倒灌：已完成作品在播追更/常规保鲜期间，若辅助源处于整源熔断冷却，跳过该辅助源保留已有快照，避免误打回待复核
+    cooling_aux_skipped: list[str] = []
+    if (
+        scope_trigger in ("patrol_airing", "patrol_freshness")
+        and not is_first_ingest
+        and not force_all_seasons
+        and sources_filter is None
+        and not work_ctx["needs_recheck"]
+        and work_ctx["sync_status"] == "ready"
+        and not open_gaps_ctx
+    ):
+        for _aux in ("douban", "neodb", "bangumi"):
+            if _aux in allowed and _aux in cooling_now:
+                allowed.discard(_aux)
+                cooling_aux_skipped.append(_aux)
 
     work_stub = _WorkSearchStub(work_ctx)
     fetched_sources: list[str] = []
