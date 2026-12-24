@@ -430,7 +430,20 @@ class BaseSourceClient:
         max_redirects: int = 3,
         task_deadline: float | None = None,
         inline_retry_max_seconds: float | None = None,
+        target_key: str = "",
     ) -> HttpJsonResult:
+        if target_key and operation:
+            iso_hit, iso_until = rate_circuit_manager.is_item_isolated(self.source_name, operation, target_key)
+            if iso_hit:
+                raise SourceFetchError(
+                    self.source_name,
+                    f"单条参数异常已隔离至 {iso_until.isoformat() if iso_until else '-'}",
+                    status_code=400,
+                    operation=operation,
+                    retryable=False,
+                    error_kind="item_400_isolated",
+                    retry_after_at=iso_until,
+                )
         max_inline = self.inline_retry_max_seconds if inline_retry_max_seconds is None else max(0.0, float(inline_retry_max_seconds))
         last_err: Exception | None = None
 
@@ -608,6 +621,7 @@ class BaseSourceClient:
                 )
 
             if resp.status_code >= 400:
+                eff_err_cls = "item_400_isolated" if (resp.status_code == 400 and target_key) else ("unknown_400" if resp.status_code == 400 else "http_4xx")
                 rate_circuit_manager.record_failure(
                     self.source_name,
                     f"HTTP {resp.status_code} (op={operation or '-'})",
@@ -616,6 +630,8 @@ class BaseSourceClient:
                     latency_ms=elapsed_ms,
                     operation=operation,
                     lease=lease,
+                    target_key=target_key if resp.status_code == 400 else "",
+                    error_class=eff_err_cls,
                 )
                 raise SourceFetchError(
                     self.source_name,
@@ -623,7 +639,7 @@ class BaseSourceClient:
                     status_code=resp.status_code,
                     operation=operation,
                     retryable=False,
-                    error_kind="http_4xx",
+                    error_kind=eff_err_cls,
                     attempts=attempt + 1,
                     redirect_hops=hops,
                     token_wait_ms=lease.token_wait_ms,
@@ -718,6 +734,7 @@ class BaseSourceClient:
         operation: str = "",
         max_redirects: int = 3,
         task_deadline: float | None = None,
+        target_key: str = "",
     ) -> dict[str, Any] | list[Any]:
         res = await self.request_json_with_meta(
             method,
@@ -729,6 +746,7 @@ class BaseSourceClient:
             operation=operation,
             max_redirects=max_redirects,
             task_deadline=task_deadline,
+            target_key=target_key,
         )
         return res.data
 
@@ -741,7 +759,20 @@ class BaseSourceClient:
         operation: str = "",
         max_redirects: int = 3,
         task_deadline: float | None = None,
+        target_key: str = "",
     ) -> tuple[int, str, str]:
+        if target_key and operation:
+            iso_hit, iso_until = rate_circuit_manager.is_item_isolated(self.source_name, operation, target_key)
+            if iso_hit:
+                raise SourceFetchError(
+                    self.source_name,
+                    f"单条参数异常已隔离至 {iso_until.isoformat() if iso_until else '-'}",
+                    status_code=400,
+                    operation=operation,
+                    retryable=False,
+                    error_kind="item_400_isolated",
+                    retry_after_at=iso_until,
+                )
         resp, lease, elapsed_ms, hops, final_url = await self._send_with_controlled_redirects(
             "GET",
             url,
@@ -833,6 +864,11 @@ class BaseSourceClient:
             )
 
         if resp.status_code >= 400:
+            eff_err_cls = (
+                "upstream_5xx"
+                if resp.status_code >= 500
+                else ("item_400_isolated" if (resp.status_code == 400 and target_key) else ("unknown_400" if resp.status_code == 400 else "http_4xx"))
+            )
             rate_circuit_manager.record_failure(
                 self.source_name,
                 f"HTTP {resp.status_code} (op={operation or '-'})",
@@ -841,6 +877,8 @@ class BaseSourceClient:
                 latency_ms=elapsed_ms,
                 operation=operation,
                 lease=lease,
+                target_key=target_key if resp.status_code == 400 else "",
+                error_class=eff_err_cls,
             )
             raise SourceFetchError(
                 self.source_name,
@@ -848,7 +886,7 @@ class BaseSourceClient:
                 status_code=resp.status_code,
                 operation=operation,
                 retryable=resp.status_code >= 500,
-                error_kind="upstream_5xx" if resp.status_code >= 500 else "http_4xx",
+                error_kind=eff_err_cls,
                 redirect_hops=hops,
                 token_wait_ms=lease.token_wait_ms,
                 http_elapsed_ms=elapsed_ms,

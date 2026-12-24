@@ -169,6 +169,53 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
         trend["status"] = "stalled"
         for s in trend["windows"]:
             s.pop("projected_hours", None)
+
+    # 原方案 2.2 节 & 复审 5.2–5.3 节：计算到期净消化速度、双 30 分钟窗趋势与防假达标指标（零破坏原有 status 契约）
+    cur_due = int(current.get("due_recheck_works") or 0)
+    cur_recheck_oldest = int(current.get("oldest_overdue_recheck_seconds") or 0)
+    due_drain_rate_3h: float | None = None
+    w3 = next((w for w in trend["windows"] if w.get("hours") == 3), None)
+    if w3 is not None:
+        due_drain_rate_3h = round((-float(w3.get("due_change") or 0)) / 3.0, 1)
+
+    recent_two_30m_due_rising = False
+    oldest_overdue_rising = False
+    queue_sudden_drop_cooling = False
+    if stamps:
+        t30 = min(stamps, key=lambda t: abs(t - (now_ref - timedelta(minutes=30))))
+        t60 = min(stamps, key=lambda t: abs(t - (now_ref - timedelta(minutes=60))))
+        if abs(t30 - (now_ref - timedelta(minutes=30))) <= timedelta(minutes=12) and abs(t60 - (now_ref - timedelta(minutes=60))) <= timedelta(minutes=12):
+            due_60 = int(points[t60].get("due_recheck_works") or 0)
+            due_30 = int(points[t30].get("due_recheck_works") or 0)
+            if due_30 >= due_60 and cur_due >= due_30 and (cur_due > due_60 or cur_due > 300):
+                recent_two_30m_due_rising = True
+            old_30 = points[t30].get("recheck_oldest_overdue_seconds")
+            if type(old_30) is int and cur_recheck_oldest > old_30 + 60:
+                oldest_overdue_rising = True
+
+        # 检测“队列突降伴随豆瓣冷却延后”防误判（如 632 -> 50 但待复核总量未降）
+        recent_15 = [points[t] for t in stamps if (now_ref - t) <= timedelta(minutes=20)]
+        if len(recent_15) >= 2:
+            max_q = max((int(r.get("db_pending_unique") or 0) for r in recent_15 if type(r.get("db_pending_unique")) is int), default=0)
+            last_r = recent_15[-1]
+            last_q = int(last_r.get("db_pending_unique") or 0) if type(last_r.get("db_pending_unique")) is int else 0
+            db_st = str(((last_r.get("sources_5m") or {}).get("douban") or {}).get("status") or "closed")
+            if max_q >= 200 and last_q <= 100 and (max_q - last_q) >= 150 and db_st in ("open", "half_open"):
+                queue_sudden_drop_cooling = True
+
+    due_congested = bool(
+        cur_recheck_oldest > 3600
+        or (cur_due > 300 and (recent_two_30m_due_rising or (w3 is not None and int(w3.get("due_change") or 0) > 0)))
+    )
+    trend["due_pressure"] = {
+        "due_recheck_works": cur_due,
+        "due_drain_rate_per_hour": due_drain_rate_3h,
+        "recent_two_30m_due_rising": recent_two_30m_due_rising,
+        "oldest_overdue_rising": oldest_overdue_rising,
+        "queue_sudden_drop_cooling": queue_sudden_drop_cooling,
+        "due_congested": due_congested,
+        "recommended_hide_eta": bool(stalled_any or due_congested or oldest_overdue_rising),
+    }
     return trend
 
 
@@ -392,6 +439,11 @@ def query_backlog_patrol_history(
             continue
         epoch_s = int(stamp_cst.timestamp())
         gap_before = bool(prev_epoch is not None and (epoch_s - prev_epoch) > SOURCE_HISTORY_GAP_SECONDS)
+        planned_due_val = _opt_nonneg_int(rec.get("planned_due_works"))
+        eligible_now_val = _opt_nonneg_int(rec.get("eligible_now_works"))
+        if eligible_now_val is None:
+            eligible_now_val = due_w
+        db_st_hist = str(((rec.get("sources_5m") or {}).get("douban") or {}).get("status") or "")
         points.append(
             {
                 "ts_cst": stamp_cst.isoformat(),
@@ -399,10 +451,15 @@ def query_backlog_patrol_history(
                 "epoch": epoch_s,
                 "recheck_works_total": total_w,
                 "due_recheck_works": due_w,
+                "planned_due_works": planned_due_val,
+                "eligible_now_works": eligible_now_val,
                 "db_pending_unique": _opt_nonneg_int(rec.get("db_pending_unique")),
                 "dispatched": _opt_nonneg_int(rec.get("dispatched")),
                 "oldest_overdue_seconds": _opt_nonneg_int(rec.get("oldest_overdue_seconds")),
+                "recheck_oldest_overdue_seconds": _opt_nonneg_int(rec.get("recheck_oldest_overdue_seconds")),
                 "pending_recheck_seasons": _opt_nonneg_int(rec.get("pending_recheck_seasons")),
+                "douban_status": db_st_hist or None,
+                "app_version": str(rec.get("app_version") or "") or None,
                 "gap_before": gap_before,
             }
         )

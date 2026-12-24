@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import signal
 import time
 
+from app import APP_VERSION
 from app.core.cluster_state import apply_pending_circuit_resets, upsert_service_heartbeat
 from app.core.config import get_settings
 from app.core.limiter import rate_circuit_manager
@@ -16,8 +18,10 @@ from app.core.usage_buffer import usage_buffer
 from app.db.init_db import apply_rate_policies_from_db, init_database
 from app.db.session import close_engine, get_session_factory
 from app.services.ingest_jobs import recover_pending_ingest_items
+from app.services.mediaflow_metadata import get_mediaflow_mapping_stats
 from app.services.scheduler import patrol_scheduler
 from app.sources.base import close_shared_source_clients
+from app.sources.douban import get_douban_reduction_stats
 
 logger = logging.getLogger("mediadb.worker")
 
@@ -74,6 +78,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
     )
     applied_resets: dict[str, float] = {}
     await apply_pending_circuit_resets(applied_resets)
+    started_at_iso = datetime.now(timezone.utc).isoformat()
     _touch_heartbeat(hb_path)
     qst = task_queue.status()
     await upsert_service_heartbeat(
@@ -83,14 +88,18 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         queue_backlog=int(init_rec.get("pending_targets", 0)),
         in_flight_count=int(qst.get("in_flight_count", 0)),
         meta={
+            "app_version": APP_VERSION,
+            "started_at": started_at_iso,
             "fast_workers": settings.fast_workers,
             "bulk_workers": settings.bulk_workers,
             "queue_status": qst,
             "sources_health": rate_circuit_manager.snapshot_status(),
+            "douban_reduction_stats": get_douban_reduction_stats(),
+            "mediaflow_mapping_stats": get_mediaflow_mapping_stats(),
         },
         mark_success=True,
     )
-    logger.info("MediaDB worker started (fast=%d, bulk=%d)", settings.fast_workers, settings.bulk_workers)
+    logger.info("MediaDB worker v%s started (fast=%d, bulk=%d)", APP_VERSION, settings.fast_workers, settings.bulk_workers)
 
     last_policy_sync = time.monotonic()
     try:
@@ -121,9 +130,13 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                 in_flight_count=int(qst.get("in_flight_count", 0)),
                 last_error=poll_err,
                 meta={
+                    "app_version": APP_VERSION,
+                    "started_at": started_at_iso,
                     "stats": qst.get("stats", {}),
                     "queue_status": qst,
                     "sources_health": rate_circuit_manager.snapshot_status(),
+                    "douban_reduction_stats": get_douban_reduction_stats(),
+                    "mediaflow_mapping_stats": get_mediaflow_mapping_stats(),
                 },
                 mark_success=not bool(poll_err),
             )

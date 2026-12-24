@@ -31,7 +31,275 @@ GAP_STATUS_OPEN = "open"
 GAP_STATUS_PAUSED = "paused"
 GAP_STATUS_RESOLVED = "resolved"
 VERIFICATION_EVIDENCE_VERSION = "v1"
+TARGETED_POLICY_VERSION = "v2"
 DEFAULT_VERIFICATION_TTL_HOURS = 24
+
+
+def is_work_in_targeted_sample(media_type: str, tmdb_id: int, sample_percent: int) -> bool:
+    """
+    调度器与 Worker 共用的确定性作品分桶纯函数（P0-1 统一口径）：
+    - sample_percent <= 0 时全不命中；
+    - sample_percent >= 100 时全命中；
+    - 5% -> 20% -> 100% 严格单调嵌套。
+    """
+    pct = max(0, min(100, int(sample_percent)))
+    if pct <= 0:
+        return False
+    if pct >= 100:
+        return True
+    digest = hashlib.blake2b(f"{media_type}:{int(tmdb_id)}".encode("utf-8"), digest_size=4).digest()
+    bucket = int.from_bytes(digest, "big") % 100
+    return bucket < pct
+
+
+def resolve_targeted_ingest_decision(
+    *,
+    media_type: str,
+    tmdb_id: int,
+    sched_cfg: dict[str, Any] | None,
+    target_scope: dict[str, Any] | None,
+    sources_filter: list[str] | None,
+    force_all_seasons: bool,
+    is_first_ingest: bool,
+    is_work_airing: bool,
+    open_gaps: list[dict[str, Any]],
+    reusable_verified_sources: set[str],
+    has_tmdb_work_snap: bool,
+) -> dict[str, Any]:
+    """
+    调度器与 Worker 共用的定向采集统一决策纯函数（P0-1）：
+    - 严格区分 force_full / user_explicit / auto_patrol / legacy_unknown；
+    - 自动巡检任务仅当实时模式为 active 且命中固定作品分桶时才缩减范围（active+0% 必缩减 0 部）；
+    - 回切 observe 时自动重审队列中的陈旧 auto_patrol 窄范围任务；
+    - 用户显式窄范围与历史未知来源旧任务绝不因回退被擅自扩成全量。
+    """
+    cfg = sched_cfg or {}
+    targeted_mode = str(cfg.get("targeted_ingest_mode") or "observe").strip().lower()
+    if targeted_mode not in ("observe", "active"):
+        targeted_mode = "observe"
+    sample_percent = max(0, min(100, int(cfg.get("targeted_ingest_sample_percent", 100))))
+    sampled_in = is_work_in_targeted_sample(media_type, int(tmdb_id), sample_percent)
+    effective_targeted_mode = "active" if (targeted_mode == "active" and sampled_in) else "observe"
+
+    scope_dict = target_scope if isinstance(target_scope, dict) else {}
+    raw_mode = str(scope_dict.get("mode") or "full").strip().lower()
+    raw_trigger = str(scope_dict.get("trigger") or "").strip().lower()
+    raw_origin = str(scope_dict.get("plan_origin") or "").strip().lower()
+    has_scope_sources = raw_mode == "targeted" and bool(scope_dict.get("sources"))
+
+    if force_all_seasons or is_first_ingest:
+        plan_origin = "force_full"
+    elif sources_filter is not None:
+        plan_origin = "user_explicit"
+    elif raw_origin in ("auto_patrol", "user_explicit", "force_full", "legacy_unknown"):
+        plan_origin = raw_origin
+    elif raw_trigger.startswith("patrol_"):
+        plan_origin = "auto_patrol"
+    elif has_scope_sources:
+        # 无明确 trigger 且无 plan_origin 的历史定向任务，单列为 legacy_unknown 并保留其原授权窄范围
+        plan_origin = "legacy_unknown"
+    else:
+        plan_origin = "user_explicit"
+
+    # 解析精确 (source, resource_kind, season_number) 元组
+    raw_scope_targets: list[tuple[str, str, int]] = []
+    if has_scope_sources and isinstance(scope_dict.get("targets"), list):
+        for t_obj in scope_dict["targets"]:
+            if isinstance(t_obj, dict) and t_obj.get("source"):
+                t_s = str(t_obj["source"]).strip().lower()
+                t_rk = str(t_obj.get("resource_kind") or "work_meta").strip().lower()
+                t_sn_raw = t_obj.get("season_number", -1)
+                t_sn = int(t_sn_raw) if isinstance(t_sn_raw, int) and not isinstance(t_sn_raw, bool) else -1
+                raw_scope_targets.append((t_s, t_rk, t_sn))
+
+    # 自动巡检任务需在实时配置下通过抽样门槛才可激活定向范围；切回 observe 或未中抽样时自动退回观察策略
+    auto_patrol_narrow_allowed = (
+        plan_origin == "auto_patrol"
+        and effective_targeted_mode == "active"
+        and not force_all_seasons
+        and not is_first_ingest
+        and not is_work_airing
+    )
+    stale_auto_scope_reverted = bool(
+        plan_origin == "auto_patrol" and has_scope_sources and not auto_patrol_narrow_allowed
+    )
+
+    explicit_targeted_scope = False
+    if sources_filter is None and has_scope_sources:
+        if plan_origin in ("user_explicit", "legacy_unknown"):
+            explicit_targeted_scope = True
+        elif plan_origin == "auto_patrol" and auto_patrol_narrow_allowed:
+            explicit_targeted_scope = True
+
+    scope_targets = raw_scope_targets if explicit_targeted_scope else []
+    explicit_seasons_scope = (
+        {int(x) for x in (scope_dict.get("seasons") or []) if isinstance(x, int) and not isinstance(x, bool)}
+        if explicit_targeted_scope
+        else set()
+    )
+    explicit_rkinds_scope = (
+        {str(x).strip().lower() for x in (scope_dict.get("resource_kinds") or []) if str(x).strip()}
+        if explicit_targeted_scope
+        else set()
+    )
+
+    non_tmdb_only_gaps = (
+        bool(open_gaps)
+        and all(g.get("source") in ("douban", "neodb", "bangumi") for g in open_gaps)
+        and not is_work_airing
+        and has_tmdb_work_snap
+    )
+    would_skip_sources: list[str] = []
+    if not force_all_seasons and not is_first_ingest and not is_work_airing:
+        if non_tmdb_only_gaps:
+            gap_sources = {str(g.get("source") or "") for g in open_gaps}
+            for cand_src in ("tmdb", "neodb", "bangumi", "douban"):
+                if cand_src not in gap_sources:
+                    would_skip_sources.append(cand_src)
+        elif open_gaps and reusable_verified_sources:
+            for cand_src in ("tmdb", "neodb", "bangumi", "douban"):
+                if cand_src in reusable_verified_sources:
+                    would_skip_sources.append(cand_src)
+
+    all_four = {"tmdb", "neodb", "bangumi", "douban"}
+    if sources_filter is not None:
+        allowed = {str(s).strip().lower() for s in sources_filter if str(s).strip()}
+    elif explicit_targeted_scope:
+        allowed = {str(s).strip().lower() for s in (scope_dict.get("sources") or []) if str(s).strip()}
+    elif effective_targeted_mode == "active" and not force_all_seasons and not is_first_ingest and not is_work_airing:
+        if non_tmdb_only_gaps:
+            allowed = {str(g.get("source") or "") for g in open_gaps if g.get("source") in all_four}
+        elif open_gaps and reusable_verified_sources:
+            allowed = all_four - set(reusable_verified_sources)
+        else:
+            allowed = set(all_four)
+        if not allowed:
+            allowed = set(all_four)
+    else:
+        allowed = set(all_four)
+
+    return {
+        "targeted_mode": targeted_mode,
+        "effective_targeted_mode": effective_targeted_mode,
+        "sample_percent": sample_percent,
+        "sampled_in": sampled_in,
+        "policy_version": TARGETED_POLICY_VERSION,
+        "plan_origin": plan_origin,
+        "stale_auto_scope_reverted": stale_auto_scope_reverted,
+        "explicit_targeted_scope": explicit_targeted_scope,
+        "scope_targets": scope_targets,
+        "explicit_seasons_scope": explicit_seasons_scope,
+        "explicit_rkinds_scope": explicit_rkinds_scope,
+        "would_skip_sources": would_skip_sources,
+        "allowed_sources": allowed,
+    }
+
+
+def evaluate_work_gap_readiness(
+    open_gaps: list[Any],
+    *,
+    bound_work_sources: set[str],
+    bound_season_sources: set[tuple[int, str]] | None = None,
+    cooling_sources: set[str],
+    op_cooling_map: dict[tuple[str, str], bool] | None = None,
+    now: datetime,
+) -> tuple[list[Any], list[Any], dict[str, int]]:
+    """
+    调度器与 Worker 共用的“本轮可执行判断”纯函数（4.2 节）：
+    - 同时识别作品级绑定与单季级绑定（避免调度器与 Worker 判断分裂）；
+    - 按 (source, resource_kind, season_number) 映射真实所需操作（如无绑定需 douban_search / neodb_fetch_external，有绑定走 subject / uuid）；
+    - 返回 (runnable_gaps, blocked_gaps, blocked_reason_counts)。
+    """
+    op_cool = op_cooling_map or {}
+    season_bound = bound_season_sources or set()
+    runnable: list[Any] = []
+    blocked: list[Any] = []
+    reasons: dict[str, int] = {}
+
+    for g in open_gaps:
+        src = str(g["source"] if isinstance(g, dict) else g.source)
+        rk = str(g["resource_kind"] if isinstance(g, dict) else g.resource_kind)
+        sn = int(g["season_number"] if isinstance(g, dict) else g.season_number)
+        na = g.get("next_allowed_at") if isinstance(g, dict) else g.next_allowed_at
+
+        if src in cooling_sources:
+            blocked.append(g)
+            reasons[f"source_cooling:{src}"] = reasons.get(f"source_cooling:{src}", 0) + 1
+            continue
+
+        if na is not None:
+            na_utc = na.replace(tzinfo=timezone.utc) if na.tzinfo is None else na.astimezone(timezone.utc)
+            if na_utc > now:
+                blocked.append(g)
+                reasons[f"next_allowed:{src}"] = reasons.get(f"next_allowed:{src}", 0) + 1
+                continue
+
+        has_binding = (src in bound_work_sources) or (sn >= 1 and (sn, src) in season_bound) or (
+            sn == -1 and any(bs_src == src for _, bs_src in season_bound)
+        )
+        req_op = ""
+        if src == "douban":
+            if rk == "subresources":
+                req_op = "douban_sub_celebrities"
+            elif not has_binding:
+                req_op = "douban_search"
+            else:
+                req_op = "douban_subject"
+        elif src == "neodb":
+            req_op = "neodb_fetch_uuid" if has_binding else "neodb_fetch_external"
+        elif src == "bangumi":
+            req_op = "bangumi_subject" if has_binding else "bangumi_search"
+
+        if req_op and op_cool.get((src, req_op)):
+            blocked.append(g)
+            reasons[f"op_cooling:{src}:{req_op}"] = reasons.get(f"op_cooling:{src}:{req_op}", 0) + 1
+            continue
+
+        runnable.append(g)
+
+    return runnable, blocked, reasons
+
+
+def compute_cooling_defer_until(
+    tmdb_id: int,
+    defer_sources: set[str],
+    *,
+    now: datetime,
+    cooldown_candidates: list[datetime] | None = None,
+) -> datetime:
+    """
+    冷却延后按数据源令牌速率与 5 分钟预算桶平滑分批恢复（4.2 节）：
+    - 取代 1–15 分钟固定错峰（避免 450 次冷却延后集中砸向 0.2 req/s 的豆瓣恢复窗口）；
+    - 按最慢受限源速率动态扩展错峰跨度（豆瓣 45m / NeoDB 20m / 其他 15m），并保留 5 分钟分桶节奏。
+    """
+    cands: list[datetime] = []
+    for dt in (cooldown_candidates or []):
+        cands.append(dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc))
+    if not cands:
+        for ds in defer_sources:
+            cd = rate_circuit_manager.get_source_cooldown_until(ds)
+            if cd is not None:
+                cands.append(cd.replace(tzinfo=timezone.utc) if cd.tzinfo is None else cd.astimezone(timezone.utc))
+    base_defer = max(cands) if cands else (now + timedelta(minutes=10))
+    floor_base = max(base_defer, now + timedelta(minutes=1))
+
+    # 按最慢受限源的令牌速率计算摊平错峰窗口
+    min_rps = 30.0
+    for ds in defer_sources:
+        pol = rate_circuit_manager._policies.get(ds)
+        if pol is not None and pol.rate_per_sec > 0:
+            min_rps = min(min_rps, float(pol.rate_per_sec))
+    if "douban" in defer_sources or min_rps <= 0.5:
+        spread_minutes = 45
+    elif "neodb" in defer_sources or min_rps <= 3.5:
+        spread_minutes = 20
+    else:
+        spread_minutes = 15
+
+    # 确定性哈希分桶（避免顺序 ID 扎堆）
+    h_val = int.from_bytes(hashlib.blake2b(f"defer:{int(tmdb_id)}".encode("utf-8"), digest_size=2).digest(), "big")
+    stagger_min = (h_val % spread_minutes) + 1
+    return floor_base + timedelta(minutes=stagger_min)
 
 
 def compute_work_verification_sig(
@@ -189,6 +457,7 @@ async def upsert_work_gap(
     status: str = GAP_STATUS_OPEN,
     next_allowed_at: datetime | None = None,
     last_error: str = "",
+    evidence_json: dict[str, Any] | None = None,
     bump_attempt: bool = False,
     now: datetime | None = None,
 ) -> tuple[WorkRecheckGap, bool]:
@@ -220,6 +489,7 @@ async def upsert_work_gap(
             next_allowed_at=next_allowed_at,
             attempt_count=1 if bump_attempt else 0,
             last_error=safe_err,
+            evidence_json=dict(evidence_json) if isinstance(evidence_json, dict) else {},
             created_at=ts,
             updated_at=ts,
             resolved_at=None,
@@ -249,6 +519,10 @@ async def upsert_work_gap(
             row.next_allowed_at = max(prev_dt, new_dt)
     if safe_err:
         row.last_error = safe_err
+    if isinstance(evidence_json, dict) and evidence_json:
+        merged_ev = dict(row.evidence_json or {}) if isinstance(row.evidence_json, dict) else {}
+        merged_ev.update(evidence_json)
+        row.evidence_json = merged_ev
     if bump_attempt:
         row.attempt_count = int(row.attempt_count or 0) + 1
     if status != GAP_STATUS_RESOLVED:
@@ -403,6 +677,9 @@ async def reconcile_work_gaps_after_enrich(
     evaluated_targets: set[tuple[str, str, int]] | None = None,
     no_match_sources: set[str] | None = None,
     bangumi_subresource_gaps: list[str] | None = None,
+    douban_subresource_gaps_by_season: dict[int, list[str]] | None = None,
+    douban_subresources_evaluated_seasons: set[int] | None = None,
+    douban_season_subject_ids: dict[int, str] | None = None,
     bound_external_ids: dict[str, str] | None = None,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
@@ -600,23 +877,52 @@ async def reconcile_work_gaps_after_enrich(
             now=ts,
         )
 
-    if douban_subresource_gaps and _is_source_active_for_work(sources_cfg, "douban", is_anime=is_anime):
+    # 豆瓣子资源按季独立登记与追踪（4.3 节：subject_id + season_number + missing_fields，防止补首季误销第二季子资源缺口）
+    db_sub_by_season: dict[int, list[str]] = {}
+    if douban_subresource_gaps_by_season:
+        for sn_k, gap_list in douban_subresource_gaps_by_season.items():
+            cleaned = [str(x) for x in (gap_list or []) if str(x).strip()]
+            if cleaned:
+                db_sub_by_season[int(sn_k)] = cleaned
+    elif douban_subresource_gaps:
+        for item_g in douban_subresource_gaps:
+            s_item = str(item_g or "").strip()
+            if not s_item:
+                continue
+            if s_item.startswith("S") and ":" in s_item:
+                prefix, rest = s_item.split(":", 1)
+                if prefix[1:].isdigit():
+                    db_sub_by_season.setdefault(int(prefix[1:]), []).append(rest)
+                    continue
+            db_sub_by_season.setdefault(-1, []).append(s_item)
+
+    db_subj_map = {int(k): str(v) for k, v in (douban_season_subject_ids or {}).items() if v}
+    if ext_map.get("douban") and -1 not in db_subj_map:
+        db_subj_map[-1] = ext_map["douban"]
+
+    if db_sub_by_season and _is_source_active_for_work(sources_cfg, "douban", is_anime=is_anime):
         ra_at = rate_circuit_manager.get_source_cooldown_until("douban")
-        _, opened = await upsert_work_gap(
-            session,
-            work_id=work.id,
-            source="douban",
-            resource_kind="subresources",
-            season_number=-1,
-            reason="douban_subresources_incomplete",
-            status=GAP_STATUS_OPEN,
-            next_allowed_at=ra_at,
-            last_error=",".join(douban_subresource_gaps)[:300],
-            bump_attempt=True,
-            now=ts,
-        )
-        if opened:
-            opened_cnt += 1
+        for sub_sn, sub_fields in sorted(db_sub_by_season.items()):
+            _, opened = await upsert_work_gap(
+                session,
+                work_id=work.id,
+                source="douban",
+                resource_kind="subresources",
+                season_number=sub_sn,
+                reason="douban_subresources_incomplete",
+                status=GAP_STATUS_OPEN,
+                next_allowed_at=ra_at,
+                last_error=",".join(sub_fields)[:300],
+                evidence_json={
+                    "subject_id": db_subj_map.get(sub_sn) or ext_map.get("douban", ""),
+                    "season_number": sub_sn,
+                    "missing_fields": sub_fields[:20],
+                },
+                bump_attempt=True,
+                now=ts,
+            )
+            if opened:
+                opened_cnt += 1
 
     if bgm_sub_gaps and _is_source_active_for_work(sources_cfg, "bangumi", is_anime=is_anime):
         ra_bgm = rate_circuit_manager.get_source_cooldown_until("bangumi")
@@ -705,9 +1011,24 @@ async def reconcile_work_gaps_after_enrich(
         if src == "neodb" and not neodb_accepted_pending and _src_evaluated_rkind("neodb", "accepted_pending"):
             if await resolve_work_gap(session, work_id=work.id, source="neodb", resource_kind="accepted_pending", season_number=-1, now=ts):
                 resolved_cnt += 1
-        if src == "douban" and not douban_subresource_gaps and _src_evaluated_rkind("douban", "subresources"):
-            if await resolve_work_gap(session, work_id=work.id, source="douban", resource_kind="subresources", season_number=-1, now=ts):
-                resolved_cnt += 1
+        if src == "douban" and _src_evaluated_rkind("douban", "subresources"):
+            # 仅销账本轮实际评估过且无缺失子资源的季号（补首季绝不误销第二季子资源缺口）
+            eval_sub_seasons = (
+                set(douban_subresources_evaluated_seasons)
+                if douban_subresources_evaluated_seasons is not None
+                else ({-1} | set(fetched_seasons_ok.get("douban") or set()))
+            )
+            for ev_sn in sorted(eval_sub_seasons):
+                if ev_sn not in db_sub_by_season:
+                    if await resolve_work_gap(
+                        session,
+                        work_id=work.id,
+                        source="douban",
+                        resource_kind="subresources",
+                        season_number=int(ev_sn),
+                        now=ts,
+                    ):
+                        resolved_cnt += 1
         if src == "bangumi" and not bgm_sub_gaps and _src_evaluated_rkind("bangumi", "subresources"):
             if await resolve_work_gap(session, work_id=work.id, source="bangumi", resource_kind="subresources", season_number=-1, now=ts):
                 resolved_cnt += 1
@@ -893,8 +1214,12 @@ def compute_effective_next_check_at(
     - 若作品所有缺口均已 paused 且非在播/待播，拉长到保鲜周期避免调度器反复空转。
     """
     ref_now = now or datetime.now(timezone.utc)
-    stagger_minutes = (int(work.tmdb_id or 0) * 7) % 25
-    stagger = timedelta(minutes=stagger_minutes)
+    # 常规低优复核支持 0–60 分钟 5 分钟分桶确定性错峰（原方案 P0-3），在播追更与 202 检查保持短错峰不推迟
+    max_stagger_min = max(15, min(120, int(scheduler_cfg.get("recheck_stagger_max_minutes", 60))))
+    h_stagger = int.from_bytes(hashlib.blake2b(f"stagger:{int(work.tmdb_id or 0)}".encode("utf-8"), digest_size=2).digest(), "big")
+    bucket_count = max(1, max_stagger_min // 5)
+    recheck_stagger = timedelta(minutes=(h_stagger % bucket_count) * 5 + (int(work.tmdb_id or 0) % 5))
+    short_stagger = timedelta(minutes=(int(work.tmdb_id or 0) * 7) % 15)
 
     base_next = compute_next_check_at(work, seasons, scheduler_cfg)
     statuses = {s.season_broadcast_status for s in seasons if s.season_number > 0}
@@ -904,17 +1229,19 @@ def compute_effective_next_check_at(
         if work.needs_recheck and not is_airing_or_returning:
             # 所有缺口均处于 paused（例如仅缺已禁用源）：不再按 12h 频繁到期空转，改按低频检查
             ended_d = max(7, int(scheduler_cfg.get("ended_refresh_days", 45)))
-            return ref_now + timedelta(days=min(ended_d, 14)) + stagger
+            return ref_now + timedelta(days=min(ended_d, 14)) + recheck_stagger
         return base_next
 
     recheck_h = max(1, int(scheduler_cfg.get("recheck_interval_hours", 12)))
     gap_candidates: list[datetime] = []
     for g in open_gaps:
-        # 202 处理中与短冷却缺口按更合理的延后时间排期，其余按保守复核间隔
+        # 202 处理中与短冷却缺口按更合理的延后时间排期，其余按保守复核间隔 + 0~60m 分桶错峰
         if g.resource_kind == "accepted_pending":
             plan_dt = ref_now + timedelta(minutes=20)
+            use_stagger = short_stagger
         else:
             plan_dt = ref_now + timedelta(hours=recheck_h)
+            use_stagger = short_stagger if is_airing_or_returning else recheck_stagger
         earliest_allowed = plan_dt
         if g.next_allowed_at is not None:
             na_utc = (
@@ -929,7 +1256,7 @@ def compute_effective_next_check_at(
         src_cd = rate_circuit_manager.get_source_cooldown_until(g.source) if g.source in ALLOWED_SOURCES else None
         if src_cd is not None:
             earliest_allowed = max(earliest_allowed, src_cd)
-        gap_candidates.append(earliest_allowed + stagger)
+        gap_candidates.append(earliest_allowed + use_stagger)
 
     earliest_gap_dt = min(gap_candidates)
     if is_airing_or_returning:
@@ -943,14 +1270,21 @@ def build_target_scope_from_gaps(
     *,
     is_airing: bool = False,
     cooling_sources: set[str] | None = None,
+    plan_origin: str = "auto_patrol",
+    sampled_in: bool = True,
 ) -> dict[str, Any]:
     """
-    根据当前未冷却的活跃缺口构造精准定向任务范围 target_scope（D2）：
+    根据当前未冷却的活跃缺口构造精准定向任务范围 target_scope（D2 + P0-1）：
     - 保存 (source, resource_kind, season_number) 精确元组列表 targets，杜绝将来源集合与季集合笛卡尔积相乘；
-    - 同时保留兼容字段 sources / seasons / resource_kinds。
+    - 标记 plan_origin / policy_version / sampled_in，供 Worker 在模式回退时安全重审自动计划。
     """
     if is_airing or not open_gaps:
-        return {"mode": "full", "trigger": "patrol_airing" if is_airing else "patrol_recheck"}
+        return {
+            "mode": "full",
+            "trigger": "patrol_airing" if is_airing else "patrol_recheck",
+            "plan_origin": plan_origin,
+            "policy_version": TARGETED_POLICY_VERSION,
+        }
     cooling = cooling_sources or set()
     sources: set[str] = set()
     seasons: set[int] = set()
@@ -958,7 +1292,12 @@ def build_target_scope_from_gaps(
     targets_set: set[tuple[str, str, int]] = set()
     for g in open_gaps:
         if g.source == "unknown":
-            return {"mode": "full", "trigger": "patrol_recheck"}
+            return {
+                "mode": "full",
+                "trigger": "patrol_recheck",
+                "plan_origin": plan_origin,
+                "policy_version": TARGETED_POLICY_VERSION,
+            }
         sn_i = int(g.season_number)
         if g.resource_kind == "episode_dispute":
             for disp_src in ("tmdb", "douban"):
@@ -978,7 +1317,12 @@ def build_target_scope_from_gaps(
             seasons.add(sn_i)
         targets_set.add((g.source, g.resource_kind, sn_i))
     if not sources:
-        return {"mode": "full", "trigger": "patrol_recheck"}
+        return {
+            "mode": "full",
+            "trigger": "patrol_recheck",
+            "plan_origin": plan_origin,
+            "policy_version": TARGETED_POLICY_VERSION,
+        }
     return {
         "mode": "targeted",
         "sources": sorted(sources),
@@ -989,4 +1333,7 @@ def build_target_scope_from_gaps(
             for s, rk, sn in sorted(targets_set)
         ],
         "trigger": "patrol_recheck",
+        "plan_origin": plan_origin,
+        "policy_version": TARGETED_POLICY_VERSION,
+        "sampled_in": bool(sampled_in),
     }

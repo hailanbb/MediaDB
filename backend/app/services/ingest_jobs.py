@@ -6,6 +6,7 @@ import inspect
 import logging
 import os
 import random
+import time
 from typing import Any
 import uuid
 import weakref
@@ -274,9 +275,13 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         return {"mode": "full"}
     mode = str(scope.get("mode") or "full").strip().lower()
     if mode != "targeted":
-        out = {"mode": "full"}
+        out: dict[str, Any] = {"mode": "full"}
         if scope.get("trigger"):
             out["trigger"] = str(scope["trigger"])[:32]
+        if scope.get("plan_origin"):
+            out["plan_origin"] = str(scope["plan_origin"])[:24]
+        if scope.get("policy_version"):
+            out["policy_version"] = str(scope["policy_version"])[:16]
         return out
     targets = _extract_scope_targets(scope)
     sources = sorted(
@@ -306,6 +311,12 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         ]
     if scope.get("trigger"):
         out_t["trigger"] = str(scope["trigger"])[:32]
+    if scope.get("plan_origin"):
+        out_t["plan_origin"] = str(scope["plan_origin"])[:24]
+    if scope.get("policy_version"):
+        out_t["policy_version"] = str(scope["policy_version"])[:16]
+    if "sampled_in" in scope and isinstance(scope.get("sampled_in"), bool):
+        out_t["sampled_in"] = bool(scope["sampled_in"])
     return out_t
 
 
@@ -358,17 +369,35 @@ def _merge_patrol_trigger(normed_scopes: list[dict[str, Any]]) -> str | None:
     return triggers[0]
 
 
+def _merge_plan_origin(normed_scopes: list[dict[str, Any]], merged_trigger: str | None) -> str | None:
+    """合并任务来源意图：一旦混入任何用户显式/导入/非巡检任务，绝不保留 auto_patrol"""
+    origins = [str(s.get("plan_origin") or "").strip().lower() for s in normed_scopes]
+    if any(o == "force_full" for o in origins):
+        return "force_full"
+    if not merged_trigger:
+        if any(o == "user_explicit" for o in origins) or any(o == "" for o in origins):
+            return "user_explicit" if any(o == "user_explicit" for o in origins) else None
+    if merged_trigger and all((o in ("", "auto_patrol")) for o in origins):
+        return "auto_patrol" if any(o == "auto_patrol" for o in origins) else None
+    return "user_explicit"
+
+
 def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
-    """合并同一目标被同时领取的多条明细范围（按元组精确并集，不把来源集合与季集合相乘；任一条为全量则升级为全量）"""
+    """合并同一目标被同时领取的多条明细范围（P0-2：全集校验用户意图，全量巡检混入用户定向任务时也清空 patrol 触发源）"""
     if not scopes:
         return {"mode": "full"}
     normed = [normalize_target_scope(s) for s in scopes]
-    if any(s["mode"] == "full" for s in normed):
-        full_scopes = [s for s in normed if s["mode"] == "full"]
-        trig = _merge_patrol_trigger(full_scopes)
-        return {"mode": "full", "trigger": trig} if trig else {"mode": "full"}
-
+    # 关键修复（P0-2）：必须检查全部 scopes（而不仅仅是 mode==full 子集），避免全量巡检混入无 trigger 定向用户请求后保留 patrol_recheck
     trig = _merge_patrol_trigger(normed)
+    merged_origin = _merge_plan_origin(normed, trig)
+    if any(s["mode"] == "full" for s in normed):
+        out_full: dict[str, Any] = {"mode": "full"}
+        if trig:
+            out_full["trigger"] = trig
+        if merged_origin:
+            out_full["plan_origin"] = merged_origin
+        return out_full
+
     all_have_targets = all(bool(_extract_scope_targets(s)) for s in normed)
     if all_have_targets:
         merged_targets: set[tuple[str, str, int]] = set()
@@ -384,6 +413,8 @@ def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
         }
         if trig:
             merged_payload["trigger"] = trig
+        if merged_origin:
+            merged_payload["plan_origin"] = merged_origin
         return normalize_target_scope(merged_payload)
 
     sources: set[str] = set()
@@ -411,6 +442,8 @@ def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
     }
     if trig:
         out_targeted["trigger"] = trig
+    if merged_origin:
+        out_targeted["plan_origin"] = merged_origin
     return out_targeted
 
 
@@ -1054,6 +1087,8 @@ async def _settle_items_tx(
     lease_generations: dict[int, int] | None = None,
     claimed_at: datetime | None = None,
     executed_scope: dict[str, Any] | None = None,
+    verified_scope: dict[str, Any] | None = None,
+    allow_shared_settlement: bool = True,
     error_category: str = "",
     error_message: str = "",
     failed_seasons_by_source: dict[str, list[int]] | None = None,
@@ -1197,8 +1232,9 @@ async def _settle_items_tx(
         ).all()
         affected_jobs.update(int(j) for j in primary_jids)
 
-        # 第二步：仅当主租约有效结算成功/部分成功时，共享结算「本次领取后新到达且范围已被本轮完全覆盖的」同目标 pending 项
-        if outcome in ("succeeded", "partial"):
+        # 第二步：仅当主租约有效结算且允许共享结算（非冷却延后/非零有效覆盖）时，才按实际验证覆盖范围共享结算后到 pending 项（P0-2）
+        effective_cover_scope = verified_scope if verified_scope is not None else executed_scope
+        if allow_shared_settlement and outcome in ("succeeded", "partial") and effective_cover_scope is not None:
             extra_conds = [
                 IngestJobItem.media_type == media_type,
                 IngestJobItem.tmdb_id == tmdb_id,
@@ -1213,8 +1249,8 @@ async def _settle_items_tx(
 
             extra_rows = list((await session.scalars(select(IngestJobItem).where(*extra_conds))).all())
             for ep in extra_rows:
-                # 关键隔离：窄范围补抓绝不得顺带结算后来到达的全量任务或未覆盖来源/季的局部任务
-                if not scope_covers(executed_scope, ep.target_scope):
+                # 关键隔离（P0-2）：必须由实际验证覆盖范围（而非仅计划范围）覆盖候选范围；窄范围/部分成功绝不得误结算后到的全量或未覆盖用户任务
+                if not scope_covers(effective_cover_scope, ep.target_scope):
                     continue
                 affected_jobs.add(int(ep.job_id))
                 ep.attempt_count = max(1, int(ep.attempt_count) + 1)
@@ -1320,20 +1356,68 @@ async def process_ingest_target(
         call_kwargs: dict[str, Any] = {"media_type": media_type, "tmdb_id": tmdb_id}
         if accepts_lease_guard:
             call_kwargs["lease_guard"] = _lease_guard
-        if accepts_target_scope and (executed_scope.get("mode") == "targeted" or executed_scope.get("trigger")):
+        if accepts_target_scope and (
+            executed_scope.get("mode") == "targeted"
+            or executed_scope.get("trigger")
+            or executed_scope.get("plan_origin")
+        ):
             call_kwargs["target_scope"] = executed_scope
         res = await enrich_fn(**call_kwargs)
         errors = res.get("errors") or {}
         failed_seasons = res.get("failed_seasons") or {}
         enrichment_complete = bool(res.get("enrichment_complete", not errors and not failed_seasons))
+        is_deferred_cooling = bool(res.get("deferred_cooling"))
+        fetched_srcs = list(res.get("fetched_sources") or [])
+        verified_srcs = list(res.get("verified_sources") or fetched_srcs)
+
+        # P0-2：区分计划范围、实际验证覆盖范围与跳过范围；冷却延后或零有效覆盖严禁共享结算后到任务
+        effective_verified_scope: dict[str, Any] | None = None
+        allow_shared = True
+        if is_deferred_cooling:
+            allow_shared = False
+            effective_verified_scope = None
+        elif enrichment_complete:
+            # 完整成功：仅当非空验证或测试 mock 未显式声明空覆盖时允许按执行范围共享结算
+            if ("verified_sources" in res or "fetched_sources" in res) and not verified_srcs and not fetched_srcs and not res.get("data_available", True):
+                allow_shared = False
+            else:
+                effective_verified_scope = executed_scope
+        else:
+            # 部分成功：仅允许共享已真实验证通过且无错误的精确来源集合，严禁用 planned full 覆盖后到全量用户请求
+            clean_verified = sorted(
+                {
+                    str(s).strip().lower()
+                    for s in verified_srcs
+                    if str(s).strip()
+                    and str(s).strip().lower() not in errors
+                    and str(s).strip().lower() not in failed_seasons
+                }
+            )
+            if clean_verified:
+                effective_verified_scope = {
+                    "mode": "targeted",
+                    "sources": clean_verified,
+                    "seasons": list(executed_scope.get("seasons") or []),
+                    "resource_kinds": list(executed_scope.get("resource_kinds") or []),
+                }
+            else:
+                allow_shared = False
+                effective_verified_scope = None
+
         summary_data = {
-            "fetched_sources": res.get("fetched_sources") or [],
+            "fetched_sources": fetched_srcs,
+            "verified_sources": verified_srcs,
             "sync_status": res.get("sync_status"),
             "data_version": res.get("data_version"),
             "enrichment_complete": enrichment_complete,
             "data_available": bool(res.get("data_available", True)),
+            "planned_scope": executed_scope,
             "executed_scope": executed_scope,
-            "deferred_cooling": bool(res.get("deferred_cooling")),
+            "verified_scope": effective_verified_scope,
+            "deferred_cooling": is_deferred_cooling,
+            "deferred_sources": list(res.get("deferred_sources") or []),
+            "deferred_until": res.get("deferred_until"),
+            "defer_reason": str(res.get("defer_reason") or ("source_cooling" if is_deferred_cooling else "")),
         }
         if enrichment_complete:
             settle_res = await _run_db_write_with_retry(
@@ -1345,6 +1429,8 @@ async def process_ingest_target(
                 lease_generations=lease_generations,
                 claimed_at=min_claimed_at,
                 executed_scope=executed_scope,
+                verified_scope=effective_verified_scope,
+                allow_shared_settlement=allow_shared,
                 outcome="succeeded",
                 result_summary=summary_data,
             )
@@ -1356,7 +1442,7 @@ async def process_ingest_target(
                 **settle_res,
             }
 
-        if res.get("deferred_cooling"):
+        if is_deferred_cooling:
             err_cat = "source_cooling_deferred"
             def_srcs = ",".join(str(x) for x in (res.get("deferred_sources") or []))
             err_msg = redact_sensitive_text(f"来源冷却延后重试 ({def_srcs or 'cooling'})")[:500]
@@ -1372,6 +1458,8 @@ async def process_ingest_target(
             lease_generations=lease_generations,
             claimed_at=min_claimed_at,
             executed_scope=executed_scope,
+            verified_scope=effective_verified_scope,
+            allow_shared_settlement=allow_shared,
             outcome="partial",
             error_category=err_cat,
             error_message=err_msg,
@@ -1474,6 +1562,8 @@ _RECOVERY_STATE: dict[str, Any] = {
     "last_single_slot_pool": "bulk",
     "zero_wake_streak": 0,
     "bulk_zero_wake_streak": 0,
+    "incomplete_cycle_streak": {"fast": 0, "bulk": 0},
+    "last_warn_monotonic": {"zero_wake": 0.0, "bulk_starve": 0.0, "incomplete_cycle": 0.0},
     "last_stall_reason": "",
 }
 
@@ -1489,6 +1579,8 @@ def _ensure_recovery_epoch() -> None:
         _RECOVERY_STATE["last_single_slot_pool"] = "bulk"
         _RECOVERY_STATE["zero_wake_streak"] = 0
         _RECOVERY_STATE["bulk_zero_wake_streak"] = 0
+        _RECOVERY_STATE["incomplete_cycle_streak"] = {"fast": 0, "bulk": 0}
+        _RECOVERY_STATE["last_warn_monotonic"] = {"zero_wake": 0.0, "bulk_starve": 0.0, "incomplete_cycle": 0.0}
         _RECOVERY_STATE["last_stall_reason"] = ""
 
 
@@ -1783,17 +1875,28 @@ async def recover_pending_ingest_items(
                 async def _scan_pool_unqueued(
                     pool_key: str,
                     max_need: int,
-                ) -> tuple[list[tuple[str, int, int, tuple[int, int, str, int]]], int]:
-                    """按稳定游标 (min_prio, min_id, mt, tid) 有界扫描指定池，跳过已在本地队列中的键，最多回绕 1 次绝不死循环。"""
+                ) -> tuple[list[tuple[str, int, int, tuple[int, int, str, int]]], dict[str, Any]]:
+                    """
+                    按稳定游标 (min_prio, min_id, mt, tid) 有界扫描指定池（4.1 节修复）：
+                    - 精确记录 scanned_unique、scan_complete、last_scanned_cursor、confirmed_unqueued；
+                    - 扫描未完成且零命中时由调用方推进游标至 last_scanned_cursor，保证静态集合有界轮次内完整覆盖队尾；
+                    - 未扫完时严禁将未检目标误算为“确定未入队”。
+                    """
+                    start_cur: tuple[int, int, str, int] = (
+                        _RECOVERY_STATE["cursors"][pool_key] if can_wake else (-1, 0, "", 0)
+                    )
                     if max_need <= 0 or pool_summary[pool_key]["runnable_targets"] <= 0:
-                        return [], 0
+                        return [], {
+                            "skipped_local_duplicate": 0,
+                            "scanned_unique": 0,
+                            "scan_complete": True,
+                            "last_scanned_cursor": start_cur,
+                            "confirmed_unqueued": 0,
+                        }
                     pool_cond = (
                         runnable_grouped.c.min_prio <= 1
                         if pool_key == "fast"
                         else runnable_grouped.c.min_prio >= 2
-                    )
-                    start_cur: tuple[int, int, str, int] = (
-                        _RECOVERY_STATE["cursors"][pool_key] if can_wake else (-1, 0, "", 0)
                     )
                     cur = start_cur
                     wrapped = (start_cur == (-1, 0, "", 0))
@@ -1801,6 +1904,8 @@ async def recover_pending_ingest_items(
                     collected: list[tuple[str, int, int, tuple[int, int, str, int]]] = []
                     seen_keys: set[tuple[str, int]] = set()
                     dedup_skipped = 0
+                    scan_complete = False
+                    last_scanned_cursor = start_cur
 
                     for _page_idx in range(6):
                         if len(collected) >= max_need:
@@ -1857,7 +1962,9 @@ async def recover_pending_ingest_items(
                             if not wrapped:
                                 wrapped = True
                                 cur = (-1, 0, "", 0)
+                                last_scanned_cursor = cur
                                 continue
+                            scan_complete = True
                             break
 
                         for mt_v, tid_v, prio_v, min_id_v in rows:
@@ -1867,6 +1974,7 @@ async def recover_pending_ingest_items(
                             mid_i = int(min_id_v)
                             row_cur = (prio_i, mid_i, mt_s, tid_i)
                             cur = row_cur
+                            last_scanned_cursor = row_cur
                             if (mt_s, tid_i) in seen_keys:
                                 continue
                             seen_keys.add((mt_s, tid_i))
@@ -1877,20 +1985,33 @@ async def recover_pending_ingest_items(
                             if len(collected) >= max_need:
                                 break
 
+                        if len(collected) >= max_need:
+                            break
                         if len(rows) < page_sz:
                             if not wrapped:
                                 wrapped = True
                                 cur = (-1, 0, "", 0)
+                                last_scanned_cursor = cur
                                 continue
+                            scan_complete = True
                             break
 
-                    return collected, dedup_skipped
+                    return collected, {
+                        "skipped_local_duplicate": dedup_skipped,
+                        "scanned_unique": len(seen_keys),
+                        "scan_complete": scan_complete,
+                        "last_scanned_cursor": last_scanned_cursor,
+                        "confirmed_unqueued": len(collected),
+                    }
 
                 if query_limit > 0:
-                    fast_cands, fast_skipped = await _scan_pool_unqueued("fast", query_limit)
-                    bulk_cands, bulk_skipped = await _scan_pool_unqueued("bulk", query_limit)
-                    pool_summary["fast"]["local_dedup_skipped"] = fast_skipped
-                    pool_summary["bulk"]["local_dedup_skipped"] = bulk_skipped
+                    fast_cands, fast_scan = await _scan_pool_unqueued("fast", query_limit)
+                    bulk_cands, bulk_scan = await _scan_pool_unqueued("bulk", query_limit)
+                    for p_k, s_meta in (("fast", fast_scan), ("bulk", bulk_scan)):
+                        pool_summary[p_k]["local_dedup_skipped"] = int(s_meta["skipped_local_duplicate"])
+                        pool_summary[p_k]["scanned_unique"] = int(s_meta["scanned_unique"])
+                        pool_summary[p_k]["scan_complete"] = bool(s_meta["scan_complete"])
+                        pool_summary[p_k]["confirmed_unqueued"] = int(s_meta["confirmed_unqueued"])
 
                     take_f, take_b = _compute_fair_pool_quotas(
                         query_limit,
@@ -1902,10 +2023,19 @@ async def recover_pending_ingest_items(
                     chosen_f = fast_cands[:take_f]
                     chosen_b = bulk_cands[:take_b]
                     if can_wake:
-                        if chosen_f:
-                            _RECOVERY_STATE["cursors"]["fast"] = chosen_f[-1][3]
-                        if chosen_b:
-                            _RECOVERY_STATE["cursors"]["bulk"] = chosen_b[-1][3]
+                        for p_k, chosen_list, s_meta in (
+                            ("fast", chosen_f, fast_scan),
+                            ("bulk", chosen_b, bulk_scan),
+                        ):
+                            if chosen_list:
+                                # 仅推进至最后一个实际选中项游标，确保未选中的候选下轮紧接扫描不丢项
+                                _RECOVERY_STATE["cursors"][p_k] = chosen_list[-1][3]
+                            elif not s_meta["scan_complete"] and s_meta["scanned_unique"] > 0:
+                                # 关键修复（4.1 节）：零命中且未扫完时必须推进游标，确保有界轮次内覆盖队尾
+                                _RECOVERY_STATE["cursors"][p_k] = s_meta["last_scanned_cursor"]
+                            elif s_meta["scan_complete"] and s_meta["confirmed_unqueued"] == 0:
+                                _RECOVERY_STATE["cursors"][p_k] = (-1, 0, "", 0)
+                            pool_summary[p_k]["last_scanned_cursor"] = list(_RECOVERY_STATE["cursors"][p_k])
                     selected_by_pool["fast"] = len(chosen_f)
                     selected_by_pool["bulk"] = len(chosen_b)
                     targets = [(mt, tid, prio) for mt, tid, prio, _ in (chosen_f + chosen_b)]
@@ -1929,9 +2059,12 @@ async def recover_pending_ingest_items(
 
     enqueued = 0
     enqueued_by_pool = {"fast": 0, "bulk": 0}
+    enqueue_rejected_by_pool = {"fast": 0, "bulk": 0}
+    enqueue_rejected_reason = ""
     if can_wake and targets:
         for mt, tid, prio_int in targets:
             if enqueued >= eff_limit:
+                enqueue_rejected_reason = enqueue_rejected_reason or "budget_reached"
                 break
             try:
                 prio_enum = TaskPriority(prio_int)
@@ -1948,6 +2081,9 @@ async def recover_pending_ingest_items(
             if ok:
                 enqueued += 1
                 enqueued_by_pool[p_key] += 1
+            else:
+                enqueue_rejected_by_pool[p_key] += 1
+                enqueue_rejected_reason = enqueue_rejected_reason or "dedup_or_queue_full"
 
     pools_meta = diag_info["pools"]
     total_runnable_db = int(pools_meta["fast"]["runnable_targets"]) + int(pools_meta["bulk"]["runnable_targets"])
@@ -1958,39 +2094,71 @@ async def recover_pending_ingest_items(
         pools_meta["bulk"]["local_queued"] = int(q_now["bulk_queue_size"])
         pools_meta["fast"]["woken_this_round"] = enqueued_by_pool["fast"]
         pools_meta["bulk"]["woken_this_round"] = enqueued_by_pool["bulk"]
+        pools_meta["fast"]["enqueue_rejected"] = enqueue_rejected_by_pool["fast"]
+        pools_meta["bulk"]["enqueue_rejected"] = enqueue_rejected_by_pool["bulk"]
         pools_meta["fast"]["completed_total"] = int(q_now["pool_stats"]["fast"]["completed"])
         pools_meta["bulk"]["completed_total"] = int(q_now["pool_stats"]["bulk"]["completed"])
 
-        # 连续两轮存在未入队可执行目标与本地容量却零新增唤醒时记录原因
-        unqueued_fast_est = max(0, int(pools_meta["fast"]["runnable_targets"]) - int(pools_meta["fast"]["local_dedup_skipped"]))
-        unqueued_bulk_est = max(0, int(pools_meta["bulk"]["runnable_targets"]) - int(pools_meta["bulk"]["local_dedup_skipped"]))
-        if local_cap > 0 and (unqueued_fast_est + unqueued_bulk_est) > 0 and enqueued == 0:
+        confirmed_fast = int(pools_meta["fast"].get("confirmed_unqueued", 0))
+        confirmed_bulk = int(pools_meta["bulk"].get("confirmed_unqueued", 0))
+        fast_complete = bool(pools_meta["fast"].get("scan_complete", True))
+        bulk_complete = bool(pools_meta["bulk"].get("scan_complete", True))
+        now_m = time.monotonic()
+        warn_ts = _RECOVERY_STATE["last_warn_monotonic"]
+        inc_streak = _RECOVERY_STATE["incomplete_cycle_streak"]
+
+        for p_k, p_comp, p_conf in (("fast", fast_complete, confirmed_fast), ("bulk", bulk_complete, confirmed_bulk)):
+            if (not p_comp) and p_conf == 0 and int(pools_meta[p_k]["runnable_targets"]) > 0:
+                inc_streak[p_k] = int(inc_streak.get(p_k, 0)) + 1
+            else:
+                inc_streak[p_k] = 0
+
+        # 关键修复（4.1 节）：仅当“已确证有未入队候选 (confirmed_unqueued > 0)”且有本地容量却连续两轮实际投递失败才告警
+        if local_cap > 0 and (confirmed_fast + confirmed_bulk) > 0 and enqueued == 0:
             _RECOVERY_STATE["zero_wake_streak"] = int(_RECOVERY_STATE["zero_wake_streak"]) + 1
             if _RECOVERY_STATE["zero_wake_streak"] >= 2:
                 stall_reason = "runnable_candidates_and_capacity_present_but_zero_woken"
-                logger.warning(
-                    "队列连续 %d 轮存在可执行候选与本地容量却零唤醒: cap=%d pools=%s",
-                    _RECOVERY_STATE["zero_wake_streak"],
-                    local_cap,
-                    pools_meta,
-                )
+                if (now_m - float(warn_ts.get("zero_wake", 0.0))) >= 60.0:
+                    warn_ts["zero_wake"] = now_m
+                    logger.warning(
+                        "队列连续 %d 轮确证未入队候选投递失败: cap=%d rejected_reason=%s pools=%s",
+                        _RECOVERY_STATE["zero_wake_streak"],
+                        local_cap,
+                        enqueue_rejected_reason or "unknown",
+                        pools_meta,
+                    )
         else:
             _RECOVERY_STATE["zero_wake_streak"] = 0
             if local_cap <= 0 and total_runnable_db > 0:
                 stall_reason = "local_queue_capacity_full"
             elif total_runnable_db > 0 and enqueued == 0:
-                stall_reason = "all_runnable_already_queued_locally"
+                if (not fast_complete) or (not bulk_complete):
+                    stall_reason = "scan_pending_continuation"
+                    if max(inc_streak["fast"], inc_streak["bulk"]) >= 6:
+                        stall_reason = "scan_cycle_incomplete_slow"
+                        if (now_m - float(warn_ts.get("incomplete_cycle", 0.0))) >= 120.0:
+                            warn_ts["incomplete_cycle"] = now_m
+                            logger.warning(
+                                "队列有界续扫连续多轮未走完一圈: streaks=%s cap=%d pools=%s",
+                                inc_streak,
+                                local_cap,
+                                pools_meta,
+                            )
+                else:
+                    stall_reason = "all_runnable_already_queued_locally"
 
-        if local_cap > 0 and unqueued_bulk_est > 0 and enqueued_by_pool["bulk"] == 0:
+        if local_cap > 0 and confirmed_bulk > 0 and enqueued_by_pool["bulk"] == 0:
             _RECOVERY_STATE["bulk_zero_wake_streak"] = int(_RECOVERY_STATE["bulk_zero_wake_streak"]) + 1
             if _RECOVERY_STATE["bulk_zero_wake_streak"] >= 2:
                 stall_reason = stall_reason or "bulk_starvation_two_rounds"
-                logger.warning(
-                    "批量池连续 %d 轮存在未入队候选与容量却零唤醒: cap=%d bulk=%s",
-                    _RECOVERY_STATE["bulk_zero_wake_streak"],
-                    local_cap,
-                    pools_meta["bulk"],
-                )
+                if (now_m - float(warn_ts.get("bulk_starve", 0.0))) >= 60.0:
+                    warn_ts["bulk_starve"] = now_m
+                    logger.warning(
+                        "批量池连续 %d 轮存在确证未入队候选与容量却零唤醒: cap=%d bulk=%s",
+                        _RECOVERY_STATE["bulk_zero_wake_streak"],
+                        local_cap,
+                        pools_meta["bulk"],
+                    )
         else:
             _RECOVERY_STATE["bulk_zero_wake_streak"] = 0
 
@@ -2000,10 +2168,12 @@ async def recover_pending_ingest_items(
                 "fair_enabled": diag_info["fair_enabled"],
                 "budget": diag_info["budget"],
                 "enqueued_by_pool": enqueued_by_pool,
+                "enqueue_rejected_reason": enqueue_rejected_reason,
                 "pools": pools_meta,
                 "stall_reason": stall_reason,
                 "zero_wake_streak": _RECOVERY_STATE["zero_wake_streak"],
                 "bulk_zero_wake_streak": _RECOVERY_STATE["bulk_zero_wake_streak"],
+                "incomplete_cycle_streak": dict(inc_streak),
             }
         )
 

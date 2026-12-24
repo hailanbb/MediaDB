@@ -46,7 +46,7 @@ const pausingEmby = ref(false)
 const embyServerInfo = ref<any>(null)
 const embyLibraries = ref<any[]>([])
 const embyScanResult = ref<any>(null)
-const embySyncReceipt = ref<{ auto_sync?: any; manual_sync?: any; staged_progress?: any }>({})
+const embySyncReceipt = ref<{ auto_sync?: any; manual_sync?: any; staged_progress?: any; expansion_gate?: any }>({})
 const embySyncIdemKey = ref(`emby-sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
 
 // 批次异常/全部明细游标分页抽屉（支持 201+ 条稳定翻页与安全预览重试）
@@ -684,7 +684,32 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="muted" style="margin-bottom: 10px;">
-        仅扫描 Emby 顶层电影 (<code class="mono">Movie</code>) 与剧集 (<code class="mono">Series</code>)，不扫单集；自动跳过本库已有、在途排队及近期确认 404 隔离条目。
+        仅扫描 Emby 顶层电影 (<code class="mono">Movie</code>) 与剧集 (<code class="mono">Series</code>)，不扫单集；自动跳过本库已有、在途排队及近期确认 404 隔离条目。单批上限设为 0 会触发防全量放飞护栏（零放行），如需暂停请直接使用「暂停后续新批次」开关。
+      </div>
+
+      <!-- 复审 5.2 节：实时扩库健康门槛建议条（人工暂停绝不会被自动逻辑解除） -->
+      <div
+        v-if="embySyncReceipt.expansion_gate && embySyncReceipt.expansion_gate.gate"
+        role="status"
+        aria-live="polite"
+        :style="{
+          background: embySyncReceipt.expansion_gate.gate === 'hold' ? '#fef2f2' : embySyncReceipt.expansion_gate.gate === 'pilot_ready' ? '#ecfdf5' : '#fffbeb',
+          border: '1px solid ' + (embySyncReceipt.expansion_gate.gate === 'hold' ? '#fecaca' : embySyncReceipt.expansion_gate.gate === 'pilot_ready' ? '#a7f3d0' : '#fde68a'),
+          borderRadius: '8px',
+          padding: '8px 12px',
+          marginBottom: '10px',
+          fontSize: '12px',
+        }"
+      >
+        <strong>
+          扩库健康门槛：
+          <template v-if="embySyncReceipt.expansion_gate.gate === 'hold'">建议暂缓新批次（自动同步仅扫描留存清单）</template>
+          <template v-else-if="embySyncReceipt.expansion_gate.gate === 'pilot_ready'">满足小批试放条件（建议 20 → 50 → 100 递进）</template>
+          <template v-else>建议谨慎观察</template>
+        </strong>
+        <span v-if="embySyncReceipt.expansion_gate.reasons?.length" class="muted" style="margin-left: 8px;">
+          {{ embySyncReceipt.expansion_gate.reasons.join('；') }}
+        </span>
       </div>
 
       <!-- Emby 分批扩库进度看板（已扫描 / 待发放 / 已入队 / 首次可检索 / 资料完成 / 待补项 / 失败待处理 + 首次入库速率估时） -->

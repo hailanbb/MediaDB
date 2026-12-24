@@ -15,6 +15,8 @@ const pt = computed(() => a.value.pending_season_progress)
 const q = computed(() => props.dashboard.queue)
 const scheduler = computed(() => props.dashboard.scheduler)
 const trend = computed(() => scheduler.value?.recheck_trend)
+const duePressure = computed(() => trend.value?.due_pressure || {})
+const embyGate = computed(() => props.dashboard?.emby_expansion_gate || scheduler.value?.emby_expansion_gate || {})
 const windows = computed(() => trend.value?.windows || [])
 const three = computed(() => windows.value.find((w: any) => w.hours === 3))
 const six = computed(() => windows.value.find((w: any) => w.hours === 6))
@@ -26,12 +28,28 @@ const fresh = computed(() => {
   return age >= -60000 && age <= 20 * 60000 && Math.abs(base - a.value.recheck_works_total) <= Math.max(1, base * .1)
 })
 const hasPaused = computed(() => a.value.paused_gaps_total > 0 || stages.value.unscheduled > 0)
+const dueCongested = computed(() => Boolean(duePressure.value?.due_congested || duePressure.value?.recommended_hide_eta))
+const oldestAllSec = computed(() => Number(scheduler.value?.oldest_overdue_seconds || 0))
+const oldestRecheckSec = computed(() => Number(a.value?.oldest_overdue_recheck_seconds || 0))
+const oldestKindLabel = computed(() => {
+  const k = String(scheduler.value?.oldest_overdue_kind || '')
+  if (k === 'patrol_airing') return '在播追更'
+  if (k === 'patrol_freshness') return '常规保鲜'
+  if (k === 'patrol_recheck') return '待复核'
+  return ''
+})
+const dueDrainText = computed(() => {
+  const r = duePressure.value?.due_drain_rate_per_hour
+  if (r === null || r === undefined || !Number.isFinite(Number(r))) return ''
+  return Number(r) > 0 ? `到期净消化约 ${Number(r).toFixed(1)} 部/小时` : '到期积压增加或持平'
+})
 const eta = computed(() => {
   if (!a.value.recheck_works_total) return '已清空'
   if (!online.value) return '服务离线'
   if (hasPaused.value) return '有暂停或未排期项'
   if (!fresh.value) return trend.value?.as_of ? '等待新巡检' : '等待采样'
   if (trend.value.status === 'stalled') return '存量未持续下降'
+  if (dueCongested.value) return '到期任务等待变长'
   if (trend.value.status !== 'estimated') return '样本不足'
   const hours = windows.value.map((w: any) => w.projected_hours).filter(Number.isFinite)
   if (!hours.length) return '样本不足'
@@ -206,22 +224,35 @@ async function show(which: Kind, next = 1) {
         <div class="line">
           <span v-for="[key, label, color] in stageRows" :key="key"><i class="dot" :style="{ background: color }"></i>{{ label }} <strong>{{ n(stages[key]) }}</strong></span>
         </div>
-        <p><button @click="emit('works', '', '', 'overdue')">按计划已到期 {{ n(a.due_recheck_works) }} 部</button><template v-if="a.due_recheck_works">，最早已等 {{ age(a.oldest_overdue_recheck_seconds) }}</template>。</p>
+        <p>
+          <button type="button" @click="emit('works', '', '', 'overdue')">按当前允许已到期 {{ n(a.due_recheck_works) }} 部</button>
+          <template v-if="a.has_first_due_baseline && a.planned_due_works != null && a.planned_due_works !== a.due_recheck_works">
+            （按原计划已到期 {{ n(a.planned_due_works) }} 部）
+          </template>
+          <template v-if="a.due_recheck_works">，复核最早已等 {{ age(oldestRecheckSec) }}</template>。
+        </p>
+        <p v-if="oldestAllSec > oldestRecheckSec + 300" style="font-size: 12px; color: #64748b;">
+          全库巡检最老逾期 {{ age(oldestAllSec) }}<template v-if="oldestKindLabel">（归属：{{ oldestKindLabel }}）</template>，与待复核口径分开统计。
+        </p>
       </article>
       <article>
-        <h4>全库复核预计还需</h4>
+        <h4>{{ dueCongested || embyGate?.gate === 'hold' ? '资料持续补齐，扩库建议暂缓' : '全库复核预计还需' }}</h4>
         <div class="figure"><b class="eta">{{ eta }}</b></div>
         <template v-if="fresh && (three || six) && a.recheck_works_total">
-          <p v-if="trend.status === 'stalled' && three">
-            近 3 小时总量{{ delta(-three.net_removed) }}{{ three.net_removed ? ' 部' : '' }}<template v-if="six">；近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}</template>。
+          <p v-if="(trend.status === 'stalled' || dueCongested) && three">
+            近 3 小时总量{{ delta(-three.net_removed) }}{{ three.net_removed ? ' 部' : '' }}，到期量{{ delta(three.due_change) }}{{ three.due_change ? ' 部' : '' }}<template v-if="six">；近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}</template>。
           </p>
           <p v-else-if="six">
             近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}。
           </p>
-          <p class="warning" v-if="six && six.due_change > 0">到期积压在增加，建议暂缓大批量导入。</p>
+          <p v-if="dueDrainText" style="font-size: 12px; color: #475569;">{{ dueDrainText }}。</p>
+          <p class="warning" v-if="embyGate?.gate === 'hold' || (six && six.due_change > 0) || dueCongested" role="status" aria-live="polite">
+            <template v-if="embyGate?.reasons?.length">{{ embyGate.reasons[0] }}，</template>待处理量稳定下降后再估算完成时间，建议暂缓大批量新导入。
+          </p>
         </template>
         <p v-if="!a.recheck_works_total">当前没有待复核作品。</p>
         <p v-else-if="hasPaused">部分资料源暂停或作品尚未排期，暂不估算全部完成时间。</p>
+        <p v-else-if="fresh && online && dueCongested">已到期任务等待时间偏长或积压未连续两窗下降，暂不输出参考完成时刻。</p>
         <p v-else-if="fresh && online && trend.status === 'estimated'">按近 {{ windows.filter((w: any) => w.projected_hours).map((w: any) => w.hours).join('、') }} 小时净减少速度推算。新增、限流或长期分歧会延长时间。</p>
         <p v-else-if="fresh && online && trend.status === 'stalled'">近期存在新增或回流导致待复核总量未持续下降，恢复连续净减少后自动恢复估算。</p>
         <p v-else>至少需要连续 6 小时的巡检记录，且待复核量持续下降，才能估算。</p>
@@ -265,7 +296,7 @@ async function show(which: Kind, next = 1) {
     <details>
       <summary>还缺哪些资料 <span>今天有 {{ n(a.net_healing_today?.recovered_works_count) }} 部曾完成复核</span></summary>
       <div class="body">
-        <p>共 {{ n(a.open_gaps_total) }} 个待补项，另有 {{ n(a.paused_gaps_total) }} 个已暂停。一部作品可能缺多项，历史标记也可能与具体来源重叠。</p>
+        <p>共 {{ n(a.open_gaps_total) }} 个待补项，另有 {{ n(a.paused_gaps_total) }} 个已暂停。一部作品可能跨源缺多项（分组间可重叠，不可直接相加等于作品总数）。</p>
         <div class="line">
           <span v-for="(count, key) in a.gaps_by_source" :key="key">{{ sourceNames[String(key)] || key }} <strong>{{ n(count.open) }}</strong></span>
         </div>

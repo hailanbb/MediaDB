@@ -393,13 +393,38 @@ const detailMetricsList = computed<Array<[string, string]>>(() => {
     ['进程触发保护次数', val('cooldown_triggers')],
     ['HTTP 403 / 418', val('http_403_418_count')],
     ['业务风控拦截', val('risk_block_count')],
+    ['单条 400 参数隔离（不熔断）', val('http_400_item_isolated_count')],
+    ['多条 400 操作暂停', val('http_400_op_paused_count')],
     ['HTTP 429 频控', val('http_429_count')],
     ['请求超时', val('timeout_count')],
     ['内部重试次数', val('retries_count')],
     ['重定向跳数', val('redirect_hops_count')],
   ]
+  if (selectedSource.value === 'neodb' && s.op_429_5m && Object.keys(s.op_429_5m).length > 0) {
+    const summary429 = Object.entries(s.op_429_5m)
+      .map(([op, cnt]) => `${op}: ${cnt}`)
+      .join(' · ')
+    rows.push(['近 5 分钟操作 429 分布', summary429])
+  }
   if (selectedSource.value === 'douban') {
+    const ops = s.operation_stats || {}
+    const searchSent = Number(ops.douban_search?.sent || 0)
+    const subjSent = Number(ops.douban_subject?.sent || 0) + Number(ops.douban_web_subject?.sent || 0)
+    const optSent =
+      Number(ops.douban_sub_celebrities?.sent || 0)
+      + Number(ops.douban_sub_desc_html?.sent || 0)
+      + Number(ops.douban_sub_rating?.sent || 0)
+    const totalOps = searchSent + subjSent + optSent
+    const pctStr = (v: number) => (totalOps > 0 ? `${Math.round((v * 1000) / totalOps) / 10}%` : '—')
+    const red = props.dashboard?.douban_reduction || props.dashboard?.efficiency_metrics?.douban_reduction || {}
+    const mfm = props.dashboard?.mediaflow_mapping || props.dashboard?.efficiency_metrics?.mediaflow_mapping || {}
     rows.push(
+      ['请求构成（搜索 / 主体 / 可选）', `${pctStr(searchSent)} / ${pctStr(subjSent)} / ${pctStr(optSent)}`],
+      ['同条目并发单飞合并', fmtUnit(red.singleflight_merged ?? 0, ' 次')],
+      ['子资源确认免抓（演职员/简介/评分）', `${fmtNum(red.subresources_reused_saved ?? 0)} 次 (${fmtNum(red.celebrities_saved ?? 0)}/${fmtNum(red.desc_html_saved ?? 0)}/${fmtNum(red.rating_saved ?? 0)})`],
+      ['子资源预算暂缓 / 实际补发', `${fmtNum(red.subresources_deferred ?? 0)} / ${fmtNum(red.subresources_refetched ?? 0)} 次`],
+      ['MediaFlow 协同映射模式', `${mfm.mode || 'off'}${mfm.degraded ? '（已降级避让）' : ''}`],
+      ['MediaFlow 免搜索命中 / 未命中 / 冲突', `${fmtNum(mfm.search_saved_hits ?? 0)}（观察 ${fmtNum(mfm.observe_would_save_hits ?? 0)}） / ${fmtNum(mfm.miss_count ?? 0)} / ${fmtNum(mfm.conflict_count ?? 0)}`],
       ['移动端通道成功（进程内）', fmtNum(s.channel_stats?.frodo_ok ?? 0)],
       ['网页回退成功（进程内）', fmtNum(s.channel_stats?.web_fallback_ok ?? 0)],
     )

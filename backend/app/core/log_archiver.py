@@ -646,12 +646,25 @@ def write_weekly_diagnostic_summary(
             lpr = safe_summary.get("last_patrol_result") or {}
             q_info = safe_summary.get("queue") or {}
             sh = safe_summary.get("sources_health") or {}
+            proc_id = safe_summary.get("process_identity") or {}
             hist_entry = {
                 "ts_cst": payload["generated_at_cst"],
+                "app_version": proc_id.get("app_version"),
+                "instance_id": proc_id.get("instance_id") or inst_tag,
                 "dispatched": int(lpr.get("dispatched") or 0),
+                "skipped_cooling": int(lpr.get("skipped_cooling") or 0),
                 "oldest_overdue_seconds": int(lpr.get("oldest_overdue_seconds") or 0),
+                "oldest_overdue_kind": lpr.get("oldest_overdue_kind") or "",
+                "recheck_oldest_overdue_seconds": int(
+                    lpr.get("recheck_oldest_overdue_seconds")
+                    if lpr.get("recheck_oldest_overdue_seconds") is not None
+                    else (adj.get("oldest_overdue_recheck_seconds") or 0)
+                ),
                 "recheck_works_total": int(adj.get("recheck_works_total") or 0),
                 "due_recheck_works": int(adj.get("due_recheck_works") or 0),
+                "eligible_now_works": int(adj.get("eligible_now_works") if adj.get("eligible_now_works") is not None else (adj.get("due_recheck_works") or 0)),
+                "planned_due_works": int(adj["planned_due_works"]) if adj.get("has_first_due_baseline") else None,
+                "recheck_due_intersection": adj.get("recheck_due_intersection") or {},
                 "tv_progress": adj.get("tv_progress"),
                 "pending_recheck_seasons": adj.get("pending_recheck_seasons"),
                 "pt_verified_seasons": adj.get("pt_verified_seasons"),
@@ -659,12 +672,14 @@ def write_weekly_diagnostic_summary(
                 "recheck_stages": adj.get("recheck_stages") or {},
                 "db_pending_unique": int(q_info.get("db_pending_unique_works") or 0),
                 "db_claimed": int(q_info.get("db_claimed_items") or 0),
+                "operation_deltas": safe_summary.get("operation_deltas") or {},
                 "sources_5m": {
                     k: {
                         "status": v.get("status"),
                         "sent_5m": int(v.get("sent_5m") or 0),
                         "http_429": int(v.get("http_429_count") or 0),
                         "risk_blocks": int(v.get("risk_block_count") or 0),
+                        "http_400_isolated": int(v.get("http_400_item_isolated_count") or 0),
                         "avg_latency_ms": v.get("avg_latency_ms"),
                         "operation_cooldowns": sorted((v.get("operation_cooldowns") or {}).keys()) if isinstance(v.get("operation_cooldowns"), dict) else [],
                         "rate_per_sec": v.get("rate_per_sec"),

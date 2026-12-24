@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
@@ -182,6 +183,18 @@ class _CircuitState:
     risk_block_count: int = 0
     http_429_count: int = 0
     timeout_count: int = 0
+    http_400_item_isolated_count: int = 0
+    http_400_op_paused_count: int = 0
+    error_class_counts: dict[str, int] = field(default_factory=dict)
+    isolated_item_keys: dict[str, float] = field(default_factory=dict)
+    op_400_distinct_targets: dict[str, dict[str, float]] = field(default_factory=dict)
+    op_429_events: dict[str, deque[float]] = field(default_factory=dict)
+    op_cooldown_seconds_sum: dict[str, float] = field(default_factory=dict)
+    op_timeout_events: dict[str, deque[tuple[float, bool]]] = field(default_factory=dict)
+    op_timeout_degraded: dict[str, bool] = field(default_factory=dict)
+    op_timeout_clean_windows: dict[str, int] = field(default_factory=dict)
+    optional_budget_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    last_shared_sync_epoch: float = 0.0
     last_risk_error: str = ""
     last_risk_at: str | None = None
     channel_stats: dict[str, int] = field(default_factory=dict)
@@ -313,7 +326,12 @@ class SourceRateAndCircuitManager:
         op_key = (operation or "").strip()
         if op_key:
             prev = circuit.operation_cooldowns.get(op_key, 0.0)
+            now_ep = time.time()
             if until_epoch > prev:
+                added_sec = max(0.0, until_epoch - max(now_ep, prev))
+                circuit.op_cooldown_seconds_sum[op_key] = round(
+                    float(circuit.op_cooldown_seconds_sum.get(op_key, 0.0)) + added_sec, 1
+                )
                 circuit.operation_cooldowns[op_key] = until_epoch
         if also_protect_source and until_epoch > circuit.opened_until_epoch:
             circuit.opened_until_epoch = until_epoch
@@ -350,6 +368,163 @@ class SourceRateAndCircuitManager:
 
     def is_source_blocked_or_cooling(self, source: str, *, operation: str = "") -> bool:
         return self.get_source_cooldown_until(source, operation=operation) is not None
+
+    def is_item_isolated(self, source: str, operation: str, target_key: str) -> tuple[bool, datetime | None]:
+        """检查单条 (operation, target_key) 是否因确定性 400 处于隔离期"""
+        tk = (target_key or "").strip()
+        op_key = (operation or "").strip()
+        if not tk or not op_key:
+            return False, None
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        iso_k = f"{op_key}:{tk}"
+        until_ep = circuit.isolated_item_keys.get(iso_k, 0.0)
+        now_ep = time.time()
+        if until_ep > now_ep:
+            return True, datetime.fromtimestamp(until_ep, tz=timezone.utc)
+        if iso_k in circuit.isolated_item_keys:
+            circuit.isolated_item_keys.pop(iso_k, None)
+        return False, None
+
+    def clear_item_isolation(self, source: str, operation: str = "", target_key: str = "") -> None:
+        """内容、绑定或请求模板变化后清除单条 400 隔离以便重新验证"""
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        if not operation and not target_key:
+            circuit.isolated_item_keys.clear()
+            return
+        iso_k = f"{(operation or '').strip()}:{(target_key or '').strip()}"
+        circuit.isolated_item_keys.pop(iso_k, None)
+
+    def _record_op_timeout_sample(self, circuit: _CircuitState, operation: str, *, is_timeout: bool) -> None:
+        if not operation:
+            return
+        now_ep = time.time()
+        dq = circuit.op_timeout_events.setdefault(operation, deque(maxlen=500))
+        dq.append((now_ep, is_timeout))
+        cutoff = now_ep - 900.0
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        total = len(dq)
+        if total >= 30:
+            to_cnt = sum(1 for _, flag in dq if flag)
+            rate = to_cnt / float(total)
+            if rate > 0.15:
+                circuit.op_timeout_degraded[operation] = True
+                circuit.op_timeout_clean_windows[operation] = 0
+            elif circuit.op_timeout_degraded.get(operation) and rate < 0.05:
+                clean_w = int(circuit.op_timeout_clean_windows.get(operation, 0)) + 1
+                circuit.op_timeout_clean_windows[operation] = clean_w
+                if clean_w >= 2:
+                    circuit.op_timeout_degraded[operation] = False
+        elif circuit.op_timeout_degraded.get(operation) and not is_timeout and total >= 2:
+            # 低流量探测连续成功 2 次即可恢复
+            tail_ok = all(not flag for _, flag in list(dq)[-2:])
+            if tail_ok:
+                circuit.op_timeout_degraded[operation] = False
+                circuit.op_timeout_clean_windows[operation] = 0
+
+    def get_operation_timeout_degradation(self, source: str, operation: str) -> dict[str, Any]:
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        now_ep = time.time()
+        dq = circuit.op_timeout_events.get(operation)
+        if dq is None:
+            return {"degraded": False, "samples_15m": 0, "timeout_rate_15m": 0.0}
+        cutoff = now_ep - 900.0
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        total = len(dq)
+        to_cnt = sum(1 for _, flag in dq if flag)
+        rate = round(to_cnt / float(total), 4) if total > 0 else 0.0
+        return {
+            "degraded": bool(circuit.op_timeout_degraded.get(operation, False)),
+            "samples_15m": total,
+            "timeouts_15m": to_cnt,
+            "timeout_rate_15m": rate,
+        }
+
+    def estimate_window_capacity(
+        self,
+        source: str,
+        *,
+        window_seconds: float = 300.0,
+        reserved_requests: int = 0,
+        avg_requests_per_task: float = 1.0,
+    ) -> dict[str, Any]:
+        """按数据源令牌速率与 60%/30%/10% 预算拆分计算窗口可放行容量（核心/在播 60%、一般补缺 30%、可选 10%）"""
+        policy = self._policies.setdefault(source, SourceRuntimePolicy())
+        raw_tokens = max(0.0, float(policy.rate_per_sec) * max(1.0, float(window_seconds)))
+        avail_tokens = max(0.0, raw_tokens - max(0, int(reserved_requests)))
+        eff_req_per_task = max(0.5, float(avg_requests_per_task))
+        return {
+            "source": source,
+            "window_seconds": float(window_seconds),
+            "rate_per_sec": float(policy.rate_per_sec),
+            "raw_tokens": round(raw_tokens, 1),
+            "available_tokens": round(avail_tokens, 1),
+            "budget_core_airing_tokens": round(avail_tokens * 0.60, 1),
+            "budget_normal_gap_tokens": round(avail_tokens * 0.30, 1),
+            "budget_optional_tokens": round(avail_tokens * 0.10, 1),
+            "estimated_tasks_capacity": max(0, int(avail_tokens / eff_req_per_task)),
+        }
+
+    def check_optional_budget(
+        self,
+        source: str,
+        *,
+        window_seconds: float = 300.0,
+        optional_share: float = 0.10,
+        is_aged_guaranteed: bool = False,
+        consume: bool = False,
+    ) -> tuple[bool, int]:
+        """检查可选字段（如演职员/简介/评分分布）在当前窗口是否仍有可消费预算；超龄保底或来源空闲时允许借用"""
+        policy = self._policies.setdefault(source, SourceRuntimePolicy())
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        window = self._windows.setdefault(source, _WindowRing())
+        now_ep = time.time()
+        cutoff = now_ep - max(60.0, float(window_seconds))
+        while circuit.optional_budget_events and circuit.optional_budget_events[0] < cutoff:
+            circuit.optional_budget_events.popleft()
+        used_optional = len(circuit.optional_budget_events)
+        raw_cap = max(1.0, float(policy.rate_per_sec) * max(60.0, float(window_seconds)))
+        base_opt_quota = max(2, int(raw_cap * max(0.05, min(0.5, optional_share))))
+        win_sum = window.summarize()
+        sent_5m = int(win_sum.get("sent_5m") or 0)
+        # 若来源近 5 分钟整体利用率低于 70%，允许可选请求借用空余令牌；超龄项始终保底放行
+        has_surplus = sent_5m < int(raw_cap * 0.70)
+        allowed = bool(is_aged_guaranteed or used_optional < base_opt_quota or has_surplus)
+        if allowed and consume:
+            circuit.optional_budget_events.append(now_ep)
+        rem = max(0, base_opt_quota - used_optional)
+        return allowed, rem
+
+    async def sync_shared_cooldown_batch(
+        self,
+        source: str,
+        operations: Iterable[str] = (),
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """每轮一次性同步整源冷却与一组关键操作级冷却，返回最新截止时间与采样年龄"""
+        ops = [str(op).strip() for op in operations if str(op).strip()]
+        await self.sync_shared_cooldown(source, operation="", force=force)
+        for op in ops:
+            await self.sync_shared_cooldown(source, operation=op, force=force)
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        now_ep = time.time()
+        src_until = self.get_source_cooldown_until(source)
+        op_until_map: dict[str, str] = {}
+        for op in ops:
+            dt = self.get_source_cooldown_until(source, operation=op)
+            if dt is not None:
+                op_until_map[op] = dt.isoformat()
+        age_sec = round(max(0.0, now_ep - circuit.last_shared_sync_epoch), 2) if circuit.last_shared_sync_epoch > 0 else None
+        return {
+            "source": source,
+            "source_cooldown_until": src_until.isoformat() if src_until else None,
+            "operation_cooldowns": op_until_map,
+            "synced_at_epoch": circuit.last_shared_sync_epoch or None,
+            "sample_age_seconds": age_sec,
+            "coordination_degraded": self._coordination_degraded,
+        }
 
     def _schedule_shared_cooldown_publish(
         self,
@@ -435,6 +610,7 @@ class SourceRateAndCircuitManager:
                     op_until = float(op_parts[0])
                     if op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
                         circuit.operation_cooldowns[operation] = op_until
+            circuit.last_shared_sync_epoch = now_epoch
             self._coordination_degraded = False
         except Exception:
             self._coordination_degraded = True
@@ -770,6 +946,7 @@ class SourceRateAndCircuitManager:
             op_st["ok"] += 1
             if latency_ms is not None:
                 op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
+            self._record_op_timeout_sample(circuit, operation, is_timeout=False)
 
         if circuit.status == "open":
             return
@@ -811,6 +988,8 @@ class SourceRateAndCircuitManager:
         operation: str = "",
         retry_after_at: datetime | None = None,
         lease: AcquireLease | None = None,
+        target_key: str = "",
+        error_class: str = "",
     ) -> None:
         if lease is not None:
             source = lease.source
@@ -825,6 +1004,8 @@ class SourceRateAndCircuitManager:
             window.record_complete(latency_ms, ok=False)
 
         safe_err = redact_sensitive_text(str(error or ""))[:300]
+        now_ep = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
         circuit.total_failures += 1
         # 严格分离：http_403_418_count 仅记真实 403/418 状态码；risk_block_count 记业务风控拦截（含 200 跳转校验页）
         if status_code in (403, 418):
@@ -833,6 +1014,11 @@ class SourceRateAndCircuitManager:
             circuit.risk_block_count += 1
         if status_code == 429:
             circuit.http_429_count += 1
+            if operation:
+                dq429 = circuit.op_429_events.setdefault(operation, deque(maxlen=500))
+                dq429.append(now_ep)
+                while dq429 and dq429[0] < now_ep - 300.0:
+                    dq429.popleft()
         if is_timeout:
             circuit.timeout_count += 1
 
@@ -848,9 +1034,82 @@ class SourceRateAndCircuitManager:
                 op_st["http_429"] += 1
             if is_timeout:
                 op_st["timeout"] += 1
+            self._record_op_timeout_sample(circuit, operation, is_timeout=is_timeout)
 
         if retry_after_at is not None and operation:
             self.record_operation_cooldown(source, operation, retry_after_at, reason=safe_err, also_protect_source=False)
+
+        # 确定性单条 400 参数/条目异常精细分类（2.3 节）：
+        # - 单条已标识 target_key 的非风控 400：隔离该 (operation, target_key)，不累加整源连续失败、不触发整源 900s 熔断；
+        # - 同一操作 15 分钟内 >= 3 个独立 target_key 连续返回 400：暂停该操作并告警，不误伤整源其他操作；
+        # - 未识别的 400（无 target_key）、403/418、验证码与风控跳转保留保守整源保护。
+        clean_tk = redact_sensitive_text(str(target_key or "")).strip()[:96]
+        if status_code == 400 and not is_risk_block and not immediate_trip and clean_tk and operation:
+            iso_until = now_ep + 1800.0
+            circuit.isolated_item_keys[f"{operation}:{clean_tk}"] = iso_until
+            if len(circuit.isolated_item_keys) > 2048:
+                # 有界清理最早过期的隔离键
+                expired_ks = [k for k, v in circuit.isolated_item_keys.items() if v <= now_ep]
+                for ek in expired_ks:
+                    circuit.isolated_item_keys.pop(ek, None)
+                while len(circuit.isolated_item_keys) > 2048:
+                    circuit.isolated_item_keys.pop(next(iter(circuit.isolated_item_keys)))
+
+            op_tmap = circuit.op_400_distinct_targets.setdefault(operation, {})
+            for old_tk in [k for k, ts in op_tmap.items() if ts < now_ep - 900.0]:
+                op_tmap.pop(old_tk, None)
+            op_tmap[clean_tk] = now_ep
+            distinct_cnt = len(op_tmap)
+
+            # 若恰逢半开探测遇到单条坏 ID 400，释放探测锁允许下一个正常条目继续探测，不把坏 ID 放大为整源 900s 熔断
+            if circuit.status == "half_open" and lease is not None and lease.is_probe:
+                self.release_probe(source, generation=lease.generation, probe_token=lease.probe_token)
+
+            if distinct_cnt >= 3:
+                eff_cls = "op_400_multi_target"
+                circuit.http_400_op_paused_count += 1
+                circuit.error_class_counts[eff_cls] = int(circuit.error_class_counts.get(eff_cls, 0)) + 1
+                pause_until = datetime.fromtimestamp(now_ep + 300.0, tz=timezone.utc)
+                self.record_operation_cooldown(
+                    source,
+                    operation,
+                    pause_until,
+                    reason=f"多独立条目连续 400 ({distinct_cnt} 个)，已暂停操作 {operation}",
+                    also_protect_source=False,
+                )
+                op_tmap.clear()
+                logger.warning(
+                    "数据源单操作多独立条目连续 400 已暂停该操作: source=%s op=%s error_class=%s distinct_targets=%d policy_version=%d next_allowed_at=%s",
+                    source,
+                    operation,
+                    eff_cls,
+                    distinct_cnt,
+                    self._policy_version,
+                    pause_until.isoformat(),
+                )
+            else:
+                eff_cls = error_class or "item_400_isolated"
+                circuit.http_400_item_isolated_count += 1
+                circuit.error_class_counts[eff_cls] = int(circuit.error_class_counts.get(eff_cls, 0)) + 1
+                circuit.last_error = safe_err
+                logger.warning(
+                    "数据源单条 400 已隔离（未触发整源熔断）: source=%s op=%s target=%s error_class=%s distinct_15m=%d policy_version=%d next_allowed_at=%s",
+                    source,
+                    operation,
+                    clean_tk,
+                    eff_cls,
+                    distinct_cnt,
+                    self._policy_version,
+                    datetime.fromtimestamp(iso_until, tz=timezone.utc).isoformat(),
+                )
+            return
+
+        eff_err_cls = error_class or (
+            "http_403_risk"
+            if (is_risk_block or status_code in (401, 403, 418))
+            else ("http_429" if status_code == 429 else ("timeout" if is_timeout else ("unknown_400" if status_code == 400 else ("upstream_5xx" if (status_code or 0) >= 500 else "other"))))
+        )
+        circuit.error_class_counts[eff_err_cls] = int(circuit.error_class_counts.get(eff_err_cls, 0)) + 1
 
         # 旧代次迟到失败且熔断已打开时不重复增加熔断触发计数
         if generation is not None and generation < circuit.generation and circuit.status == "open":
@@ -859,7 +1118,6 @@ class SourceRateAndCircuitManager:
         prev_429 = circuit.http_429_count
         circuit.consecutive_failures += 1
         circuit.last_error = safe_err
-        now_iso = datetime.now(timezone.utc).isoformat()
         if is_risk_block or status_code in (401, 403, 418, 429):
             circuit.last_risk_error = safe_err
             circuit.last_risk_at = now_iso
@@ -922,6 +1180,8 @@ class SourceRateAndCircuitManager:
         circuit.opened_at = None
         circuit.opened_until_epoch = 0.0
         circuit.operation_cooldowns.clear()
+        circuit.isolated_item_keys.clear()
+        circuit.op_400_distinct_targets.clear()
         circuit.half_open_probe_in_flight = False
         circuit.half_open_probe_started_at = None
         circuit.half_open_probe_token = ""
@@ -959,6 +1219,13 @@ class SourceRateAndCircuitManager:
                 for op, ts in circuit.operation_cooldowns.items()
                 if ts > now_epoch
             }
+            op_429_5m: dict[str, int] = {}
+            for op_k, dq429 in circuit.op_429_events.items():
+                while dq429 and dq429[0] < now_epoch - 300.0:
+                    dq429.popleft()
+                if dq429:
+                    op_429_5m[op_k] = len(dq429)
+            op_timeout_deg = {k: bool(v) for k, v in circuit.op_timeout_degraded.items() if v}
             out[source] = {
                 "status": status,
                 "rate_per_sec": policy.rate_per_sec,
@@ -980,6 +1247,13 @@ class SourceRateAndCircuitManager:
                 "risk_block_count": circuit.risk_block_count,
                 "http_429_count": circuit.http_429_count,
                 "timeout_count": circuit.timeout_count,
+                "http_400_item_isolated_count": circuit.http_400_item_isolated_count,
+                "http_400_op_paused_count": circuit.http_400_op_paused_count,
+                "isolated_items_active": sum(1 for v in circuit.isolated_item_keys.values() if v > now_epoch),
+                "error_class_counts": dict(circuit.error_class_counts),
+                "op_429_5m": op_429_5m,
+                "op_cooldown_seconds_sum": dict(circuit.op_cooldown_seconds_sum),
+                "op_timeout_degraded": op_timeout_deg,
                 "last_risk_error": circuit.last_risk_error,
                 "last_risk_at": circuit.last_risk_at,
                 "channel_stats": dict(circuit.channel_stats),

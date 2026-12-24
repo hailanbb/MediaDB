@@ -105,7 +105,18 @@ function normalizeRuntimeSection(rtCfg: any) {
       search_endpoint: '/api/open/v1/pt/search',
       site_policy: 'mp_default',
       timeout_seconds: 25,
+      mapping_mode: 'off',
+      mapping_endpoint: '/api/open/v1/metadata/cache/lookup',
+      mapping_sample_percent: 5,
+      mapping_allow_movie: false,
+      mapping_timeout_seconds: 5,
     }
+  } else {
+    if (!out.mediaflow.mapping_mode) out.mediaflow.mapping_mode = 'off'
+    if (!out.mediaflow.mapping_endpoint) out.mediaflow.mapping_endpoint = '/api/open/v1/metadata/cache/lookup'
+    if (out.mediaflow.mapping_sample_percent === undefined) out.mediaflow.mapping_sample_percent = 5
+    if (out.mediaflow.mapping_allow_movie === undefined) out.mediaflow.mapping_allow_movie = false
+    if (out.mediaflow.mapping_timeout_seconds === undefined) out.mediaflow.mapping_timeout_seconds = 5
   }
   if (!out.emby) {
     out.emby = {
@@ -139,6 +150,9 @@ function normalizeRuntimeSection(rtCfg: any) {
       targeted_ingest_sample_percent: 100,
       pt_adjudication_mode: 'active',
       queue_fair_wake_enabled: true,
+      douban_subresource_reuse_days: 7,
+      douban_rating_reuse_hours: 24,
+      recheck_stagger_max_minutes: 60,
     }
   } else {
     if (out.scheduler.patrol_batch_limit === undefined) out.scheduler.patrol_batch_limit = 50
@@ -146,6 +160,9 @@ function normalizeRuntimeSection(rtCfg: any) {
     if (out.scheduler.targeted_ingest_sample_percent === undefined) out.scheduler.targeted_ingest_sample_percent = 100
     if (!out.scheduler.pt_adjudication_mode) out.scheduler.pt_adjudication_mode = 'active'
     if (out.scheduler.queue_fair_wake_enabled === undefined) out.scheduler.queue_fair_wake_enabled = true
+    if (out.scheduler.douban_subresource_reuse_days === undefined) out.scheduler.douban_subresource_reuse_days = 7
+    if (out.scheduler.douban_rating_reuse_hours === undefined) out.scheduler.douban_rating_reuse_hours = 24
+    if (out.scheduler.recheck_stagger_max_minutes === undefined) out.scheduler.recheck_stagger_max_minutes = 60
   }
   return out
 }
@@ -796,8 +813,46 @@ onMounted(loadSettings)
             </select>
           </div>
           <div class="field">
-            <label>PT 检索接口路径</label>
-            <input v-model="runtimeCfg.mediaflow.search_endpoint" type="text" placeholder="/api/open/v1/pt/search" />
+            <label for="mf-search-endpoint">PT 检索接口路径</label>
+            <input id="mf-search-endpoint" v-model="runtimeCfg.mediaflow.search_endpoint" type="text" placeholder="/api/open/v1/pt/search" />
+          </div>
+          <div class="field">
+            <label for="mf-mapping-mode">同机只读豆瓣映射协同模式</label>
+            <select id="mf-mapping-mode" v-model="runtimeCfg.mediaflow.mapping_mode" aria-describedby="mf-mapping-help">
+              <option value="off">关闭 (off · 默认，零额外调用)</option>
+              <option value="observe">只读对照统计 (observe · 仅统计命中/冲突，不写回)</option>
+              <option value="active">灰度启用免搜索 (active · 命中核验映射免豆瓣搜索)</option>
+            </select>
+            <span id="mf-mapping-help" class="muted" style="font-size: 11px;">
+              仅读取已核验缓存，未命中绝不触发上游外查；本地人工锁优先，拒绝循环引用，融合结果不作集数第三票。
+            </span>
+          </div>
+          <div class="field">
+            <label for="mf-mapping-endpoint">只读映射批量查询接口</label>
+            <input
+              id="mf-mapping-endpoint"
+              v-model="runtimeCfg.mediaflow.mapping_endpoint"
+              type="text"
+              placeholder="/api/open/v1/metadata/cache/lookup"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            />
+          </div>
+          <div class="field">
+            <label for="mf-mapping-sample">映射协同抽样比例（0~100%）</label>
+            <input id="mf-mapping-sample" v-model.number="runtimeCfg.mediaflow.mapping_sample_percent" type="number" min="0" max="100" />
+          </div>
+          <div class="field">
+            <label for="mf-mapping-timeout">映射查询超时（1~15 秒）</label>
+            <input id="mf-mapping-timeout" v-model.number="runtimeCfg.mediaflow.mapping_timeout_seconds" type="number" min="1" max="15" />
+          </div>
+          <div class="field">
+            <label for="mf-mapping-movie">允许电影启用映射协同</label>
+            <label class="row" style="padding-top: 6px; cursor: pointer;">
+              <input id="mf-mapping-movie" v-model="runtimeCfg.mediaflow.mapping_allow_movie" type="checkbox" />
+              <span>默认仅剧集，勾选后电影同步参与协同验证</span>
+            </label>
           </div>
         </div>
         <button type="button" class="btn btn-primary" :disabled="saving" @click="saveRuntimeSection('mediaflow')">保存 MediaFlow 配置</button>
@@ -850,12 +905,24 @@ onMounted(loadSettings)
           <input v-model.number="runtimeCfg.scheduler.targeted_ingest_sample_percent" type="number" min="0" max="100" />
         </div>
         <div class="field">
-          <label>PT 集数裁决灰度模式</label>
-          <select v-model="runtimeCfg.scheduler.pt_adjudication_mode">
+          <label for="sched-pt-mode">PT 集数裁决灰度模式</label>
+          <select id="sched-pt-mode" v-model="runtimeCfg.scheduler.pt_adjudication_mode">
             <option value="active">正式启用 v2 规范化裁决 (active)</option>
             <option value="shadow">影子比对模式 (shadow · 仅记录新旧差异不改写)</option>
             <option value="legacy">回退旧版规则 (legacy)</option>
           </select>
+        </div>
+        <div class="field">
+          <label for="sched-db-sub-days">豆瓣完结演职员/简介复用周期（1~30 天）</label>
+          <input id="sched-db-sub-days" v-model.number="runtimeCfg.scheduler.douban_subresource_reuse_days" type="number" min="1" max="30" />
+        </div>
+        <div class="field">
+          <label for="sched-db-rating-h">豆瓣评分分布复用周期（1~168 小时）</label>
+          <input id="sched-db-rating-h" v-model.number="runtimeCfg.scheduler.douban_rating_reuse_hours" type="number" min="1" max="168" />
+        </div>
+        <div class="field">
+          <label for="sched-recheck-stagger">常规复核错峰窗口上限（15~120 分钟）</label>
+          <input id="sched-recheck-stagger" v-model.number="runtimeCfg.scheduler.recheck_stagger_max_minutes" type="number" min="15" max="120" />
         </div>
         <div class="field">
           <label>双池公平唤醒与有界游标续取</label>

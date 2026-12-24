@@ -24,9 +24,10 @@ ALLOWED_SOURCES = ("tmdb", "douban", "bangumi", "neodb")
 LEGACY_SCHEMA_VERSION_01 = "20261220_01_p0_changelog_and_job_items"
 LEGACY_SCHEMA_VERSION_02 = "20261220_02_r1_r2_r4_leases_and_heartbeats"
 LEGACY_SCHEMA_VERSION_03 = "20261222_03_v126_gaps_scope_and_usage_batches"
-CURRENT_SCHEMA_VERSION = "20261222_04_v128_evidence_healing_and_emby_staged"
+LEGACY_SCHEMA_VERSION_04 = "20261222_04_v128_evidence_healing_and_emby_staged"
+CURRENT_SCHEMA_VERSION = "20261224_05_v1211_first_due_and_mediaflow_coop"
 CURRENT_SCHEMA_DESCRIPTION = (
-    "向前兼容增量升级：按源验证事实台账(work_verification_facts)、每日原子恢复表(daily_healing_stats/daily_work_recoveries)与 Emby 持久化分批扩库清单"
+    "向前兼容增量升级：works.first_due_at 原始计划到期时刻保真与 MediaFlow 同机只读映射协同配置"
 )
 
 
@@ -94,6 +95,11 @@ def build_default_runtime_config() -> dict[str, Any]:
             "search_endpoint": "/api/open/v1/pt/search",
             "site_policy": "mp_default",
             "timeout_seconds": 25,
+            "mapping_mode": "off",
+            "mapping_endpoint": "/api/open/v1/metadata/cache/lookup",
+            "mapping_sample_percent": 5,
+            "mapping_allow_movie": False,
+            "mapping_timeout_seconds": 5,
         },
         "emby": {
             "enabled": bool(s.emby_url and s.emby_api_key),
@@ -120,6 +126,9 @@ def build_default_runtime_config() -> dict[str, Any]:
             "targeted_ingest_sample_percent": 100,
             "pt_adjudication_mode": "active",
             "queue_fair_wake_enabled": True,
+            "douban_subresource_reuse_days": 7,
+            "douban_rating_reuse_hours": 24,
+            "recheck_stagger_max_minutes": 60,
         },
         "fusion": {
             "short_drama_max_minutes": 20,
@@ -268,6 +277,7 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
             ("sub_category", "VARCHAR(24) NOT NULL DEFAULT '其他'", "VARCHAR(24) NOT NULL DEFAULT '其他'"),
             ("needs_recheck", "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT FALSE"),
             ("adjudication_summary", "TEXT NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+            ("first_due_at", "DATETIME", "TIMESTAMPTZ"),
         ],
         "seasons": [
             ("adjudication_source", "VARCHAR(36) NOT NULL DEFAULT 'single_authority'", "VARCHAR(36) NOT NULL DEFAULT 'single_authority'"),

@@ -222,4 +222,20 @@ assert.ok(
   'ProgressPanel 在存量未持续下降时必须展示近 3 小时与近 6 小时变化明细'
 )
 
+// 15. 验证 v1.2.11 复审升级：到期等待主标题、原计划/可执行双线、400单条隔离与豆瓣减量、Emby健康门槛及MediaFlow只读映射设置
+assert.ok(
+  progressVue.includes('资料持续补齐，扩库建议暂缓') &&
+    progressVue.includes('oldest_overdue_kind') &&
+    progressVue.includes('due_drain_rate_per_hour') &&
+    backlogTrendVue.includes('planned_due_works') &&
+    backlogTrendVue.includes('eligible_now_works') &&
+    sourceHealthVue.includes('http_400_item_isolated_count') &&
+    sourceHealthVue.includes('subresources_reused_saved') &&
+    sourceHealthVue.includes('mediaflow_mapping') &&
+    importVue.includes('expansion_gate') &&
+    settingsVue.includes('mapping_mode') &&
+    settingsVue.includes('douban_subresource_reuse_days'),
+  'v1.2.11 前端总览、积压趋势、四源详情、Emby 门槛与设置页必须完整接线'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

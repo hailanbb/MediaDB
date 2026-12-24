@@ -1200,6 +1200,80 @@ async def build_emby_staged_progress(session: AsyncSession) -> dict[str, Any]:
     }
 
 
+def evaluate_emby_expansion_gate(
+    telemetry: dict[str, Any] | None,
+    recheck_trend: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    评估当前系统是否适合自动放行 Emby 扩库新批次（复审 5.2 节 & 原方案第 6 节门槛）：
+    - 暂缓（hold）：核心源保护、心跳不全、复核最老等待 > 60 分钟，或已到期 > 300 且两窗不降；
+    - 可试放（pilot_ready）：核心源与心跳正常、已到期 ≤ 100、全队列等待 ≤ 100、复核最老逾期 < 20 分钟且连续两段 30m 无恶化；
+    - 观察（caution）：介于两者之间，建议人工确认小批试放。
+    """
+    tele = telemetry or {}
+    sh = tele.get("sources_health") or {}
+    adj = tele.get("adjudication_healing") or {}
+    q = tele.get("queue") or {}
+    missing_roles = list(tele.get("missing_roles") or [])
+    trend = recheck_trend or {}
+    due_pressure = trend.get("due_pressure") or {}
+
+    hold_reasons: list[str] = []
+    if missing_roles:
+        hold_reasons.append(f"关键进程心跳不全 ({','.join(str(r) for r in missing_roles)})")
+    for core_s in ("tmdb", "douban"):
+        s_info = sh.get(core_s) or {}
+        if s_info.get("enabled", True) and str(s_info.get("status") or "closed") in ("open", "half_open"):
+            hold_reasons.append(f"核心源 {core_s} 处于保护/半开状态")
+
+    recheck_oldest_sec = int(adj.get("oldest_overdue_recheck_seconds") or 0)
+    due_works = int(adj.get("due_recheck_works") or 0)
+    db_pending = int(q.get("db_pending_unique_works") or 0)
+    two_30m_rising = bool(due_pressure.get("recent_two_30m_due_rising"))
+
+    if recheck_oldest_sec > 3600:
+        hold_reasons.append(f"复核最老等待约 {recheck_oldest_sec // 60} 分钟（超过 60 分钟门槛）")
+    if due_works > 300 and (two_30m_rising or trend.get("status") == "stalled"):
+        hold_reasons.append(f"已到期 {due_works} 部超过 300 且持续未下降")
+    if bool(due_pressure.get("queue_sudden_drop_cooling")):
+        hold_reasons.append("近期队列突降伴随冷却延后，禁止误判达标")
+
+    if hold_reasons:
+        return {
+            "gate": "hold",
+            "recommended_batch": 0,
+            "reasons": hold_reasons,
+            "due_recheck_works": due_works,
+            "db_pending_unique_works": db_pending,
+            "recheck_oldest_overdue_seconds": recheck_oldest_sec,
+        }
+
+    pilot_ok = (
+        due_works <= 100
+        and db_pending <= 100
+        and recheck_oldest_sec < 1200
+        and not two_30m_rising
+    )
+    if pilot_ok:
+        return {
+            "gate": "pilot_ready",
+            "recommended_batch": 20,
+            "reasons": ["核心源与心跳正常，已到期与队列均 ≤ 100 且复核最老逾期 < 20 分钟，可按 20→50→100 试放"],
+            "due_recheck_works": due_works,
+            "db_pending_unique_works": db_pending,
+            "recheck_oldest_overdue_seconds": recheck_oldest_sec,
+        }
+
+    return {
+        "gate": "caution",
+        "recommended_batch": 20,
+        "reasons": [f"当前已到期 {due_works} 部、全队列 {db_pending} 部、最老复核等待 {recheck_oldest_sec // 60} 分钟，建议先观察"],
+        "due_recheck_works": due_works,
+        "db_pending_unique_works": db_pending,
+        "recheck_oldest_overdue_seconds": recheck_oldest_sec,
+    }
+
+
 async def sync_from_emby_server(
     session: AsyncSession,
     *,
@@ -1210,6 +1284,7 @@ async def sync_from_emby_server(
     batch_limit_override: int | None = None,
     idempotency_key: str = "",
     release_staged_only: bool = False,
+    auto_hold_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     执行从 Emby 服务器拉取导入任务（E.1~E.4 持久化待发清单 + 手动/自动共用限量放行与暂停续传）：
@@ -1396,8 +1471,29 @@ async def sync_from_emby_server(
                     else:
                         eligible_rows.append(s_row)
 
+                # 5.2 节 & 原方案第 6 节统一护栏：
+                # 1) 人工 pause_new_batches 绝对优先，绝不可被自动同步或 batch_limit_override 绕过；
+                # 2) batch_release_limit <= 0 时严禁放出全部候选，改为保护性暂停并保留待发清单；
+                # 3) 自动同步命中健康暂缓门槛 (auto_hold_reasons) 时仅扫描留存清单不放行新批次，且不改动人工暂停状态。
+                hold_list = [str(r) for r in (auto_hold_reasons or []) if str(r).strip()]
+                auto_held = bool(triggered_by == "scheduler" and hold_list)
+                zero_limit_guard = bool(
+                    staged_enabled
+                    and cfg_batch_limit <= 0
+                    and not (batch_limit_override is not None and int(batch_limit_override) > 0)
+                )
+                effective_hold_reason = ""
                 if paused:
-                    # 暂停期间（含回退旧模式时保留暂停状态）绝不放出任何待发余量
+                    effective_hold_reason = "manual_paused"
+                    staged_remaining_count = len(eligible_rows)
+                    target_items = []
+                elif zero_limit_guard:
+                    effective_hold_reason = "batch_release_limit_zero_guard"
+                    staged_remaining_count = len(eligible_rows)
+                    target_items = []
+                    eff_limit_applied = 0
+                elif auto_held:
+                    effective_hold_reason = "health_gate_hold"
                     staged_remaining_count = len(eligible_rows)
                     target_items = []
                 else:
@@ -1405,17 +1501,17 @@ async def sync_from_emby_server(
                         eff_limit_applied = int(batch_limit_override)
                     elif staged_enabled and cfg_batch_limit > 0:
                         eff_limit_applied = cfg_batch_limit
-
-                    if eff_limit_applied is not None:
-                        staged_rows_to_mark = eligible_rows[:eff_limit_applied]
                     else:
-                        staged_rows_to_mark = list(eligible_rows)
+                        eff_limit_applied = 100
+
+                    staged_rows_to_mark = eligible_rows[:eff_limit_applied]
                     staged_remaining_count = max(0, len(eligible_rows) - len(staged_rows_to_mark))
                     target_items = [
                         {"media_type": str(r.media_type), "tmdb_id": int(r.tmdb_id), "title": r.title}
                         for r in staged_rows_to_mark
                     ]
             else:
+                effective_hold_reason = "manual_paused" if paused else ""
                 if paused:
                     target_items = []
                 else:
@@ -1453,17 +1549,25 @@ async def sync_from_emby_server(
             duration_ms = int((time.perf_counter() - t0) * 1000)
             public_summary["staged_remaining_count"] = staged_remaining_count
             public_summary["paused"] = paused
+            public_summary["hold_reason"] = effective_hold_reason
+            public_summary["auto_hold_reasons"] = hold_list if mode == "delta" else []
             public_summary["batch_release_limit"] = eff_limit_applied
             receipt = {
                 "last_run_id": run_id,
                 "idempotency_key": idem_clean,
                 "last_sync_at": now_iso,
                 "last_started_at": started_iso,
-                "last_status": "paused" if (paused and staged_remaining_count > 0) else "ok",
+                "last_status": (
+                    "paused"
+                    if (paused and staged_remaining_count > 0)
+                    else ("held" if effective_hold_reason in ("health_gate_hold", "batch_release_limit_zero_guard") else "ok")
+                ),
                 "last_error": "",
                 "triggered_by": triggered_by,
                 "mode": mode,
                 "paused": paused,
+                "hold_reason": effective_hold_reason,
+                "auto_hold_reasons": hold_list if mode == "delta" else [],
                 "batch_release_limit": eff_limit_applied,
                 "staged_remaining_count": staged_remaining_count,
                 "scope_status": scope_status,
@@ -1503,6 +1607,10 @@ async def sync_from_emby_server(
             noid_cnt = int(scan.get("skipped_no_id_count") or 0)
             if paused:
                 msg = f"Emby 新批次发放当前处于暂停状态：本轮新增入队 0 部（待发清单保留 {staged_remaining_count} 部，已入库 {ex_cnt}、在途 {queued_cnt}、无 ID {noid_cnt}、隔离 {quar_cnt}）"
+            elif effective_hold_reason == "batch_release_limit_zero_guard":
+                msg = f"Emby 单批放行上限为 0 已触发防全量放飞护栏：本轮新增入队 0 部（待发清单保留 {staged_remaining_count} 部，请设置正数单批上限或显式使用暂停按钮）"
+            elif effective_hold_reason == "health_gate_hold":
+                msg = f"Emby 自动扩库触发健康门槛暂缓（{'；'.join(hold_list[:2])}）：仅扫描保留 {staged_remaining_count} 部待发清单，本轮未放行新批次"
             else:
                 parts: list[str] = [f"已存在 {ex_cnt} 部"]
                 if queued_cnt > 0:
@@ -1521,6 +1629,8 @@ async def sync_from_emby_server(
                 "enqueued": 0,
                 "staged_remaining_count": staged_remaining_count,
                 "paused": paused,
+                "hold_reason": effective_hold_reason,
+                "auto_hold_reasons": hold_list if mode == "delta" else [],
                 "batch_release_limit": eff_limit_applied,
                 "mode": mode,
                 "message": msg,

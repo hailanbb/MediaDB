@@ -1,14 +1,42 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+from datetime import datetime, timezone
 import re
 from typing import Any
+import weakref
 
 from bs4 import BeautifulSoup
 
 from app.core.limiter import CircuitOpenError, rate_circuit_manager
 from app.core.text_utils import parse_date_safe, to_simplified
 from app.sources.base import BaseSourceClient, SourceFetchError
+
+# 按事件循环隔离的豆瓣同条目并发单飞合并表（singleflight），防止同 subject_id 并发发出重复网络请求（P1 减量）
+_DOUBAN_INFLIGHT_SUBJECTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, str], asyncio.Future[dict[str, Any]]]
+] = weakref.WeakKeyDictionary()
+
+# 豆瓣请求减量与延期分列统计（严格区分“确认免抓”与“预算暂缓”，绝不混淆）
+_DOUBAN_REDUCTION_STATS: dict[str, int] = {
+    "singleflight_merged": 0,
+    "subresources_reused_saved": 0,
+    "subresources_deferred": 0,
+    "subresources_refetched": 0,
+    "celebrities_saved": 0,
+    "desc_html_saved": 0,
+    "rating_saved": 0,
+}
+
+
+def get_douban_reduction_stats() -> dict[str, int]:
+    return dict(_DOUBAN_REDUCTION_STATS)
+
+
+def reset_douban_reduction_stats() -> None:
+    for k in _DOUBAN_REDUCTION_STATS:
+        _DOUBAN_REDUCTION_STATS[k] = 0
 
 MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48",
@@ -76,9 +104,65 @@ class DoubanClient(BaseSourceClient):
         items = await self.fetch_hot_tv(limit=3)
         return {"ok": True, "operation": "douban_hot_tv", "sample_items": len(items), "exit_mode": self.exit_mode}
 
-    async def fetch_subject(self, douban_id: str, media_type: str = "tv") -> dict[str, Any]:
-        """优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端；触发风控/熔断时严禁切通道继续请求"""
+    async def fetch_subject(
+        self,
+        douban_id: str,
+        media_type: str = "tv",
+        *,
+        reuse_subresources_from: dict[str, Any] | None = None,
+        reusable_sub_targets: set[str] | None = None,
+        optional_budget_allowed: bool = True,
+    ) -> dict[str, Any]:
+        """
+        优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端；触发风控/熔断时严禁切通道继续请求：
+        - 同一事件循环内相同 subject_id 并发请求自动 singleflight 合并；
+        - 传入脱敏 target_key=f"subject:{douban_id}"，单条 400 参数异常隔离该条目绝不误触发整源 900s 熔断；
+        - 支持按字段时效复用已有演职员/简介/评分分布子资源，并严格分列统计“确认免抓”与“暂缓”。
+        """
+        did = str(douban_id or "").strip()
+        reuse_sig = ",".join(sorted(reusable_sub_targets)) if reusable_sub_targets else ""
+        sf_key = (media_type, did, f"{reuse_sig}|opt={int(bool(optional_budget_allowed))}")
+        loop = asyncio.get_running_loop()
+        inflight_map = _DOUBAN_INFLIGHT_SUBJECTS.setdefault(loop, {})
+        existing_fut = inflight_map.get(sf_key)
+        if existing_fut is not None:
+            _DOUBAN_REDUCTION_STATS["singleflight_merged"] += 1
+            shared_res = await asyncio.shield(existing_fut)
+            return copy.deepcopy(shared_res)
+
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        inflight_map[sf_key] = fut
+        try:
+            res = await self._fetch_subject_once(
+                did,
+                media_type=media_type,
+                reuse_subresources_from=reuse_subresources_from,
+                reusable_sub_targets=reusable_sub_targets,
+                optional_budget_allowed=optional_budget_allowed,
+            )
+            if not fut.done():
+                fut.set_result(res)
+            return copy.deepcopy(res)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+                _ = fut.exception()
+            raise
+        finally:
+            if inflight_map.get(sf_key) is fut:
+                inflight_map.pop(sf_key, None)
+
+    async def _fetch_subject_once(
+        self,
+        douban_id: str,
+        media_type: str = "tv",
+        *,
+        reuse_subresources_from: dict[str, Any] | None = None,
+        reusable_sub_targets: set[str] | None = None,
+        optional_budget_allowed: bool = True,
+    ) -> dict[str, Any]:
         last_err: Exception | None = None
+        tk = f"subject:{douban_id}"
         if self.cfg.get("enable_frodo_api", True):
             for kind in (("tv", "movie") if media_type == "tv" else ("movie", "tv")):
                 try:
@@ -88,9 +172,17 @@ class DoubanClient(BaseSourceClient):
                         headers=self._mobile_headers(),
                         retries=1,
                         operation="douban_subject",
+                        target_key=tk,
                     )
                     if isinstance(data, dict) and data.get("id"):
-                        await self._enrich_frodo_subresources(kind, douban_id, data)
+                        await self._enrich_frodo_subresources(
+                            kind,
+                            douban_id,
+                            data,
+                            reuse_from=reuse_subresources_from,
+                            reusable_targets=reusable_sub_targets,
+                            optional_budget_allowed=optional_budget_allowed,
+                        )
                         rate_circuit_manager.record_channel_hit("douban", "frodo_ok")
                         return {"channel": "frodo", "raw": data, "normalized": self.normalize_frodo(data)}
                 except CircuitOpenError:
@@ -98,6 +190,9 @@ class DoubanClient(BaseSourceClient):
                 except SourceFetchError as exc:
                     last_err = exc
                     if exc.is_blocked or exc.status_code in (403, 418, 429):
+                        raise
+                    if exc.status_code == 400 and exc.error_kind == "item_400_isolated":
+                        # 单条参数/ID 400 已隔离，避免继续撞网页端产生多余失败
                         raise
                     if exc.status_code == 404:
                         continue
@@ -108,6 +203,7 @@ class DoubanClient(BaseSourceClient):
                 f"https://movie.douban.com/subject/{douban_id}/",
                 headers=self._web_headers(),
                 operation="douban_web_subject",
+                target_key=tk,
             )
             norm = self.parse_web_html(douban_id, html)
             rate_circuit_manager.record_channel_hit("douban", "web_fallback_ok")
@@ -175,17 +271,21 @@ class DoubanClient(BaseSourceClient):
         data: dict[str, Any],
         *,
         only_targets: list[str] | None = None,
+        reuse_from: dict[str, Any] | None = None,
+        reusable_targets: set[str] | None = None,
+        optional_budget_allowed: bool = True,
     ) -> None:
         """
         纳管限流与熔断的子资源顺序补抓（每次子请求独立取得豆瓣源预算与计数，严禁旁路并发）：
         1. /celebrities —— 完整导演与全部演员明细（含影人 ID、角色中文名与头像）；
         2. /h5/movie/{id}/desc —— 官方「影片信息」结构化表格；
         3. /rating —— 仅当主接口缺失评分分布 stats 时补抓 5星~1星评分分布占比。
-        命中保护（403/418/429/风控/熔断）时立刻停止尚未发出的后续子请求，并记录结构化缺口状态。
+        支持按字段时效复用已有子资源（免发 HTTP 请求）与按可选配额暂缓（分列计数），命中保护立刻中止。
         """
         need_rating = bool((data.get("rating") or {}).get("value")) and not bool((data.get("rating") or {}).get("stats"))
         base = f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}"
         desc_url = f"https://www.douban.com/doubanapp/h5/movie/{douban_id}/desc"
+        tk = f"subject:{douban_id}"
 
         plan: list[tuple[str, str, str]] = [
             ("celebrities", "json", f"{base}/celebrities"),
@@ -197,25 +297,76 @@ class DoubanClient(BaseSourceClient):
             want = set(only_targets)
             plan = [item for item in plan if item[0] in want]
 
+        prev_raw = reuse_from if isinstance(reuse_from, dict) else {}
+        prev_fetched_at = dict(prev_raw.get("_subresource_fetched_at") or {}) if isinstance(prev_raw.get("_subresource_fetched_at"), dict) else {}
+        reusable_set = set(reusable_targets or set())
+        now_iso = datetime.now(timezone.utc).isoformat()
+
         sub_status: dict[str, str] = {}
+        sub_fetched_at: dict[str, str] = dict(prev_fetched_at)
+        sub_reused: list[str] = []
+        sub_deferred: list[str] = []
         sub_missing: list[str] = []
         protection_hit = False
 
-        for idx, (k, mode, target_url) in enumerate(plan):
+        for _idx, (k, mode, target_url) in enumerate(plan):
+            # 1) 字段级时效复用：确认已有有效非空子资源且在复用期内，直接承接免发请求
+            if k in reusable_set and prev_raw:
+                if k == "celebrities" and isinstance(prev_raw.get("_celebrities_detail"), dict) and (
+                    prev_raw["_celebrities_detail"].get("actors") or prev_raw["_celebrities_detail"].get("directors")
+                ):
+                    data["_celebrities_detail"] = copy.deepcopy(prev_raw["_celebrities_detail"])
+                    sub_status[k] = "reused"
+                    sub_reused.append(k)
+                    _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
+                    _DOUBAN_REDUCTION_STATS["celebrities_saved"] += 1
+                    continue
+                if k == "desc_html" and isinstance(prev_raw.get("_desc_map"), dict) and prev_raw["_desc_map"]:
+                    data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
+                    sub_status[k] = "reused"
+                    sub_reused.append(k)
+                    _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
+                    _DOUBAN_REDUCTION_STATS["desc_html_saved"] += 1
+                    continue
+                if k == "rating" and isinstance(prev_raw.get("_rating_detail"), dict) and prev_raw["_rating_detail"].get("stats"):
+                    data["_rating_detail"] = copy.deepcopy(prev_raw["_rating_detail"])
+                    sub_status[k] = "reused"
+                    sub_reused.append(k)
+                    _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
+                    _DOUBAN_REDUCTION_STATS["rating_saved"] += 1
+                    continue
+
+            # 2) 可选配额不足：将非紧急子资源记为暂缓并保留旧值，释放执行槽而不算作“免抓节省”
+            if not optional_budget_allowed and only_targets is None:
+                if k == "celebrities" and isinstance(prev_raw.get("_celebrities_detail"), dict):
+                    data["_celebrities_detail"] = copy.deepcopy(prev_raw["_celebrities_detail"])
+                elif k == "desc_html" and isinstance(prev_raw.get("_desc_map"), dict):
+                    data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
+                elif k == "rating" and isinstance(prev_raw.get("_rating_detail"), dict):
+                    data["_rating_detail"] = copy.deepcopy(prev_raw["_rating_detail"])
+                sub_status[k] = "deferred_budget"
+                sub_deferred.append(k)
+                sub_missing.append(f"{k}:deferred_budget")
+                _DOUBAN_REDUCTION_STATS["subresources_deferred"] += 1
+                continue
+
             if protection_hit:
                 sub_status[k] = "skipped_protected"
                 sub_missing.append(f"{k}:skipped_protected")
                 continue
             try:
+                _DOUBAN_REDUCTION_STATS["subresources_refetched"] += 1
                 if mode == "text":
                     _, _, txt = await self.request_text(
                         target_url,
                         headers=self._mobile_headers(),
                         operation=f"douban_sub_{k}",
+                        target_key=tk,
                     )
                     if "<table" in txt:
                         data["_desc_map"] = self._parse_h5_desc_table(txt)
                     sub_status[k] = "ok"
+                    sub_fetched_at[k] = now_iso
                 else:
                     j = await self.request_json(
                         "GET",
@@ -223,10 +374,12 @@ class DoubanClient(BaseSourceClient):
                         headers=self._mobile_headers(),
                         retries=0,
                         operation=f"douban_sub_{k}",
+                        target_key=tk,
                     )
                     if isinstance(j, dict):
                         data[f"_{k}_detail"] = j
                         sub_status[k] = "ok"
+                        sub_fetched_at[k] = now_iso
                     else:
                         sub_status[k] = "invalid_payload"
                         sub_missing.append(f"{k}:invalid_payload")
@@ -246,6 +399,7 @@ class DoubanClient(BaseSourceClient):
                 elif exc.status_code == 404:
                     # 404 代表该条目上游确实无此子资源（如无评分分布/无描述页），不视为需反复重试的失败
                     sub_status[k] = "not_found"
+                    sub_fetched_at[k] = now_iso
                 else:
                     sub_status[k] = f"error_{exc.status_code or exc.error_kind}"
                     sub_missing.append(f"{k}:{exc.status_code or exc.error_kind}")
@@ -254,6 +408,15 @@ class DoubanClient(BaseSourceClient):
                 sub_missing.append(f"{k}:{type(exc).__name__}")
 
         data["_subresource_status"] = sub_status
+        data["_subresource_fetched_at"] = sub_fetched_at
+        if sub_reused:
+            data["_subresource_reused"] = sub_reused
+        else:
+            data.pop("_subresource_reused", None)
+        if sub_deferred:
+            data["_subresource_deferred"] = sub_deferred
+        else:
+            data.pop("_subresource_deferred", None)
         if sub_missing:
             data["_subresource_gaps"] = sub_missing
         else:

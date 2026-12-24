@@ -569,6 +569,11 @@ async def build_aggregated_runtime_telemetry(
 
         proc_req = int(base.get("total_requests") or 0)
         proc_fail = int(base.get("total_failures") or 0)
+        queued_cnt = int(base.get("queued_count") or 0)
+        admitted_cnt = int(base.get("admitted_count") or 0)
+        sent_cnt = int(base.get("sent_count") or 0)
+        completed_cnt = int(base.get("completed_count") or 0)
+        rejected_cnt = int(base.get("rejected_count") or 0)
         consec_fail = int(base.get("consecutive_failures") or 0)
         cooldown_trig = int(base.get("cooldown_triggers") or 0)
         blocked_skips = int(base.get("blocked_skips") or 0)
@@ -576,6 +581,21 @@ async def build_aggregated_runtime_telemetry(
         risk_blocks = int(base.get("risk_block_count") or 0)
         http_429 = int(base.get("http_429_count") or 0)
         timeout_cnt = int(base.get("timeout_count") or 0)
+        http_400_item_iso = int(base.get("http_400_item_isolated_count") or 0)
+        http_400_op_paused = int(base.get("http_400_op_paused_count") or 0)
+        iso_active = int(base.get("isolated_items_active") or 0)
+        error_class_counts: dict[str, int] = {
+            str(ek): int(ev or 0) for ek, ev in (base.get("error_class_counts") or {}).items()
+        }
+        op_429_5m: dict[str, int] = {
+            str(ok): int(ov or 0) for ok, ov in (base.get("op_429_5m") or {}).items()
+        }
+        op_cooldown_sec_sum: dict[str, float] = {
+            str(ok): float(ov or 0.0) for ok, ov in (base.get("op_cooldown_seconds_sum") or {}).items()
+        }
+        op_timeout_degraded: dict[str, bool] = {
+            str(ok): bool(ov) for ok, ov in (base.get("op_timeout_degraded") or {}).items() if ov
+        }
         redirect_hops = int(base.get("redirect_hops_count") or 0)
         retries_cnt = int(base.get("retries_count") or 0)
         status = str(base.get("status") or "closed")
@@ -631,12 +651,29 @@ async def build_aggregated_runtime_telemetry(
             if is_alive:
                 proc_req += int(r_item.get("total_requests") or 0)
                 proc_fail += int(r_item.get("total_failures") or 0)
+                queued_cnt += int(r_item.get("queued_count") or 0)
+                admitted_cnt += int(r_item.get("admitted_count") or 0)
+                sent_cnt += int(r_item.get("sent_count") or 0)
+                completed_cnt += int(r_item.get("completed_count") or 0)
+                rejected_cnt += int(r_item.get("rejected_count") or 0)
                 cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
                 blocked_skips += int(r_item.get("blocked_skips") or 0)
                 http_403_418 += int(r_item.get("http_403_418_count") or 0)
                 risk_blocks += int(r_item.get("risk_block_count") or 0)
                 http_429 += int(r_item.get("http_429_count") or 0)
                 timeout_cnt += int(r_item.get("timeout_count") or 0)
+                http_400_item_iso += int(r_item.get("http_400_item_isolated_count") or 0)
+                http_400_op_paused += int(r_item.get("http_400_op_paused_count") or 0)
+                iso_active += int(r_item.get("isolated_items_active") or 0)
+                for ek, ev in (r_item.get("error_class_counts") or {}).items():
+                    error_class_counts[str(ek)] = error_class_counts.get(str(ek), 0) + int(ev or 0)
+                for ok, ov in (r_item.get("op_429_5m") or {}).items():
+                    op_429_5m[str(ok)] = op_429_5m.get(str(ok), 0) + int(ov or 0)
+                for ok, ov in (r_item.get("op_cooldown_seconds_sum") or {}).items():
+                    op_cooldown_sec_sum[str(ok)] = round(op_cooldown_sec_sum.get(str(ok), 0.0) + float(ov or 0.0), 1)
+                for ok, ov in (r_item.get("op_timeout_degraded") or {}).items():
+                    if ov:
+                        op_timeout_degraded[str(ok)] = True
                 redirect_hops += int(r_item.get("redirect_hops_count") or 0)
                 retries_cnt += int(r_item.get("retries_count") or 0)
                 coord_degraded = coord_degraded or bool(r_item.get("coordination_degraded"))
@@ -727,6 +764,8 @@ async def build_aggregated_runtime_telemetry(
             if op_ep > now_epoch
         }
 
+        op_sent_sum = sum(int(d.get("sent") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        eff_sent_count = max(sent_cnt, op_sent_sum, proc_req)
         total_req = max(proc_req, all_time_usage.get(src, 0))
         today_req = max(today_usage.get(src, 0), proc_req if all_time_usage.get(src, 0) == 0 else 0)
         avg_lat = round(latency_sum_5m / completed_5m, 1) if completed_5m > 0 else None
@@ -744,6 +783,11 @@ async def build_aggregated_runtime_telemetry(
                 "coordination_degraded": coord_degraded,
                 "reset_pending_roles": sorted(set(reset_unsynced_roles)),
                 "consecutive_failures": consec_fail,
+                "queued_count": queued_cnt,
+                "admitted_count": admitted_cnt,
+                "sent_count": eff_sent_count,
+                "completed_count": completed_cnt,
+                "rejected_count": rejected_cnt,
                 "total_requests": total_req,
                 "today_requests": today_req,
                 "total_failures": proc_fail,
@@ -753,6 +797,13 @@ async def build_aggregated_runtime_telemetry(
                 "risk_block_count": risk_blocks,
                 "http_429_count": http_429,
                 "timeout_count": timeout_cnt,
+                "http_400_item_isolated_count": http_400_item_iso,
+                "http_400_op_paused_count": http_400_op_paused,
+                "isolated_items_active": iso_active,
+                "error_class_counts": error_class_counts,
+                "op_429_5m": op_429_5m,
+                "op_cooldown_seconds_sum": op_cooldown_sec_sum,
+                "op_timeout_degraded": op_timeout_degraded,
                 "redirect_hops_count": redirect_hops,
                 "retries_count": retries_cnt,
                 "last_risk_error": last_risk_err,
@@ -954,6 +1005,12 @@ async def build_aggregated_runtime_telemetry(
     is_backoff_expr = and_(~is_running_expr, ~is_queued_expr, func.coalesce(active_items_agg.c.has_backoff, 0) == 1)
     no_active_item_expr = and_(~is_running_expr, ~is_queued_expr, ~is_backoff_expr)
 
+    is_due_now_expr = and_(Work.next_check_at.is_not(None), Work.next_check_at <= now)
+    planned_due_expr = and_(
+        func.coalesce(Work.first_due_at, Work.next_check_at).is_not(None),
+        func.coalesce(Work.first_due_at, Work.next_check_at) <= now,
+    )
+
     recheck_agg_row = (
         await session.execute(
             select(
@@ -979,11 +1036,20 @@ async def build_aggregated_runtime_telemetry(
                 func.coalesce(
                     func.sum(case((func.coalesce(active_items_agg.c.has_expired_lease, 0) == 1, 1), else_=0)), 0
                 ).label("expired_lease_works"),
-                func.coalesce(
-                    func.sum(case((and_(Work.next_check_at.is_not(None), Work.next_check_at <= now), 1), else_=0)), 0
-                ).label("due_works_total"),
-                func.min(case((and_(Work.next_check_at.is_not(None), Work.next_check_at <= now), Work.next_check_at), else_=None)).label(
+                func.coalesce(func.sum(case((is_due_now_expr, 1), else_=0)), 0).label("due_works_total"),
+                # 4.3 节：按时间已到期 × 运行状态精确交集（保证 due_and_running + due_and_queued + due_and_backoff + due_and_unassigned == due_recheck_works 恒等）
+                func.coalesce(func.sum(case((and_(is_due_now_expr, is_running_expr), 1), else_=0)), 0).label("due_and_running"),
+                func.coalesce(func.sum(case((and_(is_due_now_expr, is_queued_expr), 1), else_=0)), 0).label("due_and_queued"),
+                func.coalesce(func.sum(case((and_(is_due_now_expr, is_backoff_expr), 1), else_=0)), 0).label("due_and_backoff"),
+                func.coalesce(func.sum(case((and_(is_due_now_expr, no_active_item_expr), 1), else_=0)), 0).label("due_and_unassigned"),
+                # 4.2 / 5.3 节：按原始计划时间已到期（first_due_at）与当前允许时间可执行（next_check_at）双维度
+                func.coalesce(func.sum(case((planned_due_expr, 1), else_=0)), 0).label("planned_due_works"),
+                func.coalesce(func.sum(case((Work.first_due_at.is_not(None), 1), else_=0)), 0).label("has_first_due_cnt"),
+                func.min(case((is_due_now_expr, Work.next_check_at), else_=None)).label(
                     "oldest_overdue_dt"
+                ),
+                func.min(case((and_(Work.first_due_at.is_not(None), Work.first_due_at <= now), Work.first_due_at), else_=None)).label(
+                    "planned_oldest_overdue_dt"
                 ),
                 func.min(case((and_(Work.next_check_at.is_not(None), Work.next_check_at > now), Work.next_check_at), else_=None)).label(
                     "next_future_dt"
@@ -1012,10 +1078,21 @@ async def build_aggregated_runtime_telemetry(
     }
     expired_lease_works = int(recheck_agg_row.expired_lease_works or 0)
     due_recheck_works = int(recheck_agg_row.due_works_total or 0)
+    has_first_due_baseline = int(recheck_agg_row.has_first_due_cnt or 0) > 0
+    planned_due_works = int(recheck_agg_row.planned_due_works or 0)
+    recheck_due_intersection = {
+        "running": int(recheck_agg_row.due_and_running or 0),
+        "queued": int(recheck_agg_row.due_and_queued or 0),
+        "backoff": int(recheck_agg_row.due_and_backoff or 0),
+        "unassigned": int(recheck_agg_row.due_and_unassigned or 0),
+    }
 
     oldest_overdue_dt = recheck_agg_row.oldest_overdue_dt
     if oldest_overdue_dt is not None and oldest_overdue_dt.tzinfo is None:
         oldest_overdue_dt = oldest_overdue_dt.replace(tzinfo=timezone.utc)
+    planned_oldest_overdue_dt = recheck_agg_row.planned_oldest_overdue_dt
+    if planned_oldest_overdue_dt is not None and planned_oldest_overdue_dt.tzinfo is None:
+        planned_oldest_overdue_dt = planned_oldest_overdue_dt.replace(tzinfo=timezone.utc)
     next_future_dt = recheck_agg_row.next_future_dt
     if next_future_dt is not None and next_future_dt.tzinfo is None:
         next_future_dt = next_future_dt.replace(tzinfo=timezone.utc)
@@ -1054,6 +1131,7 @@ async def build_aggregated_runtime_telemetry(
         "paused_disabled_source": 0,
         "legacy_unknown": max(0, recheck_works_total - works_with_structured_gaps),
     }
+    reason_gap_items = {k: 0 for k in reason_counts}
     gaps_by_source: dict[str, dict[str, int]] = {}
     open_gap_kinds: dict[str, int] = {}
     open_gaps_total = 0
@@ -1070,28 +1148,38 @@ async def build_aggregated_runtime_telemetry(
             paused_gaps_total += cnt_i
             sb["paused"] += cnt_i
             reason_counts["paused_disabled_source"] += wks_i
+            reason_gap_items["paused_disabled_source"] += cnt_i
             continue
         open_gaps_total += cnt_i
         sb["open"] += cnt_i
         open_gap_kinds[rk_s] = open_gap_kinds.get(rk_s, 0) + cnt_i
         if rk_s == "work_meta":
             reason_counts["source_cooldown_or_error"] += wks_i
+            reason_gap_items["source_cooldown_or_error"] += cnt_i
         elif rk_s == "episode_dispute":
             reason_counts["episode_dispute"] += wks_i
+            reason_gap_items["episode_dispute"] += cnt_i
         elif rk_s in ("mapping", "season"):
             reason_counts["low_confidence_or_season_gap"] += wks_i
+            reason_gap_items["low_confidence_or_season_gap"] += cnt_i
         elif rk_s == "subresources":
             reason_counts["subresource_gap"] += wks_i
+            reason_gap_items["subresource_gap"] += cnt_i
         elif rk_s == "accepted_pending":
             reason_counts["accepted_pending"] += wks_i
+            reason_gap_items["accepted_pending"] += cnt_i
         else:
             reason_counts["legacy_unknown"] += wks_i
+            reason_gap_items["legacy_unknown"] += cnt_i
 
     if reason_counts["episode_dispute"] == 0:
         reason_counts["episode_dispute"] = season_stats.works
 
     oldest_overdue_recheck_sec = (
         max(0, int((now - oldest_overdue_dt).total_seconds())) if oldest_overdue_dt is not None else 0
+    )
+    planned_oldest_overdue_recheck_sec = (
+        max(0, int((now - planned_oldest_overdue_dt).total_seconds())) if planned_oldest_overdue_dt is not None else None
     )
     earliest_recheck_dt = oldest_overdue_dt or next_future_dt
 
@@ -1152,9 +1240,15 @@ async def build_aggregated_runtime_telemetry(
         "unknown_adjudication_seasons": unknown_adjudication_seasons,
         "recheck_works_total": recheck_works_total,
         "due_recheck_works": due_recheck_works,
+        "eligible_now_works": due_recheck_works,
+        "planned_due_works": planned_due_works,
+        "has_first_due_baseline": has_first_due_baseline,
+        "recheck_due_intersection": recheck_due_intersection,
         "recheck_stages": stage_counts,
         "recheck_expired_lease_works": expired_lease_works,
         "recheck_reasons": reason_counts,
+        "recheck_reasons_gap_items": reason_gap_items,
+        "recheck_reasons_meta": {"overlap_allowed": True, "unit": "works_per_source_group"},
         "open_gaps_total": open_gaps_total,
         "paused_gaps_total": paused_gaps_total,
         "gaps_by_source": gaps_by_source,
@@ -1162,6 +1256,7 @@ async def build_aggregated_runtime_telemetry(
         "net_healing_today": net_healing_today,
         "oldest_overdue_recheck_at": oldest_overdue_dt.isoformat() if oldest_overdue_dt else None,
         "oldest_overdue_recheck_seconds": oldest_overdue_recheck_sec,
+        "planned_oldest_overdue_recheck_seconds": planned_oldest_overdue_recheck_sec,
         "next_future_recheck_at": next_future_dt.isoformat() if next_future_dt else None,
         "next_recheck_at": earliest_recheck_dt.isoformat() if earliest_recheck_dt else None,
         "healing_pending": sys_heal_counts.get("pending", 0),
@@ -1191,6 +1286,41 @@ async def build_aggregated_runtime_telemetry(
     q_wake_total = q_enq_proc + q_dedup_proc
     dup_wake_rate_pct = round((q_dedup_proc * 100.0) / q_wake_total, 1) if q_wake_total > 0 else None
 
+    from app.services.emby_sync import evaluate_emby_expansion_gate
+    from app.services.mediaflow_metadata import get_mediaflow_mapping_stats
+    from app.sources.douban import get_douban_reduction_stats
+
+    douban_reduction = dict(get_douban_reduction_stats())
+    remote_db_red = worker_meta.get("douban_reduction_stats") if (worker_meta and worker_hb_alive) else None
+    if isinstance(remote_db_red, dict):
+        for rk, rv in remote_db_red.items():
+            douban_reduction[str(rk)] = int(douban_reduction.get(str(rk), 0)) + int(rv or 0)
+
+    mf_mapping = get_mediaflow_mapping_stats(settings_kv.get("runtime_config") if isinstance(settings_kv.get("runtime_config"), dict) else None)
+    remote_mf_map = worker_meta.get("mediaflow_mapping_stats") if (worker_meta and worker_hb_alive) else None
+    if isinstance(remote_mf_map, dict):
+        for mk in (
+            "lookups_total",
+            "targets_queried",
+            "search_saved_hits",
+            "observe_would_save_hits",
+            "detail_saved_hits",
+            "summary_clue_only",
+            "stale_count",
+            "miss_count",
+            "conflict_count",
+            "rejected_cycle_count",
+            "rejected_mismatch_count",
+            "rejected_lock_count",
+            "unavailable_count",
+        ):
+            mf_mapping[mk] = int(mf_mapping.get(mk, 0)) + int(remote_mf_map.get(mk, 0))
+        if remote_mf_map.get("degraded"):
+            mf_mapping["degraded"] = True
+            mf_mapping["degraded_until"] = remote_mf_map.get("degraded_until") or mf_mapping.get("degraded_until")
+        if remote_mf_map.get("last_error") and not mf_mapping.get("last_error"):
+            mf_mapping["last_error"] = str(remote_mf_map.get("last_error"))
+
     efficiency_metrics = {
         "today_four_sources_requests": today_four_req,
         "today_resolved_gaps": today_resolved_gaps,
@@ -1202,9 +1332,11 @@ async def build_aggregated_runtime_telemetry(
         "bulk_queue_size": int(eff_q.get("bulk_queue_size") or 0),
         "pool_active": dict(eff_q.get("pool_active") or {"fast": 0, "bulk": 0}),
         "recovery_metrics": dict(eff_q.get("recovery_metrics") or {}),
+        "douban_reduction": douban_reduction,
+        "mediaflow_mapping": mf_mapping,
     }
 
-    return {
+    tele_out = {
         "snapshot_generated_at": now.isoformat(),
         "roles_freshness": roles_freshness,
         "missing_roles": missing_roles,
@@ -1216,4 +1348,10 @@ async def build_aggregated_runtime_telemetry(
         "scheduler": eff_sched,
         "adjudication_healing": adjudication_healing,
         "efficiency_metrics": efficiency_metrics,
+        "douban_reduction": douban_reduction,
+        "mediaflow_mapping": mf_mapping,
     }
+    tele_out["emby_expansion_gate"] = evaluate_emby_expansion_gate(
+        tele_out, eff_sched.get("recheck_trend") if isinstance(eff_sched.get("recheck_trend"), dict) else None
+    )
+    return tele_out

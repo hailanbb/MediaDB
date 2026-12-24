@@ -533,6 +533,9 @@ async def get_dashboard(
         "scheduler": telemetry["scheduler"],
         "adjudication_healing": telemetry["adjudication_healing"],
         "efficiency_metrics": telemetry["efficiency_metrics"],
+        "douban_reduction": telemetry.get("douban_reduction") or {},
+        "mediaflow_mapping": telemetry.get("mediaflow_mapping") or {},
+        "emby_expansion_gate": telemetry.get("emby_expansion_gate") or {},
         "weekly_logs": {
             "logs_root": str(settings.logs_dir),
             "current_week": current_cst_week_key(),
@@ -637,6 +640,23 @@ async def dashboard_backlog_history(
         logs_root,
         range_key=range,
     )
+
+
+@router.get("/dashboard/mediaflow-mapping-stats")
+async def dashboard_mediaflow_mapping_stats(
+    sample_limit: int = Query(default=100, ge=0, le=500),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只读输出 MediaFlow 同机映射协同运行统计与库内待豆瓣搜索目标脱敏清单（P1 并行覆盖率基线，零外部调用）。"""
+    from app.services.mediaflow_metadata import build_douban_search_need_summary, get_mediaflow_mapping_stats
+
+    rt = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
+    need_summary = await build_douban_search_need_summary(session, sample_limit=sample_limit)
+    return {
+        "mapping_stats": get_mediaflow_mapping_stats(rt),
+        "search_need_baseline": need_summary,
+    }
 
 
 @router.get("/cluster-health")
@@ -2260,14 +2280,17 @@ async def admin_get_emby_sync_status(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """返回 Emby 最近一次定时同步与手动同步的持久化回执及分批扩库进度/估时"""
+    """返回 Emby 最近一次定时同步与手动同步的持久化回执、分批扩库进度/估时及实时扩库健康门槛评估"""
     auto_state = await get_setting_value(session, "emby_auto_sync_state") or {}
     manual_state = await get_setting_value(session, "emby_last_manual_sync_state") or {}
     staged_progress = await build_emby_staged_progress(session)
+    sched_st = patrol_scheduler.status()
+    gate = sched_st.get("emby_expansion_gate") if isinstance(sched_st.get("emby_expansion_gate"), dict) else {}
     return {
         "auto_sync": auto_state if isinstance(auto_state, dict) else {},
         "manual_sync": manual_state if isinstance(manual_state, dict) else {},
         "staged_progress": staged_progress,
+        "expansion_gate": gate,
     }
 
 
@@ -2535,6 +2558,56 @@ async def admin_update_runtime_settings(
             sched["pt_adjudication_mode"] = pm
         if "queue_fair_wake_enabled" in sched:
             sched["queue_fair_wake_enabled"] = bool(sched["queue_fair_wake_enabled"])
+        if "douban_subresource_reuse_days" in sched:
+            try:
+                rd = int(sched["douban_subresource_reuse_days"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_subresource_reuse_days 必须为整数")
+            if rd < 1 or rd > 30 or isinstance(sched["douban_subresource_reuse_days"], bool):
+                raise HTTPException(status_code=422, detail="douban_subresource_reuse_days 必须在 1~30 天之间")
+            sched["douban_subresource_reuse_days"] = rd
+        if "douban_rating_reuse_hours" in sched:
+            try:
+                rh = int(sched["douban_rating_reuse_hours"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_rating_reuse_hours 必须为整数")
+            if rh < 1 or rh > 168 or isinstance(sched["douban_rating_reuse_hours"], bool):
+                raise HTTPException(status_code=422, detail="douban_rating_reuse_hours 必须在 1~168 小时之间")
+            sched["douban_rating_reuse_hours"] = rh
+        if "recheck_stagger_max_minutes" in sched:
+            try:
+                sm = int(sched["recheck_stagger_max_minutes"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="recheck_stagger_max_minutes 必须为整数")
+            if sm < 15 or sm > 120 or isinstance(sched["recheck_stagger_max_minutes"], bool):
+                raise HTTPException(status_code=422, detail="recheck_stagger_max_minutes 必须在 15~120 分钟之间")
+            sched["recheck_stagger_max_minutes"] = sm
+
+    mf_sec = merged.get("mediaflow")
+    if isinstance(mf_sec, dict):
+        if "mapping_mode" in mf_sec:
+            mm = str(mf_sec["mapping_mode"] or "off").strip().lower()
+            if mm not in ("off", "observe", "active"):
+                raise HTTPException(status_code=422, detail="mediaflow.mapping_mode 必须为 off、observe 或 active")
+            mf_sec["mapping_mode"] = mm
+        if "mapping_sample_percent" in mf_sec:
+            try:
+                msp = int(mf_sec["mapping_sample_percent"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="mediaflow.mapping_sample_percent 必须为 0~100 整数")
+            if msp < 0 or msp > 100 or isinstance(mf_sec["mapping_sample_percent"], bool):
+                raise HTTPException(status_code=422, detail="mediaflow.mapping_sample_percent 必须在 0~100 之间")
+            mf_sec["mapping_sample_percent"] = msp
+        if "mapping_allow_movie" in mf_sec:
+            mf_sec["mapping_allow_movie"] = bool(mf_sec["mapping_allow_movie"])
+        if "mapping_timeout_seconds" in mf_sec:
+            try:
+                mt = int(mf_sec["mapping_timeout_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="mediaflow.mapping_timeout_seconds 必须为整数")
+            if mt < 1 or mt > 15 or isinstance(mf_sec["mapping_timeout_seconds"], bool):
+                raise HTTPException(status_code=422, detail="mediaflow.mapping_timeout_seconds 必须在 1~15 秒之间")
+            mf_sec["mapping_timeout_seconds"] = mt
 
     emby_sec = merged.get("emby")
     if isinstance(emby_sec, dict):

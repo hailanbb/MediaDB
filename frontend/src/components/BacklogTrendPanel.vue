@@ -10,10 +10,15 @@ interface BacklogPoint {
   epoch: number
   recheck_works_total: number
   due_recheck_works: number
+  planned_due_works?: number | null
+  eligible_now_works?: number | null
   db_pending_unique: number | null
   dispatched: number | null
   oldest_overdue_seconds: number | null
+  recheck_oldest_overdue_seconds?: number | null
   pending_recheck_seasons: number | null
+  douban_status?: string | null
+  app_version?: string | null
   gap_before?: boolean
 }
 
@@ -141,6 +146,7 @@ const maxY = computed<number>(() => {
   for (const p of pts) {
     if (p.recheck_works_total > peak) peak = p.recheck_works_total
     if (p.due_recheck_works > peak) peak = p.due_recheck_works
+    if (typeof p.planned_due_works === 'number' && p.planned_due_works > peak) peak = p.planned_due_works
     if (typeof p.db_pending_unique === 'number' && p.db_pending_unique > peak) peak = p.db_pending_unique
   }
   const step = peak <= 10 ? 2 : peak <= 100 ? 10 : peak <= 1000 ? 100 : 500
@@ -185,7 +191,8 @@ function buildLinePath(getter: (p: BacklogPoint) => number | null): string {
 }
 
 const totalPath = computed(() => buildLinePath((p) => p.recheck_works_total))
-const duePath = computed(() => buildLinePath((p) => p.due_recheck_works))
+const duePath = computed(() => buildLinePath((p) => (p.eligible_now_works ?? p.due_recheck_works)))
+const plannedDuePath = computed(() => buildLinePath((p) => (typeof p.planned_due_works === 'number' ? p.planned_due_works : null)))
 const queuePath = computed(() => buildLinePath((p) => p.db_pending_unique))
 
 const yTicks = computed(() => {
@@ -308,19 +315,28 @@ onBeforeUnmount(() => {
 
     <div class="bt-key">
       <span><i style="background: #1d4ed8"></i>待复核总量（部）</span>
-      <span><i style="background: #d97706"></i>按计划已到期（部）</span>
+      <span><i style="background: #d97706"></i>按当前允许可执行（部）</span>
+      <span><i style="background: #7c3aed"></i>按原计划已到期（虚线 · 缺基线标未知）</span>
       <span><i style="background: #059669"></i>全队列等待去重（部）</span>
     </div>
 
     <div v-if="selectedPoint" class="bt-values" aria-live="polite">
       <strong>{{ formatDateTimeCST(selectedPoint.ts_cst) }}</strong>
       <span style="color: #1d4ed8;">待复核总量 <b>{{ fmtNum(selectedPoint.recheck_works_total) }}</b> 部</span>
-      <span style="color: #b45309;">按计划已到期 <b>{{ fmtNum(selectedPoint.due_recheck_works) }}</b> 部</span>
+      <span style="color: #b45309;">当前可执行 <b>{{ fmtNum(selectedPoint.eligible_now_works ?? selectedPoint.due_recheck_works) }}</b> 部</span>
+      <span style="color: #6d28d9;">
+        原计划已到期 <b>{{ typeof selectedPoint.planned_due_works === 'number' ? fmtNum(selectedPoint.planned_due_works) + ' 部' : '未知' }}</b>
+      </span>
       <span style="color: #047857;">全队列等待 <b>{{ fmtNum(selectedPoint.db_pending_unique) }}</b> 部</span>
       <span v-if="selectedPoint.dispatched !== null" class="bt-sub">本轮派发 {{ fmtNum(selectedPoint.dispatched) }} 项</span>
-      <span v-if="selectedPoint.oldest_overdue_seconds !== null" class="bt-sub">
+      <span v-if="selectedPoint.recheck_oldest_overdue_seconds != null" class="bt-sub">
+        复核最老 {{ fmtDuration(selectedPoint.recheck_oldest_overdue_seconds) }}
+      </span>
+      <span v-else-if="selectedPoint.oldest_overdue_seconds !== null" class="bt-sub">
         最早超期 {{ fmtDuration(selectedPoint.oldest_overdue_seconds) }}
       </span>
+      <span v-if="selectedPoint.douban_status === 'open'" class="bt-label" style="color: #b91c1c;">豆瓣保护中</span>
+      <span v-else-if="selectedPoint.douban_status === 'half_open'" class="bt-label" style="color: #b45309;">豆瓣试探中</span>
       <span v-if="selectedPoint.gap_before" class="bt-label">断采恢复点</span>
     </div>
 
@@ -340,6 +356,7 @@ onBeforeUnmount(() => {
         </g>
 
         <path v-if="totalPath" :d="totalPath" stroke="#1d4ed8" fill="none" stroke-width="2.2" stroke-linejoin="round" />
+        <path v-if="plannedDuePath" :d="plannedDuePath" stroke="#7c3aed" fill="none" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" />
         <path v-if="duePath" :d="duePath" stroke="#d97706" fill="none" stroke-width="2" stroke-linejoin="round" />
         <path v-if="queuePath" :d="queuePath" stroke="#059669" fill="none" stroke-width="1.8" stroke-linejoin="round" />
 

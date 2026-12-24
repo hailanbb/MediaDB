@@ -2,6 +2,31 @@
 
 All notable changes to MediaDB are documented in this file.
 
+## [v1.2.11] - 2026-12-24
+
+### Fixed
+- **P0 定向采集抽样越界、冷却结算隔离与队列有界续扫**：
+  - 将固定作品确定性分桶与定向计划决策收口为调度器与 Worker 共用的纯函数（`is_work_in_targeted_sample` / `resolve_targeted_ingest_decision`），严格区分 `auto_patrol` / `user_explicit` / `force_full` / `legacy_unknown`：`active + 0%` 必缩减 0 部，回切 `observe` 自动重审队列中陈旧自动窄范围任务，用户显式窄范围绝不被扩大；
+  - 修复 `merge_claimed_scopes` 在全量巡检混入无 `trigger` 用户定向任务时残留 `patrol_recheck` 的隐患；冷却延后（`deferred_cooling=True`）及零有效验证覆盖时严禁共享结算后到同目标任务，普通部分成功仅按实际验证覆盖范围 `verified_scope` 共享结算；
+  - 修复双池唤醒有界扫描（`_scan_pool_unqueued`）在全量已入本地队列时误报“连续零唤醒”及队尾目标被持续漏扫的问题：精确追踪 `scanned_unique` / `scan_complete` / `last_scanned_cursor` / `confirmed_unqueued`，零命中且未扫完时持续推进游标确保静态集合在有界轮次内覆盖队尾；
+  - 区分豆瓣单条确定性 HTTP 400 参数/条目异常（隔离该 `(operation, target_key)`，绝不误触发整源 900 秒熔断）、多独立条目同一操作连续 400（仅暂停该操作）与 HTTP 403/418 风控（保留保守整源保护和半开单探测）；
+  - 调度器每轮显式批量同步整源与关键操作级冷却（`sync_shared_cooldown_batch`），同时读取作品级与单季级外部绑定并共用 `evaluate_work_gap_readiness`，支持普通复核最多 3 页有界续扫防前 300 全阻塞盲区，积压期限制复核提权进高优池份额；
+  - 修复跨季豆瓣子资源缺口按 `subject_id + season_number + missing_fields` 独立登记与精准销账，杜绝补齐首季时误销第二季子资源缺口；
+  - 新增向前兼容增量列 `works.first_due_at`（Schema `20261224_05_v1211_first_due_and_mediaflow_coop`），冷却延后保留原始计划到期时刻不清零累计等待，历史缺失记录标为未知不倒推；分列统计全库最老逾期（含类别归因）与待复核最老逾期；修复跨进程 `sent_count` 归零与六阶段/按时间到期交集恒等口径。
+- **Emby 扩库安全护栏统一**：修复 `batch_release_limit=0` 可能放出全部候选的隐患（触发防全量放飞护栏零放行），自动/手动/仅释放待发共享事务入口强制校验 `pause_new_batches`（人工暂停不可被覆盖绕过），自动同步命中健康暂缓门槛时仅扫描留存待发清单不放行新批次。
+
+### Added
+- **P1 豆瓣独立请求减量与按源预算分批错峰**：
+  - `DoubanClient` 新增同条目并发单飞合并（`singleflight`）与字段级时效复用：稳定完结非在播作品在演职员/简介默认 7 天、评分分布默认 24 小时内免发子资源请求，严格分列统计「确认免抓」「预算暂缓」「实际补发」，在播、缺口或绑定变化时自动失效；
+  - 冷却延后按最慢受限源令牌速率展开错峰恢复窗口（豆瓣 45 分钟 / NeoDB 20 分钟），常规低优复核支持 0–60 分钟 5 分钟分桶确定性错峰；Bangumi 连续 15 分钟高超时自动降级延后可选角色/人物保留核心主体；NeoDB 记录每 5 分钟操作 429 增量与受限总时长。
+- **P2 MediaFlow 同机只读映射协同与覆盖率基线**：
+  - 新增 `mediaflow_metadata.py` 与只读映射批量查询客户端（`POST /api/open/v1/metadata/cache/lookup`，严格携带 `read_only=true` 与 `no_upstream_fetch=true`，支持 `off` / `observe` / `active` 模式与固定作品抽样及电影独立开关，默认关闭）；
+  - 全量校验 `hit / stale / miss / conflict / unavailable`、影剧分离、季号隔离、同名不同年、本地人工锁优先、循环 `lineage` 拦截、融合结果不作集数裁决第三票及对端离线静默降级；新增管理员只读接口 `GET /api/admin/dashboard/mediaflow-mapping-stats` 输出脱敏待豆瓣搜索覆盖率基线。
+- **总览态势文案、原计划/可执行双线趋势与设置页升级**：
+  - `ProgressPanel` 在到期积压拥堵或命中暂缓门槛时突出「资料持续补齐，扩库建议暂缓 / 到期任务等待变长」主提示，展示到期净消化速度、全库与待复核最老逾期分列；
+  - `BacklogTrendPanel` 新增「按原计划已到期（虚线）」与「按当前允许可执行（实线）」对比曲线及豆瓣保护标注；
+  - `SourceHealthPanel` 展开详情补充单条 400 隔离/多条操作暂停、豆瓣请求构成占比、免抓与暂缓分列及 MediaFlow 协同统计；`ImportDiscoveryTab` 新增实时扩库健康门槛建议条；`SettingsTab` 新增 MediaFlow 同机映射协同与豆瓣复用/错峰配置项。
+
 ## [v1.2.10] - 2026-12-23
 
 ### Fixed
