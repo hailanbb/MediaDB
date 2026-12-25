@@ -17,7 +17,7 @@ from app import APP_VERSION
 from app.core.cache import cache
 from app.core.cluster_state import build_aggregated_runtime_telemetry
 from app.core.config import get_settings
-from app.core.limiter import CircuitOpenError, _WindowRing, rate_circuit_manager
+from app.core.limiter import CircuitOpenError, _CircuitState, _WindowRing, rate_circuit_manager
 from app.core.queue import task_queue
 from app.db.init_db import ALLOWED_SOURCES, build_default_runtime_config, init_database, set_setting_value
 from app.db.models import (
@@ -96,6 +96,7 @@ async def v1212_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     await cache.clear()
     for s in ALLOWED_SOURCES:
         rate_circuit_manager.reset_circuit(s)
+        rate_circuit_manager._circuits[s] = _CircuitState()
         rate_circuit_manager._windows[s] = _WindowRing()
     rate_circuit_manager.configure_search_ramp("douban", duration_seconds=600, interval_seconds=120)
     reset_douban_reduction_stats()
@@ -106,6 +107,7 @@ async def v1212_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     for s in ALLOWED_SOURCES:
         rate_circuit_manager.reset_circuit(s)
+        rate_circuit_manager._circuits[s] = _CircuitState()
         rate_circuit_manager._windows[s] = _WindowRing()
     await close_engine()
     get_settings.cache_clear()
@@ -1201,4 +1203,5 @@ async def test_h9_h10_protection_defer_no_regression_stagger_bound_first_and_map
 
 
 def test_app_version_bumped_to_1_2_12():
-    assert APP_VERSION == "1.2.12"
+    parts = tuple(int(x) for x in APP_VERSION.split(".")[:3])
+    assert parts >= (1, 2, 12)

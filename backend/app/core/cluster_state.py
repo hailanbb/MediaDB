@@ -6,7 +6,7 @@ import time
 from typing import Any
 import uuid
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -592,6 +592,18 @@ async def build_aggregated_runtime_telemetry(
         consec_fail = int(base.get("consecutive_failures") or 0)
         cooldown_trig = int(base.get("cooldown_triggers") or 0)
         blocked_skips = int(base.get("blocked_skips") or 0)
+        search_ramp_deferred = int(base.get("search_ramp_deferred_count") or 0)
+        search_ramp_active = bool(base.get("search_ramp_active"))
+        search_ramp_rem = int(base.get("search_ramp_remaining_seconds") or 0)
+        ramp_mult = float(base.get("ramp_rate_multiplier") or 1.0)
+        op_consecutive_429: dict[str, int] = {
+            str(ok): int(ov or 0) for ok, ov in (base.get("op_consecutive_429") or {}).items() if int(ov or 0) > 0
+        }
+        op_retry_after_sources: dict[str, dict[str, int]] = {
+            str(ok): {str(sk): int(sv or 0) for sk, sv in (ov or {}).items()}
+            for ok, ov in (base.get("op_retry_after_sources") or {}).items()
+            if isinstance(ov, dict)
+        }
         http_403_418 = int(base.get("http_403_418_count") or 0)
         risk_blocks = int(base.get("risk_block_count") or 0)
         http_429 = int(base.get("http_429_count") or 0)
@@ -673,6 +685,20 @@ async def build_aggregated_runtime_telemetry(
                 rejected_cnt += int(r_item.get("rejected_count") or 0)
                 cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
                 blocked_skips += int(r_item.get("blocked_skips") or 0)
+                search_ramp_deferred += int(r_item.get("search_ramp_deferred_count") or 0)
+                if r_item.get("search_ramp_active"):
+                    search_ramp_active = True
+                    search_ramp_rem = max(search_ramp_rem, int(r_item.get("search_ramp_remaining_seconds") or 0))
+                if r_item.get("ramp_rate_multiplier") is not None:
+                    ramp_mult = min(ramp_mult, float(r_item.get("ramp_rate_multiplier") or 1.0))
+                for ok, ov in (r_item.get("op_consecutive_429") or {}).items():
+                    if int(ov or 0) > 0:
+                        op_consecutive_429[str(ok)] = max(op_consecutive_429.get(str(ok), 0), int(ov or 0))
+                for ok, ov in (r_item.get("op_retry_after_sources") or {}).items():
+                    if isinstance(ov, dict):
+                        tgt_ras = op_retry_after_sources.setdefault(str(ok), {})
+                        for sk, sv in ov.items():
+                            tgt_ras[str(sk)] = tgt_ras.get(str(sk), 0) + int(sv or 0)
                 http_403_418 += int(r_item.get("http_403_418_count") or 0)
                 risk_blocks += int(r_item.get("risk_block_count") or 0)
                 http_429 += int(r_item.get("http_429_count") or 0)
@@ -808,6 +834,12 @@ async def build_aggregated_runtime_telemetry(
                 "total_failures": proc_fail,
                 "cooldown_triggers": cooldown_trig,
                 "blocked_skips": blocked_skips,
+                "search_ramp_active": search_ramp_active,
+                "search_ramp_remaining_seconds": search_ramp_rem if search_ramp_active else 0,
+                "search_ramp_deferred_count": search_ramp_deferred,
+                "ramp_rate_multiplier": ramp_mult,
+                "op_consecutive_429": op_consecutive_429,
+                "op_retry_after_sources": op_retry_after_sources,
                 "http_403_418_count": http_403_418,
                 "risk_block_count": risk_blocks,
                 "http_429_count": http_429,
@@ -894,17 +926,78 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
-    # 与资料库一级分类、筛选条件一致。ready 也可能仍有集数分歧。
-    tv = (
+    # 与资料库一级分类、筛选条件一致；同时单 SQL 双算“严格完成”与 v1.2.13 T1“主体可用 (core_ready) / 仅待补充 (optional_only)”（零额外 SQL 预算）
+    has_any_active_gap_expr = exists(
+        select(1).where(
+            WorkRecheckGap.work_id == Work.id,
+            WorkRecheckGap.status.in_(("open", "paused")),
+        )
+    )
+    has_non_optional_gap_expr = exists(
+        select(1).where(
+            WorkRecheckGap.work_id == Work.id,
+            WorkRecheckGap.status.in_(("open", "paused")),
+            WorkRecheckGap.resource_kind != "subresources",
+        )
+    )
+    has_season_dispute_expr = exists(
+        select(1).where(
+            Season.work_id == Work.id,
+            Season.season_number >= 1,
+            ~func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False),
+            Season.adjudication_source.in_(("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")),
+        )
+    )
+    has_core_identity_expr = and_(
+        Work.sync_status == "ready",
+        Work.title.is_not(None),
+        Work.title != "",
+        ~has_non_optional_gap_expr,
+        ~has_season_dispute_expr,
+    )
+    is_strict_complete_expr = and_(Work.sync_status == "ready", Work.needs_recheck.is_(False))
+    is_optional_only_expr = and_(has_core_identity_expr, Work.needs_recheck.is_(True), has_any_active_gap_expr)
+    is_core_ready_expr = and_(has_core_identity_expr, or_(Work.needs_recheck.is_(False), has_any_active_gap_expr))
+
+    cat_rows = (
         await session.execute(
             select(
+                Work.category_group,
                 func.count(Work.id),
-                func.count(case((and_(Work.sync_status == "ready", Work.needs_recheck.is_(False)), 1))),
+                func.count(case((is_strict_complete_expr, 1))),
                 func.count(case((Work.needs_recheck.is_(True), 1))),
-            ).where(Work.category_group == "tv", Work.is_demo.is_(False))
+                func.count(case((is_core_ready_expr, 1))),
+                func.count(case((is_optional_only_expr, 1))),
+            )
+            .where(Work.is_demo.is_(False))
+            .group_by(Work.category_group)
         )
-    ).one()
-    tv_progress = {"total": tv[0], "complete": tv[1], "recheck": tv[2], "other": tv[0] - tv[1] - tv[2]}
+    ).all()
+    work_readiness_dual: dict[str, dict[str, int]] = {
+        c_key: {"total": 0, "complete": 0, "recheck": 0, "other": 0, "core_ready": 0, "optional_only": 0}
+        for c_key in ("tv", "movie", "anime", "all")
+    }
+    for c_grp, c_tot, c_comp, c_rec, c_core, c_opt in cat_rows:
+        ck = str(c_grp or "").strip().lower()
+        row_d = {
+            "total": int(c_tot or 0),
+            "complete": int(c_comp or 0),
+            "recheck": int(c_rec or 0),
+            "other": max(0, int(c_tot or 0) - int(c_comp or 0) - int(c_rec or 0)),
+            "core_ready": int(c_core or 0),
+            "optional_only": int(c_opt or 0),
+        }
+        if ck in work_readiness_dual:
+            work_readiness_dual[ck] = row_d
+        for sum_k in ("total", "complete", "recheck", "other", "core_ready", "optional_only"):
+            work_readiness_dual["all"][sum_k] += row_d[sum_k]
+    tv_dual = work_readiness_dual["tv"]
+    tv_progress = {
+        "total": tv_dual["total"],
+        "complete": tv_dual["complete"],
+        "recheck": tv_dual["recheck"],
+        "other": tv_dual["other"],
+    }
 
     # 先在数据库投影正片季的结论，避免每次刷新传输整库的锁、证据和日期。
     locked = func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False)
@@ -1246,6 +1339,7 @@ async def build_aggregated_runtime_telemetry(
             "resolved_gaps": "gaps",
         },
         "tv_progress": tv_progress,
+        "work_readiness_dual": work_readiness_dual,
         "pending_season_progress": pending_season_progress,
         "dual_consensus_seasons": season_stats.dual,
         "pt_verified_seasons": season_stats.verified,

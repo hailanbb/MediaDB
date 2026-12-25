@@ -194,6 +194,10 @@ class _CircuitState:
     op_timeout_degraded: dict[str, bool] = field(default_factory=dict)
     op_timeout_clean_windows: dict[str, int] = field(default_factory=dict)
     optional_budget_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    aged_optional_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    op_consecutive_429: dict[str, int] = field(default_factory=dict)
+    op_retry_after_sources: dict[str, dict[str, int]] = field(default_factory=dict)
+    op_next_allowed_monotonic: dict[str, float] = field(default_factory=dict)
     last_shared_sync_epoch: float = 0.0
     last_trip_was_risk: bool = False
     recovered_from_403_at_epoch: float = 0.0
@@ -260,6 +264,21 @@ class SourceRateAndCircuitManager:
         self._shared_sync_cache: dict[str, float] = {}
         # v1.2.12 H8：403/418 恢复爬坡节流配置 (duration_sec, search_interval_sec)，只收紧不突破 0.2 req/s 总限速
         self._search_ramp_configs: dict[str, tuple[int, int]] = {"douban": (600, 120)}
+        # v1.2.13 T5：单操作独立最小间隔排期（如 NeoDB 外链查询与 UUID 详情分开节拍）
+        self._op_min_intervals: dict[tuple[str, str], float] = {
+            ("neodb", "neodb_fetch_external"): 2.5,
+        }
+
+    def configure_operation_min_interval(self, source: str, operation: str, min_interval_seconds: float) -> None:
+        key = (str(source).strip(), str(operation).strip())
+        val = max(0.0, min(120.0, float(min_interval_seconds)))
+        if val <= 0:
+            self._op_min_intervals.pop(key, None)
+        else:
+            self._op_min_intervals[key] = val
+
+    def get_operation_min_interval(self, source: str, operation: str) -> float:
+        return float(self._op_min_intervals.get((str(source).strip(), str(operation).strip()), 0.0))
 
     def configure_search_ramp(self, source: str, *, duration_seconds: int = 600, interval_seconds: int = 120) -> None:
         dur = max(0, min(3600, int(duration_seconds)))
@@ -278,6 +297,39 @@ class SourceRateAndCircuitManager:
         if rem <= 0:
             return False, 0.0
         return True, rem
+
+    def get_recovery_ramp_rate_multiplier(self, source: str = "douban", *, now_epoch: float | None = None) -> float:
+        """
+        v1.2.13 T4/H8：403/418 恢复后整源阶梯爬坡倍率（只收紧不放宽）：
+        - 前半窗口（默认前 5 分钟）最多使用允许速率的 25%；
+        - 后半窗口（默认 5~10 分钟）最多使用允许速率的 50%；
+        - 连续健康满窗口后恢复 100% 配置速率。
+        """
+        ramp_active, rem = self.is_search_ramp_up_active(source, now_epoch=now_epoch)
+        if not ramp_active:
+            return 1.0
+        dur, _ = self._search_ramp_configs.get(source, (0, 120))
+        if dur <= 0:
+            return 1.0
+        elapsed = max(0.0, float(dur) - float(rem))
+        if elapsed < (float(dur) * 0.5):
+            return 0.25
+        return 0.50
+
+    def is_search_ramp_throttled(self, source: str = "douban", *, now_epoch: float | None = None) -> tuple[bool, float]:
+        """无副作用检查当前是否处于恢复爬坡期的搜索间隔退避窗口内（供调度器与 Worker 派发/唤醒前共用）"""
+        circuit = self._circuits.get(source)
+        if circuit is None or circuit.status != "closed":
+            return False, 0.0
+        ref_ep = time.time() if now_epoch is None else float(now_epoch)
+        ramp_active, _ = self.is_search_ramp_up_active(source, now_epoch=ref_ep)
+        if not ramp_active or circuit.ramp_last_search_epoch <= 0:
+            return False, 0.0
+        _, ramp_itv = self._search_ramp_configs.get(source, (600, 120))
+        rem_ramp = float(ramp_itv) - (ref_ep - circuit.ramp_last_search_epoch)
+        if rem_ramp <= 0:
+            return False, 0.0
+        return True, rem_ramp
 
     def _schedule_shared_ramp_publish(self, source: str, recovered_at_epoch: float) -> None:
         if recovered_at_epoch <= 0 or not (get_settings().redis_url or "").strip():
@@ -520,26 +572,150 @@ class SourceRateAndCircuitManager:
         is_aged_guaranteed: bool = False,
         consume: bool = False,
     ) -> tuple[bool, int]:
-        """检查可选字段（如演职员/简介/评分分布）在当前窗口是否仍有可消费预算；超龄保底或来源空闲时允许借用"""
+        """
+        检查可选字段（如演职员/简介/评分分布）在当前窗口是否仍有可消费预算（v1.2.13 T4）：
+        - 按实际发出的每个子请求逐项计费，未发送可退回（refund_optional_budget_async）；
+        - 保护后的零流量与恢复爬坡期绝不算作空闲富余（防止恢复瞬间可选请求涌入二次触发 403）；
+        - 超龄保底基于缺口自身等待时间且受单窗口轮转上限约束，避免所有老作品一次性升级；
+        - 跨进程协调降级时保守延后。
+        """
         policy = self._policies.setdefault(source, SourceRuntimePolicy())
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
+        win_sec = max(60.0, float(window_seconds))
         now_ep = time.time()
-        cutoff = now_ep - max(60.0, float(window_seconds))
+        cutoff = now_ep - win_sec
         while circuit.optional_budget_events and circuit.optional_budget_events[0] < cutoff:
             circuit.optional_budget_events.popleft()
+        while circuit.aged_optional_events and circuit.aged_optional_events[0] < cutoff:
+            circuit.aged_optional_events.popleft()
+
         used_optional = len(circuit.optional_budget_events)
-        raw_cap = max(1.0, float(policy.rate_per_sec) * max(60.0, float(window_seconds)))
+        raw_cap = max(1.0, float(policy.rate_per_sec) * win_sec)
         base_opt_quota = max(2, int(raw_cap * max(0.05, min(0.5, optional_share))))
+        aged_cap = max(3, base_opt_quota)
+        rem = max(0, base_opt_quota - used_optional)
+
+        if self._coordination_degraded or circuit.status != "closed":
+            return False, 0
+
         win_sum = window.summarize()
         sent_5m = int(win_sum.get("sent_5m") or 0)
-        # 若来源近 5 分钟整体利用率低于 70%，允许可选请求借用空余令牌；超龄项始终保底放行
-        has_surplus = sent_5m < int(raw_cap * 0.70)
-        allowed = bool(is_aged_guaranteed or used_optional < base_opt_quota or has_surplus)
+        ramp_active, _ = self.is_search_ramp_up_active(source, now_epoch=now_ep)
+        ramp_mult = self.get_recovery_ramp_rate_multiplier(source, now_epoch=now_ep)
+        recently_protected = ramp_active or (
+            circuit.recovered_from_403_at_epoch > 0
+            and (now_ep - circuit.recovered_from_403_at_epoch) < max(win_sec, 600.0)
+        )
+        post_protection_zero = recently_protected or (circuit.cooldown_triggers > 0 and sent_5m == 0)
+        has_surplus = (not post_protection_zero) and (sent_5m < int(raw_cap * 0.70))
+        aged_ok = bool(is_aged_guaranteed and len(circuit.aged_optional_events) < aged_cap)
+
+        if ramp_active:
+            # 恢复爬坡前半段（25% 窗口）集中跑主体核验；后半段（50% 窗口）仅给未超配额的超龄缺口留机会
+            if ramp_mult < 0.5:
+                allowed = False
+            else:
+                allowed = bool(aged_ok and used_optional < base_opt_quota)
+        else:
+            allowed = bool(aged_ok or used_optional < base_opt_quota or has_surplus)
+
         if allowed and consume:
             circuit.optional_budget_events.append(now_ep)
-        rem = max(0, base_opt_quota - used_optional)
+            if is_aged_guaranteed and (ramp_active or (used_optional >= base_opt_quota and not has_surplus)):
+                circuit.aged_optional_events.append(now_ep)
+            rem = max(0, base_opt_quota - len(circuit.optional_budget_events))
         return allowed, rem
+
+    async def check_optional_budget_async(
+        self,
+        source: str,
+        *,
+        window_seconds: float = 300.0,
+        optional_share: float = 0.10,
+        is_aged_guaranteed: bool = False,
+        consume: bool = False,
+    ) -> tuple[bool, int]:
+        """多进程共享可选总额度检查与扣减；Redis 写入异常时保守延后"""
+        allowed, rem = self.check_optional_budget(
+            source,
+            window_seconds=window_seconds,
+            optional_share=optional_share,
+            is_aged_guaranteed=is_aged_guaranteed,
+            consume=False,
+        )
+        if not allowed:
+            return False, rem
+        redis_url = (get_settings().redis_url or "").strip()
+        client = cache._get_redis_client() if redis_url else None
+        if client is not None and consume:
+            win_sec = max(60, int(window_seconds))
+            policy = self._policies.setdefault(source, SourceRuntimePolicy())
+            raw_cap = max(1.0, float(policy.rate_per_sec) * float(win_sec))
+            base_opt_quota = max(2, int(raw_cap * max(0.05, min(0.5, optional_share))))
+            aged_cap = max(3, base_opt_quota)
+            circuit = self._circuits.setdefault(source, _CircuitState())
+            window = self._windows.setdefault(source, _WindowRing())
+            sent_5m = int((window.summarize()).get("sent_5m") or 0)
+            now_ep = time.time()
+            ramp_active, _ = self.is_search_ramp_up_active(source, now_epoch=now_ep)
+            recently_protected = ramp_active or (
+                circuit.recovered_from_403_at_epoch > 0
+                and (now_ep - circuit.recovered_from_403_at_epoch) < max(float(win_sec), 600.0)
+            )
+            post_protection_zero = recently_protected or (circuit.cooldown_triggers > 0 and sent_5m == 0)
+            has_surplus = (not post_protection_zero) and (sent_5m < int(raw_cap * 0.70))
+            max_shared = (
+                base_opt_quota
+                if ramp_active
+                else (
+                    max(base_opt_quota + aged_cap, int(raw_cap * 0.50))
+                    if has_surplus
+                    else (base_opt_quota + (aged_cap if is_aged_guaranteed else 0))
+                )
+            )
+            b_idx = int(now_ep // win_sec)
+            r_key = f"mediadb:opt_budget:{source}:{b_idx}"
+            try:
+                cur_shared = int(await client.incr(r_key))
+                if cur_shared == 1:
+                    await client.expire(r_key, win_sec + 15)
+                if cur_shared > max_shared:
+                    await client.decr(r_key)
+                    return False, 0
+            except Exception:
+                # 多进程写入共享额度失败时保守延后
+                return False, 0
+        if consume:
+            return self.check_optional_budget(
+                source,
+                window_seconds=window_seconds,
+                optional_share=optional_share,
+                is_aged_guaranteed=is_aged_guaranteed,
+                consume=True,
+            )
+        return True, rem
+
+    async def refund_optional_budget_async(self, source: str, *, window_seconds: float = 300.0) -> None:
+        """子请求在实际发送前因熔断/限流排队被拒时退回已预扣的可选额度（未发送不扣实发数）"""
+        circuit = self._circuits.get(source)
+        if circuit is not None:
+            if circuit.optional_budget_events:
+                circuit.optional_budget_events.pop()
+            if circuit.aged_optional_events:
+                circuit.aged_optional_events.pop()
+        redis_url = (get_settings().redis_url or "").strip()
+        client = cache._get_redis_client() if redis_url else None
+        if client is not None:
+            win_sec = max(60, int(window_seconds))
+            b_idx = int(time.time() // win_sec)
+            r_key = f"mediadb:opt_budget:{source}:{b_idx}"
+            try:
+                val = int(await client.decr(r_key))
+                if val < 0:
+                    await client.set(r_key, "0", ex=win_sec)
+            except Exception:
+                pass
 
     async def sync_shared_cooldown_batch(
         self,
@@ -849,11 +1025,22 @@ class SourceRateAndCircuitManager:
         jitter_sec = random.uniform(0.0, policy.jitter_max_sec) if policy.jitter_max_sec > 0 else 0.0
         t_wait_start = time.perf_counter()
         wait_sec = 0.0
+        ramp_mult = self.get_recovery_ramp_rate_multiplier(source)
+        eff_rate = max(0.01, float(policy.rate_per_sec) * ramp_mult)
+        eff_burst = min(float(policy.burst), 1.0) if ramp_mult < 1.0 else float(policy.burst)
+        op_min_itv = self.get_operation_min_interval(source, operation) if operation else 0.0
+
         async with bucket.get_lock():
             now = time.monotonic()
             elapsed = now - bucket.last_refill
-            avail_tokens = min(policy.burst, bucket.tokens + elapsed * policy.rate_per_sec)
-            need_wait = 0.0 if avail_tokens >= 1.0 else (1.0 - avail_tokens) / policy.rate_per_sec
+            avail_tokens = min(eff_burst, bucket.tokens + elapsed * eff_rate)
+            token_need_wait = 0.0 if avail_tokens >= 1.0 else (1.0 - avail_tokens) / eff_rate
+            op_wait = 0.0
+            if operation and op_min_itv > 0:
+                op_next_m = float(circuit.op_next_allowed_monotonic.get(operation, 0.0))
+                if op_next_m > now:
+                    op_wait = op_next_m - now
+            need_wait = max(token_need_wait, op_wait)
             projected_total_wait = need_wait + jitter_sec
             if max_wait_seconds is not None and projected_total_wait > max(0.0, float(max_wait_seconds)):
                 circuit.blocked_skips += 1
@@ -870,10 +1057,14 @@ class SourceRateAndCircuitManager:
             bucket.last_refill = now
             if avail_tokens >= 1.0:
                 bucket.tokens = avail_tokens - 1.0
+                if need_wait > 0:
+                    wait_sec = need_wait
             else:
                 wait_sec = need_wait
                 bucket.tokens = 0.0
-                bucket.last_refill = now + wait_sec
+                bucket.last_refill = now + token_need_wait
+            if operation and op_min_itv > 0:
+                circuit.op_next_allowed_monotonic[operation] = (now + wait_sec) + op_min_itv
 
         wait_sec += jitter_sec
         if wait_sec > 0:
@@ -1016,6 +1207,7 @@ class SourceRateAndCircuitManager:
         if channel:
             circuit.channel_stats[channel] = int(circuit.channel_stats.get(channel, 0)) + 1
         if operation:
+            circuit.op_consecutive_429.pop(operation, None)
             op_st = circuit.operation_stats.setdefault(
                 operation,
                 {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
@@ -1074,6 +1266,7 @@ class SourceRateAndCircuitManager:
         lease: AcquireLease | None = None,
         target_key: str = "",
         error_class: str = "",
+        retry_after_source: str = "",
     ) -> None:
         if lease is not None:
             source = lease.source
@@ -1120,8 +1313,27 @@ class SourceRateAndCircuitManager:
                 op_st["timeout"] += 1
             self._record_op_timeout_sample(circuit, operation, is_timeout=is_timeout)
 
-        if retry_after_at is not None and operation:
-            self.record_operation_cooldown(source, operation, retry_after_at, reason=safe_err, also_protect_source=False)
+        eff_op_retry_after = retry_after_at
+        if status_code == 429 and operation:
+            c429 = int(circuit.op_consecutive_429.get(operation, 0)) + 1
+            circuit.op_consecutive_429[operation] = c429
+            ra_src = str(retry_after_source or ("header" if retry_after_at is not None else "local_fallback"))
+            src_cnt_map = circuit.op_retry_after_sources.setdefault(operation, {})
+            src_cnt_map[ra_src] = int(src_cnt_map.get(ra_src, 0)) + 1
+
+            base_ra_sec = 0.0
+            if retry_after_at is not None:
+                ra_u = retry_after_at.replace(tzinfo=timezone.utc) if retry_after_at.tzinfo is None else retry_after_at.astimezone(timezone.utc)
+                base_ra_sec = max(0.0, (ra_u - datetime.fromtimestamp(now_ep, tz=timezone.utc)).total_seconds())
+            if c429 >= 2:
+                # v1.2.13 T5：连续 429 跨任务指数延长该操作等待，且绝不短于上游 Retry-After
+                escalated_sec = min(300.0, max(base_ra_sec, max(2.0, base_ra_sec) * (2.0 ** min(6, c429 - 1))))
+                eff_op_retry_after = datetime.fromtimestamp(now_ep + escalated_sec, tz=timezone.utc)
+            elif eff_op_retry_after is None:
+                eff_op_retry_after = datetime.fromtimestamp(now_ep + 2.0, tz=timezone.utc)
+
+        if eff_op_retry_after is not None and operation:
+            self.record_operation_cooldown(source, operation, eff_op_retry_after, reason=safe_err, also_protect_source=False)
 
         # 确定性单条 400 参数/条目异常精细分类（2.3 节）：
         # - 单条已标识 target_key 的非风控 400：隔离该 (operation, target_key)，不累加整源连续失败、不触发整源 900s 熔断；
@@ -1199,6 +1411,22 @@ class SourceRateAndCircuitManager:
         if generation is not None and generation < circuit.generation and circuit.status == "open":
             return
 
+        # v1.2.13 T5：NeoDB 外链解析与 UUID 详情两路分开排期，外链 429 仅冷却外链操作自身，绝不连坐封锁已绑定 UUID 详情通道
+        if status_code == 429 and source == "neodb" and operation == "neodb_fetch_external" and not is_risk_block and not immediate_trip:
+            circuit.last_error = safe_err
+            circuit.last_risk_error = safe_err
+            circuit.last_risk_at = now_iso
+            if circuit.op_consecutive_429.get(operation, 0) == 1:
+                logger.warning(
+                    "数据源收到 429 频控（单操作独立排期）: source=%s op=%s retry_after_at=%s ra_source=%s err=%s",
+                    source,
+                    operation,
+                    eff_op_retry_after.isoformat() if eff_op_retry_after else "-",
+                    retry_after_source or "header",
+                    safe_err,
+                )
+            return
+
         prev_429 = circuit.http_429_count
         circuit.consecutive_failures += 1
         circuit.last_error = safe_err
@@ -1270,6 +1498,11 @@ class SourceRateAndCircuitManager:
         circuit.operation_cooldowns.clear()
         circuit.isolated_item_keys.clear()
         circuit.op_400_distinct_targets.clear()
+        circuit.optional_budget_events.clear()
+        circuit.aged_optional_events.clear()
+        circuit.op_consecutive_429.clear()
+        circuit.op_retry_after_sources.clear()
+        circuit.op_next_allowed_monotonic.clear()
         circuit.half_open_probe_in_flight = False
         circuit.half_open_probe_started_at = None
         circuit.half_open_probe_token = ""
@@ -1318,11 +1551,15 @@ class SourceRateAndCircuitManager:
                     op_429_5m[op_k] = len(dq429)
             op_timeout_deg = {k: bool(v) for k, v in circuit.op_timeout_degraded.items() if v}
             ramp_active, ramp_rem = self.is_search_ramp_up_active(source, now_epoch=now_epoch)
+            ramp_mult = self.get_recovery_ramp_rate_multiplier(source, now_epoch=now_epoch)
             out[source] = {
                 "status": status,
                 "search_ramp_active": ramp_active,
                 "search_ramp_remaining_seconds": int(ramp_rem) if ramp_active else 0,
                 "search_ramp_deferred_count": circuit.search_ramp_deferred_count,
+                "ramp_rate_multiplier": ramp_mult,
+                "op_consecutive_429": dict(circuit.op_consecutive_429),
+                "op_retry_after_sources": {k: dict(v) for k, v in circuit.op_retry_after_sources.items()},
                 "rate_per_sec": policy.rate_per_sec,
                 "jitter_max_sec": policy.jitter_max_sec,
                 "cooldown_seconds": policy.cooldown_seconds,

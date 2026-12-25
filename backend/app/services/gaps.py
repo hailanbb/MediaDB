@@ -276,15 +276,21 @@ def evaluate_work_gap_readiness(
     bound_season_sources: set[tuple[int, str]] | None = None,
     cooling_sources: set[str],
     op_cooling_map: dict[tuple[str, str], bool] | None = None,
+    search_ramp_throttled: bool = False,
+    current_title_year_sig: str = "",
     now: datetime,
 ) -> tuple[list[Any], list[Any], dict[str, int]]:
     """
-    调度器与 Worker 共用的“本轮可执行判断”纯函数（4.2 节 + v1.2.12 H5）：
+    调度器与 Worker 共用的“本轮可执行判断”纯函数（4.2 节 + v1.2.12 H5/H10 + v1.2.13 T2）：
     - 同时识别作品级绑定与单季级绑定（避免调度器与 Worker 判断分裂）；
+    - H10/T2 联动：mapping 低置信退避缺口若作品标题/年份已变更或已绑定对应外部链接，立即解除 next_allowed_at 退避允许执行；
     - 按 (source, resource_kind, season_number) 及子资源缺失字段映射真实所需操作集合；
+    - 识别豆瓣恢复爬坡期的搜索间隔退避，避免未绑定作品在搜索节流窗口内批量空跑；
     - 豆瓣子资源支持按可用操作子集派发，仅当全部所需操作均冷却时才拦截。
     """
-    op_cool = op_cooling_map or {}
+    op_cool = dict(op_cooling_map or {})
+    if search_ramp_throttled:
+        op_cool[("douban", "douban_search")] = True
     season_bound = bound_season_sources or set()
     runnable: list[Any] = []
     blocked: list[Any] = []
@@ -295,22 +301,29 @@ def evaluate_work_gap_readiness(
         rk = str(g["resource_kind"] if isinstance(g, dict) else g.resource_kind)
         sn = int(g["season_number"] if isinstance(g, dict) else g.season_number)
         na = g.get("next_allowed_at") if isinstance(g, dict) else g.next_allowed_at
+        ev = (g.get("evidence_json") if isinstance(g, dict) else getattr(g, "evidence_json", None)) or {}
 
         if src in cooling_sources:
             blocked.append(g)
             reasons[f"source_cooling:{src}"] = reasons.get(f"source_cooling:{src}", 0) + 1
             continue
 
-        if na is not None:
+        has_binding = (src in bound_work_sources) or (sn >= 1 and (sn, src) in season_bound) or (
+            sn == -1 and any(bs_src == src for _, bs_src in season_bound)
+        )
+        mapping_backoff_broken = False
+        if rk == "mapping":
+            if has_binding:
+                mapping_backoff_broken = True
+            elif current_title_year_sig and isinstance(ev, dict) and ev.get("title_year_sig") and ev.get("title_year_sig") != current_title_year_sig:
+                mapping_backoff_broken = True
+
+        if na is not None and not mapping_backoff_broken:
             na_utc = na.replace(tzinfo=timezone.utc) if na.tzinfo is None else na.astimezone(timezone.utc)
             if na_utc > now:
                 blocked.append(g)
                 reasons[f"next_allowed:{src}"] = reasons.get(f"next_allowed:{src}", 0) + 1
                 continue
-
-        has_binding = (src in bound_work_sources) or (sn >= 1 and (sn, src) in season_bound) or (
-            sn == -1 and any(bs_src == src for _, bs_src in season_bound)
-        )
         req_ops: list[str] = []
         if src == "douban":
             if rk == "subresources":
@@ -806,6 +819,8 @@ async def reconcile_work_gaps_after_enrich(
     protection_deferred_sources: dict[str, dict[str, Any]] | None = None,
     protection_deferred_seasons: dict[str, dict[int, dict[str, Any]]] | None = None,
     existing_valid_sources: set[str] | None = None,
+    valid_old_subresources_by_season: dict[int, set[str]] | None = None,
+    no_match_cache_reused_sources: set[str] | None = None,
     protection_defer_max_minutes: int = 120,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
@@ -835,8 +850,15 @@ async def reconcile_work_gaps_after_enrich(
         (str(g.source), str(g.resource_kind), int(g.season_number)): g for g in existing_gaps
     }
     valid_srcs_set = set(existing_valid_sources or set())
+    valid_old_sub_map: dict[int, set[str]] = {
+        int(k): {str(x) for x in (v or set())}
+        for k, v in (valid_old_subresources_by_season or {}).items()
+    }
+    no_match_reused_set = {str(s) for s in (no_match_cache_reused_sources or set())}
     prot_deferred_srcs = dict(protection_deferred_sources or {})
     prot_deferred_seasons = dict(protection_deferred_seasons or {})
+    preserved_defer_candidates: list[datetime] = []
+    preserved_subresource_fields: list[str] = []
     had_unresolved_before = bool(prior_needs_recheck) or any(g.status != GAP_STATUS_RESOLVED for g in existing_gaps)
 
     # 确定所有适用源（含已禁用的，用于识别老数据里是否因禁用源无法判定已全部恢复）
@@ -896,7 +918,8 @@ async def reconcile_work_gaps_after_enrich(
             for g in existing_gaps
         )
         if p_src in valid_srcs_set and not has_open_src_gap:
-            # 已有有效绑定与快照且无历史缺口：仅记本轮暂缓，绝不开新缺口、不打回待复核
+            # 已有有效绑定与快照且无历史缺口：仅记本轮暂缓与下次检查时间，绝不开新缺口、不打回待复核（v1.2.12 H9 + v1.2.13 T1）
+            preserved_defer_candidates.append(staggered_na)
             continue
         if ex_work_gap is not None and ex_work_gap.status == GAP_STATUS_OPEN:
             prev_na = ex_work_gap.next_allowed_at
@@ -1155,18 +1178,54 @@ async def reconcile_work_gaps_after_enrich(
     if ext_map.get("douban") and -1 not in db_subj_map:
         db_subj_map[-1] = ext_map["douban"]
 
+    effective_db_sub_by_season: dict[int, list[str]] = {}
     if db_sub_by_season and _is_source_active_for_work(sources_cfg, "douban", is_anime=is_anime):
         ra_at = rate_circuit_manager.get_source_cooldown_until("douban")
         for sub_sn, sub_fields in sorted(db_sub_by_season.items()):
             ex_sub_gap = existing_gap_by_key.get(("douban", "subresources", sub_sn))
+            had_open_sub_gap = ex_sub_gap is not None and ex_sub_gap.status == GAP_STATUS_OPEN
+            valid_old_fields = valid_old_sub_map.get(int(sub_sn), set())
+            filtered_sub_fields: list[str] = []
+            for sf in sub_fields:
+                fld_k = str(sf).split(":", 1)[0].strip()
+                is_prot_or_budget_tag = any(
+                    tag in sf
+                    for tag in (
+                        ":circuit_open",
+                        ":skipped_protected",
+                        ":deferred_budget",
+                        ":blocked_403",
+                        ":blocked_418",
+                        ":blocked_risk",
+                        ":429",
+                    )
+                )
+                # v1.2.13 T1：同一绑定已有未过期的有效旧子资源且此前无开放子资源缺口时，单次保护或预算暂缓不开新缺口，仅记录下次复验时间
+                if is_prot_or_budget_tag and (fld_k in valid_old_fields) and not had_open_sub_gap:
+                    preserved_subresource_fields.append(f"S{sub_sn}:{sf}" if sub_sn >= 1 else sf)
+                else:
+                    filtered_sub_fields.append(sf)
+
+            if not filtered_sub_fields:
+                defer_sub_dt = compute_protection_defer_until(
+                    int(work.tmdb_id or 0) * 10 + max(0, sub_sn),
+                    "douban",
+                    base_until=ra_at,
+                    now=ts,
+                    max_spread_minutes=protection_defer_max_minutes,
+                )
+                preserved_defer_candidates.append(defer_sub_dt)
+                continue
+
+            effective_db_sub_by_season[int(sub_sn)] = filtered_sub_fields
             prev_sub_attempts = int(ex_sub_gap.attempt_count or 0) if ex_sub_gap is not None else 0
-            all_prot_or_budget = bool(sub_fields) and all(
+            all_prot_or_budget = bool(filtered_sub_fields) and all(
                 any(tag in sf for tag in (":circuit_open", ":skipped_protected", ":deferred_budget"))
-                for sf in sub_fields
+                for sf in filtered_sub_fields
             )
             has_empty_or_invalid = any(
                 any(tag in sf for tag in (":empty_payload", ":invalid_payload"))
-                for sf in sub_fields
+                for sf in filtered_sub_fields
             )
             sub_na = ra_at
             if all_prot_or_budget:
@@ -1191,11 +1250,11 @@ async def reconcile_work_gaps_after_enrich(
                 reason="deferred_protection" if all_prot_or_budget else "douban_subresources_incomplete",
                 status=GAP_STATUS_OPEN,
                 next_allowed_at=sub_na,
-                last_error=",".join(sub_fields)[:300],
+                last_error=",".join(filtered_sub_fields)[:300],
                 evidence_json={
                     "subject_id": db_subj_map.get(sub_sn) or ext_map.get("douban", ""),
                     "season_number": sub_sn,
-                    "missing_fields": sub_fields[:20],
+                    "missing_fields": filtered_sub_fields[:20],
                 },
                 bump_attempt=not all_prot_or_budget,
                 now=ts,
@@ -1273,20 +1332,22 @@ async def reconcile_work_gaps_after_enrich(
             if src not in unmatched_candidates:
                 if await resolve_work_gap(session, work_id=work.id, source=src, resource_kind="mapping", season_number=-1, now=ts):
                     resolved_cnt += 1
-            await upsert_verification_fact(
-                session,
-                work_id=work.id,
-                source=src,
-                resource_kind="work_meta",
-                season_number=-1,
-                outcome="no_match_confirmed" if is_no_match else "verified",
-                bound_external_id="" if is_no_match else ext_map.get(src, ""),
-                content_sig=title_year_sig,
-                last_verified_at=ts,
-                valid_until=valid_until_dt,
-                detail="confirmed_no_match" if is_no_match else "verified_ok",
-                now=ts,
-            )
+            # v1.2.13 T4：命中短期无匹配负缓存免搜时保留原有 valid_until 自然到期，防止循环自动续期导致永久不重查
+            if not (is_no_match and src in no_match_reused_set):
+                await upsert_verification_fact(
+                    session,
+                    work_id=work.id,
+                    source=src,
+                    resource_kind="work_meta",
+                    season_number=-1,
+                    outcome="no_match_confirmed" if is_no_match else "verified",
+                    bound_external_id="" if is_no_match else ext_map.get(src, ""),
+                    content_sig=title_year_sig,
+                    last_verified_at=ts,
+                    valid_until=valid_until_dt,
+                    detail="confirmed_no_match" if is_no_match else "verified_ok",
+                    now=ts,
+                )
         if src == "neodb" and not neodb_accepted_pending and _src_evaluated_rkind("neodb", "accepted_pending"):
             if await resolve_work_gap(session, work_id=work.id, source="neodb", resource_kind="accepted_pending", season_number=-1, now=ts):
                 resolved_cnt += 1
@@ -1298,7 +1359,7 @@ async def reconcile_work_gaps_after_enrich(
                 else ({-1} | set(fetched_seasons_ok.get("douban") or set()))
             )
             for ev_sn in sorted(eval_sub_seasons):
-                if ev_sn not in db_sub_by_season:
+                if ev_sn not in effective_db_sub_by_season and not (ev_sn in db_sub_by_season and preserved_subresource_fields):
                     if await resolve_work_gap(
                         session,
                         work_id=work.id,
@@ -1464,6 +1525,7 @@ async def reconcile_work_gaps_after_enrich(
         now=ts,
     )
 
+    preserved_defer_next_at = min(preserved_defer_candidates) if preserved_defer_candidates else None
     return {
         "open_gaps": open_gaps,
         "paused_gaps": paused_gaps,
@@ -1474,6 +1536,8 @@ async def reconcile_work_gaps_after_enrich(
         "resolved_gaps": resolved_cnt,
         "work_recovered": work_recovered,
         "valid_verified_sources": sorted(valid_verified_srcs & applicable_sources),
+        "preserved_defer_next_at": preserved_defer_next_at,
+        "preserved_subresource_fields": preserved_subresource_fields,
     }
 
 

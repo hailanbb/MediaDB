@@ -28,10 +28,31 @@ _NEODB_NEGATIVE_URL_CACHE: OrderedDict[tuple[str, str], float] = OrderedDict()
 _NEODB_NEGATIVE_URL_TTL_SEC = 1800.0
 _NEODB_NEGATIVE_URL_CACHE_MAX = 4096
 
+# v1.2.13 T5：已验证外链反查正缓存（仅缓存含有效 uuid/id 的 200 结果，严禁缓存 202/429/空结果）：(base_url, norm_external_url) -> (expires_monotonic, payload)
+_NEODB_POSITIVE_URL_CACHE: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_NEODB_POSITIVE_URL_TTL_SEC = 21600.0
+_NEODB_POSITIVE_URL_CACHE_MAX = 4096
+
 # 按事件循环隔离的外部 URL 并发单飞合并表（singleflight），防止同一 URL 并发发出多次 /api/catalog/fetch
 _NEODB_INFLIGHT_URL_LOOKUPS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Future[dict[str, Any] | None]]
 ] = weakref.WeakKeyDictionary()
+
+_NEODB_REDUCTION_STATS: dict[str, int] = {
+    "external_singleflight_merged": 0,
+    "external_positive_cache_hits": 0,
+    "external_negative_cache_hits": 0,
+    "uuid_route_cache_hits": 0,
+}
+
+
+def get_neodb_reduction_stats() -> dict[str, int]:
+    return dict(_NEODB_REDUCTION_STATS)
+
+
+def reset_neodb_reduction_stats() -> None:
+    for k in _NEODB_REDUCTION_STATS:
+        _NEODB_REDUCTION_STATS[k] = 0
 
 
 def normalize_neodb_external_url(raw_url: str) -> str:
@@ -40,9 +61,37 @@ def normalize_neodb_external_url(raw_url: str) -> str:
         return ""
     parts = urlsplit(s)
     scheme = (parts.scheme or "https").lower()
+    if scheme == "http":
+        scheme = "https"
     netloc = (parts.netloc or "").lower()
-    path = (parts.path or "").rstrip("/")
+    if netloc == "themoviedb.org":
+        netloc = "www.themoviedb.org"
+    elif netloc == "imdb.com":
+        netloc = "www.imdb.com"
+    path = re.sub(r"/+", "/", (parts.path or "")).rstrip("/")
     return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _cache_positive_external_url(
+    key: tuple[str, str],
+    payload: dict[str, Any],
+    ttl_sec: float = _NEODB_POSITIVE_URL_TTL_SEC,
+) -> None:
+    _NEODB_POSITIVE_URL_CACHE[key] = (time.monotonic() + max(5.0, float(ttl_sec)), copy.deepcopy(payload))
+    _NEODB_POSITIVE_URL_CACHE.move_to_end(key)
+    while len(_NEODB_POSITIVE_URL_CACHE) > _NEODB_POSITIVE_URL_CACHE_MAX:
+        _NEODB_POSITIVE_URL_CACHE.popitem(last=False)
+
+
+def _get_positive_external_url_cached(key: tuple[str, str]) -> dict[str, Any] | None:
+    entry = _NEODB_POSITIVE_URL_CACHE.get(key)
+    if entry is None:
+        return None
+    exp, payload = entry
+    if time.monotonic() >= exp:
+        _NEODB_POSITIVE_URL_CACHE.pop(key, None)
+        return None
+    return copy.deepcopy(payload)
 
 
 def _cache_negative_external_url(key: tuple[str, str], ttl_sec: float = _NEODB_NEGATIVE_URL_TTL_SEC) -> None:
@@ -72,6 +121,8 @@ def _cache_route(key: tuple[str, str, bool, str], resolved_path: str, resource_k
 def clear_neodb_route_cache() -> None:
     _NEODB_ROUTE_CACHE.clear()
     _NEODB_NEGATIVE_URL_CACHE.clear()
+    _NEODB_POSITIVE_URL_CACHE.clear()
+    reset_neodb_reduction_stats()
 
 
 def _infer_resource_kind(raw: dict[str, Any], final_url: str = "", default_media_type: str = "tv") -> str:
@@ -124,13 +175,19 @@ class NeoDBClient(BaseSourceClient):
         if not norm_url:
             return None
         cache_key = (self.base_url, norm_url)
+        pos_cached = _get_positive_external_url_cached(cache_key)
+        if pos_cached is not None:
+            _NEODB_REDUCTION_STATS["external_positive_cache_hits"] += 1
+            return pos_cached
         if _is_negative_external_url_cached(cache_key):
+            _NEODB_REDUCTION_STATS["external_negative_cache_hits"] += 1
             return None
 
         loop = asyncio.get_running_loop()
         inflight_map = _NEODB_INFLIGHT_URL_LOOKUPS.setdefault(loop, {})
         existing_fut = inflight_map.get(cache_key)
         if existing_fut is not None:
+            _NEODB_REDUCTION_STATS["external_singleflight_merged"] += 1
             shared_res = await asyncio.shield(existing_fut)
             return copy.deepcopy(shared_res) if shared_res is not None else None
 
@@ -183,6 +240,8 @@ class NeoDBClient(BaseSourceClient):
                 out = dict(data)
                 out["_neodb_resource_kind"] = _infer_resource_kind(out, res.final_url)
                 out["_neodb_final_path"] = urlsplit(res.final_url).path
+                pos_ttl = float(self.cfg.get("external_url_cache_ttl_seconds") or _NEODB_POSITIVE_URL_TTL_SEC)
+                _cache_positive_external_url(cache_key, out, ttl_sec=pos_ttl)
                 return out
             if data in (None, {}, []):
                 _cache_negative_external_url(cache_key)
@@ -221,6 +280,8 @@ class NeoDBClient(BaseSourceClient):
 
         for idx, path in enumerate(candidate_paths):
             used_cache = cached is not None and idx == 0 and path != default_path
+            if used_cache:
+                _NEODB_REDUCTION_STATS["uuid_route_cache_hits"] += 1
             endpoint = f"{self.base_url}{path}"
             try:
                 res = await self.request_json_with_meta(

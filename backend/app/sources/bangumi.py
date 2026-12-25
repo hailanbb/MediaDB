@@ -1,10 +1,86 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
+import hashlib
+import json
 import re
+import time
 from typing import Any
 
 from app.core.text_utils import contains_japanese_kana, parse_datetime_cst, to_simplified
 from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
+
+# v1.2.13 T6：按 (base_url, subject_id, limit) 缓存已验证的 Bangumi 剧集分页，支持断页续抓与版本变更自动失效
+_BGM_VERIFIED_EPISODE_PAGES: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
+_BGM_EPISODE_CACHE_MAX = 512
+_BGM_EPISODE_CACHE_TTL_SEC = 21600.0
+
+
+def clear_bangumi_episode_page_cache() -> None:
+    _BGM_VERIFIED_EPISODE_PAGES.clear()
+
+
+def compute_bangumi_subject_version_sig(subject: dict[str, Any] | None) -> str:
+    """提取 Bangumi 条目集数相关版本指纹，版本变化后自动废弃旧分页缓存防止跨版本错拼"""
+    if not isinstance(subject, dict) or not subject:
+        return ""
+    core = {
+        "id": subject.get("id"),
+        "eps": subject.get("eps"),
+        "total_episodes": subject.get("total_episodes"),
+        "date": subject.get("date"),
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
+
+
+def validate_bangumi_episodes_integrity(
+    pages_map: dict[int, list[dict[str, Any]]],
+    *,
+    total: int,
+    limit: int,
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """
+    v1.2.13 T6：发布前严格校验总数、页边界与跨页重复集号/集 ID：
+    - 总数为 0 时允许空集表；
+    - 非最后页长度必须严格等于 limit，最后页长度必须等于余数，总条数必须等于 total；
+    - 跨页出现重复 episode id 或同 type 下重复正片 sort/ep 集号时拒绝发布。
+    """
+    if total <= 0:
+        return True, "empty_total", []
+    eff_limit = max(1, int(limit))
+    expected_pages = (int(total) + eff_limit - 1) // eff_limit
+    assembled: list[dict[str, Any]] = []
+    seen_ep_ids: set[int] = set()
+    seen_type_sort: set[tuple[int, str]] = set()
+
+    for p_idx in range(expected_pages):
+        chunk = pages_map.get(p_idx)
+        if not isinstance(chunk, list):
+            return False, f"missing_page_{p_idx}", []
+        expected_len = eff_limit if p_idx < (expected_pages - 1) else (int(total) - p_idx * eff_limit)
+        if len(chunk) != expected_len:
+            return False, f"page_boundary_mismatch_p{p_idx}:{len(chunk)}!={expected_len}", []
+        for ep in chunk:
+            if not isinstance(ep, dict):
+                return False, f"invalid_episode_item_p{p_idx}", []
+            ep_id = ep.get("id")
+            if isinstance(ep_id, int) and ep_id > 0:
+                if ep_id in seen_ep_ids:
+                    return False, f"duplicate_episode_id:{ep_id}", []
+                seen_ep_ids.add(ep_id)
+            ep_type = int(ep.get("type", 0) or 0)
+            sort_v = ep.get("sort") if ep.get("sort") is not None else ep.get("ep")
+            if ep_type == 0 and sort_v is not None and str(sort_v).strip() != "":
+                ts_key = (ep_type, str(sort_v).strip())
+                if ts_key in seen_type_sort and ep_id is None:
+                    return False, f"duplicate_episode_sort:{ts_key[1]}", []
+                seen_type_sort.add(ts_key)
+            assembled.append(ep)
+
+    if len(assembled) != int(total):
+        return False, f"total_count_mismatch:{len(assembled)}!={total}", []
+    return True, "ok", assembled
 
 DURATION_MIN_RE = re.compile(r"(\d+)\s*(?:m|min|分钟|分)", re.IGNORECASE)
 DURATION_HMS_RE = re.compile(r"(\d+):(\d+):(\d+)")
@@ -30,6 +106,10 @@ class BangumiClient(BaseSourceClient):
     """Bangumi 番组计划 (api.bgm.tv) —— 动漫第一权威源（章节正片/SP、中文名、声优 CV）"""
 
     source_name = "bangumi"
+
+    def __init__(self, sources_cfg: dict[str, Any] | None = None, *, timeout: float = 20.0) -> None:
+        super().__init__(sources_cfg, timeout=timeout)
+        self.last_episodes_pagination_meta: dict[str, Any] = {}
 
     @property
     def base_url(self) -> str:
@@ -72,27 +152,192 @@ class BangumiClient(BaseSourceClient):
         limit: int = 100,
         *,
         task_deadline: float | None = None,
+        subject_version_sig: str = "",
+        prior_complete_episodes: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        all_eps: list[dict[str, Any]] = []
-        offset = 0
-        for _ in range(25):  # 最多拉取 2500 集（覆盖海贼王/柯南等超长番）
-            data = await self.request_json(
-                "GET",
-                f"{self.base_url}/v0/episodes",
-                params={"subject_id": subject_id, "limit": limit, "offset": offset},
-                headers=self._headers(),
-                operation="bangumi_episodes",
-                task_deadline=task_deadline,
-            )
-            if not isinstance(data, dict):
-                break
+        """
+        v1.2.13 T6：按条目与数据版本复用已验证分页，断页保留上次完整集表：
+        - 记录页号、总页、耗时、已复用页数与拉取页数至 self.last_episodes_pagination_meta；
+        - 同一 subject_version_sig 下仅补缺失页；若响应 total 或 subject_version_sig 变化，立即废弃旧页从头重抓（绝不跨版本拼接）；
+        - 发布前校验总数、页边界与重复集 ID；断页或校验失败时若有 prior_complete_episodes 则回退保留并标记 incomplete，否则抛出异常。
+        """
+        t0 = time.perf_counter()
+        eff_limit = max(1, int(limit))
+        sid_str = str(subject_id).strip()
+        cache_key = (self.base_url, sid_str, eff_limit)
+        now_m = time.monotonic()
+
+        cached_entry = _BGM_VERIFIED_EPISODE_PAGES.get(cache_key)
+        if cached_entry is not None:
+            if now_m >= float(cached_entry.get("expires_at", 0.0)):
+                _BGM_VERIFIED_EPISODE_PAGES.pop(cache_key, None)
+                cached_entry = None
+            elif subject_version_sig and cached_entry.get("version_sig") and cached_entry.get("version_sig") != subject_version_sig:
+                # 版本变化：严禁拼接旧页
+                _BGM_VERIFIED_EPISODE_PAGES.pop(cache_key, None)
+                cached_entry = None
+
+        pages_map: dict[int, list[dict[str, Any]]] = {}
+        known_total: int | None = None
+        if cached_entry is not None:
+            known_total = int(cached_entry["total"])
+            pages_map = {int(k): copy.deepcopy(v) for k, v in (cached_entry.get("pages") or {}).items()}
+
+        pages_reused = len(pages_map)
+        pages_fetched = 0
+        page_timings_ms: dict[int, float] = {}
+        version_reset_happened = False
+        max_pages = 25  # 最多拉取 2500 集（覆盖海贼王/柯南等超长番）
+
+        def _save_partial_verified_cache() -> None:
+            if known_total is not None and known_total > 0 and pages_map:
+                _BGM_VERIFIED_EPISODE_PAGES[cache_key] = {
+                    "version_sig": subject_version_sig,
+                    "total": int(known_total),
+                    "pages": {int(pk): copy.deepcopy(pv) for pk, pv in pages_map.items()},
+                    "expires_at": time.monotonic() + _BGM_EPISODE_CACHE_TTL_SEC,
+                }
+                _BGM_VERIFIED_EPISODE_PAGES.move_to_end(cache_key)
+                while len(_BGM_VERIFIED_EPISODE_PAGES) > _BGM_EPISODE_CACHE_MAX:
+                    _BGM_VERIFIED_EPISODE_PAGES.popitem(last=False)
+
+        def _fallback_or_raise(err_exc: Exception, *, interrupted_page: int, reason_code: str) -> list[dict[str, Any]]:
+            elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
+            expected_p = ((int(known_total) + eff_limit - 1) // eff_limit) if (known_total and known_total > 0) else None
+            has_prior = isinstance(prior_complete_episodes, list) and len(prior_complete_episodes) > 0
+            self.last_episodes_pagination_meta = {
+                "subject_id": sid_str,
+                "version_sig": subject_version_sig,
+                "complete": False,
+                "used_prior_complete": has_prior,
+                "reason": reason_code,
+                "error": str(err_exc)[:240],
+                "interrupted_at_page": interrupted_page,
+                "pages_total": expected_p,
+                "pages_reused": pages_reused,
+                "pages_fetched": pages_fetched,
+                "verified_pages": sorted(pages_map.keys()),
+                "page_timings_ms": page_timings_ms,
+                "elapsed_ms": elapsed_total,
+            }
+            if has_prior:
+                return copy.deepcopy(prior_complete_episodes)  # type: ignore[arg-type]
+            raise err_exc
+
+        p_idx = 0
+        while p_idx < max_pages:
+            if known_total is not None:
+                expected_pages = (known_total + eff_limit - 1) // eff_limit if known_total > 0 else 0
+                if expected_pages == 0 or p_idx >= expected_pages:
+                    break
+            if p_idx in pages_map:
+                p_idx += 1
+                continue
+
+            offset = p_idx * eff_limit
+            tp0 = time.perf_counter()
+            try:
+                data = await self.request_json(
+                    "GET",
+                    f"{self.base_url}/v0/episodes",
+                    params={"subject_id": subject_id, "limit": eff_limit, "offset": offset},
+                    headers=self._headers(),
+                    operation="bangumi_episodes",
+                    task_deadline=task_deadline,
+                )
+            except (SourceFetchError, CircuitOpenError) as exc:
+                _save_partial_verified_cache()
+                return _fallback_or_raise(exc, interrupted_page=p_idx, reason_code="page_fetch_interrupted")
+
+            page_timings_ms[p_idx] = round((time.perf_counter() - tp0) * 1000.0, 1)
+            pages_fetched += 1
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                _save_partial_verified_cache()
+                bad_exc = SourceFetchError(
+                    self.source_name,
+                    f"Bangumi 分集第 {p_idx} 页结构异常",
+                    operation="bangumi_episodes",
+                    error_kind="invalid_payload",
+                )
+                return _fallback_or_raise(bad_exc, interrupted_page=p_idx, reason_code="invalid_page_payload")
+
             chunk = list(data.get("data") or [])
-            all_eps.extend(chunk)
-            total = int(data.get("total") or 0)
-            offset += len(chunk)
-            if not chunk or offset >= total:
+            raw_total = int(data.get("total") or 0)
+            if raw_total <= 0 and chunk:
+                raw_total = offset + len(chunk)
+
+            # 检测上游总集数变化：废弃旧缓存页，从第 0 页干净重抓一次，绝不新旧拼接
+            if known_total is not None and raw_total != known_total:
+                _BGM_VERIFIED_EPISODE_PAGES.pop(cache_key, None)
+                pages_map.clear()
+                pages_reused = 0
+                known_total = raw_total
+                if p_idx > 0 and not version_reset_happened:
+                    version_reset_happened = True
+                    p_idx = 0
+                    continue
+            else:
+                known_total = raw_total
+
+            if known_total == 0:
+                pages_map.clear()
                 break
-        return all_eps
+
+            expected_pages = (known_total + eff_limit - 1) // eff_limit
+            expected_chunk_len = eff_limit if p_idx < (expected_pages - 1) else max(0, known_total - offset)
+            if not chunk or (known_total <= max_pages * eff_limit and len(chunk) != expected_chunk_len):
+                _save_partial_verified_cache()
+                bnd_exc = SourceFetchError(
+                    self.source_name,
+                    f"Bangumi 分集第 {p_idx} 页边界不完整 (got={len(chunk)}, expected={expected_chunk_len}, total={known_total})",
+                    operation="bangumi_episodes",
+                    error_kind="incomplete_page_boundary",
+                )
+                return _fallback_or_raise(bnd_exc, interrupted_page=p_idx, reason_code="page_boundary_incomplete")
+
+            pages_map[p_idx] = chunk
+            _save_partial_verified_cache()
+            p_idx += 1
+            if offset + len(chunk) >= known_total:
+                break
+
+        eff_total = int(known_total or 0)
+        capped_total = min(eff_total, max_pages * eff_limit)
+        ok_valid, valid_reason, assembled_eps = validate_bangumi_episodes_integrity(
+            pages_map,
+            total=capped_total,
+            limit=eff_limit,
+        )
+        if not ok_valid:
+            _BGM_VERIFIED_EPISODE_PAGES.pop(cache_key, None)
+            dup_exc = SourceFetchError(
+                self.source_name,
+                f"Bangumi 分集完整性校验未通过 ({valid_reason})",
+                operation="bangumi_episodes",
+                error_kind="invalid_pagination",
+            )
+            return _fallback_or_raise(dup_exc, interrupted_page=p_idx, reason_code=valid_reason)
+
+        # 全部分页均已验证并成功组装：更新完整缓存与分页统计
+        if capped_total > 0:
+            _save_partial_verified_cache()
+        elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
+        expected_p_out = ((capped_total + eff_limit - 1) // eff_limit) if capped_total > 0 else 0
+        self.last_episodes_pagination_meta = {
+            "subject_id": sid_str,
+            "version_sig": subject_version_sig,
+            "complete": True,
+            "used_prior_complete": False,
+            "reason": "ok",
+            "pages_total": expected_p_out,
+            "pages_reused": pages_reused,
+            "pages_fetched": pages_fetched,
+            "verified_pages": sorted(pages_map.keys()),
+            "version_reset_happened": version_reset_happened,
+            "page_timings_ms": page_timings_ms,
+            "elapsed_ms": elapsed_total,
+        }
+        return assembled_eps
 
     async def fetch_characters(self, subject_id: int | str, *, task_deadline: float | None = None) -> list[dict[str, Any]]:
         try:

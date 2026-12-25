@@ -2612,6 +2612,30 @@ async def admin_update_runtime_settings(
             if pmax < 15 or pmax > 360 or isinstance(sched["protection_defer_max_minutes"], bool):
                 raise HTTPException(status_code=422, detail="protection_defer_max_minutes 必须在 15~360 分钟之间")
             sched["protection_defer_max_minutes"] = pmax
+        if "douban_airing_subresource_reuse_days" in sched:
+            try:
+                ard = int(sched["douban_airing_subresource_reuse_days"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_airing_subresource_reuse_days 必须为整数")
+            if ard < 1 or ard > 30 or isinstance(sched["douban_airing_subresource_reuse_days"], bool):
+                raise HTTPException(status_code=422, detail="douban_airing_subresource_reuse_days 必须在 1~30 天之间")
+            sched["douban_airing_subresource_reuse_days"] = ard
+        if "freshness_floor_quota" in sched:
+            try:
+                ffq = int(sched["freshness_floor_quota"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="freshness_floor_quota 必须为整数")
+            if ffq < 0 or ffq > 5 or isinstance(sched["freshness_floor_quota"], bool):
+                raise HTTPException(status_code=422, detail="freshness_floor_quota 必须在 0~5 之间")
+            sched["freshness_floor_quota"] = ffq
+        if "freshness_floor_min_age_seconds" in sched:
+            try:
+                ffm = int(sched["freshness_floor_min_age_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="freshness_floor_min_age_seconds 必须为整数")
+            if ffm < 60 or ffm > 86400 or isinstance(sched["freshness_floor_min_age_seconds"], bool):
+                raise HTTPException(status_code=422, detail="freshness_floor_min_age_seconds 必须在 60~86400 秒之间")
+            sched["freshness_floor_min_age_seconds"] = ffm
         rate_circuit_manager.configure_search_ramp(
             "douban",
             duration_seconds=int(sched.get("douban_search_ramp_duration_seconds", 600)),

@@ -202,31 +202,60 @@ class TMDBClient(BaseSourceClient):
         zh_raw: dict[str, Any],
         existing_zh_raw: dict[str, Any] | None,
         existing_en_raw: dict[str, Any] | None,
+        *,
+        expected_episode_count: int | None = None,
     ) -> bool:
-        if not isinstance(existing_en_raw, dict):
+        """
+        v1.2.13 T7：按季数据版本校验是否可安全复用已有英文季详情：
+        - 必须同时具备旧中文与旧英文完整分集快照（缺页/缺集一律重查，严禁在无旧中文基准时盲复用旧英文）；
+        - 若提供了总览 expected_episode_count，新中文与旧英文集数均不得少于预期集数；
+        - 逐集比对 (episode_number, id, name, episode_type, air_date, runtime) 数据版本指纹完全一致才复用。
+        """
+        if not isinstance(existing_en_raw, dict) or not isinstance(existing_zh_raw, dict):
             return False
         zh_eps = list(zh_raw.get("episodes") or [])
+        prev_zh_eps = list(existing_zh_raw.get("episodes") or [])
         en_eps = list(existing_en_raw.get("episodes") or [])
-        if not zh_eps or not en_eps:
+        if not zh_eps or not prev_zh_eps or not en_eps:
             return False
-        zh_nums = {int(e.get("episode_number", 0)) for e in zh_eps if e.get("episode_number") is not None}
+        if expected_episode_count is not None and int(expected_episode_count) > 0:
+            if len(zh_eps) < int(expected_episode_count) or len(en_eps) < int(expected_episode_count):
+                return False
+        zh_nums = [int(e.get("episode_number", 0)) for e in zh_eps if e.get("episode_number") is not None]
+        if len(zh_nums) != len(set(zh_nums)) or not zh_nums:
+            return False
         en_by_num = {int(e.get("episode_number", 0)): e for e in en_eps if e.get("episode_number") is not None}
-        if not zh_nums or not zh_nums.issubset(en_by_num.keys()):
+        if not set(zh_nums).issubset(en_by_num.keys()):
             return False
         # 确认英文快照里确有非空英文标题证据
         if not any(str((en_by_num[n] or {}).get("name") or "").strip() for n in zh_nums):
             return False
-        if isinstance(existing_zh_raw, dict):
-            prev_zh_sig = [
-                (int(e.get("episode_number", 0)), str(e.get("name") or ""), str(e.get("episode_type") or ""), str(e.get("air_date") or ""))
-                for e in (existing_zh_raw.get("episodes") or [])
-            ]
-            cur_zh_sig = [
-                (int(e.get("episode_number", 0)), str(e.get("name") or ""), str(e.get("episode_type") or ""), str(e.get("air_date") or ""))
-                for e in zh_eps
-            ]
-            if prev_zh_sig != cur_zh_sig:
-                return False
+        if str(zh_raw.get("air_date") or "") != str(existing_zh_raw.get("air_date") or ""):
+            return False
+        prev_zh_sig = [
+            (
+                int(e.get("episode_number", 0)),
+                e.get("id"),
+                str(e.get("name") or ""),
+                str(e.get("episode_type") or ""),
+                str(e.get("air_date") or ""),
+                e.get("runtime"),
+            )
+            for e in prev_zh_eps
+        ]
+        cur_zh_sig = [
+            (
+                int(e.get("episode_number", 0)),
+                e.get("id"),
+                str(e.get("name") or ""),
+                str(e.get("episode_type") or ""),
+                str(e.get("air_date") or ""),
+                e.get("runtime"),
+            )
+            for e in zh_eps
+        ]
+        if prev_zh_sig != cur_zh_sig:
+            return False
         return True
 
     async def fetch_episode_group_detail(self, group_id: str) -> dict[str, Any] | None:

@@ -1173,20 +1173,27 @@ async def _settle_items_tx(
             primary_matched = int(res_primary.rowcount or 0)
             settled_count += primary_matched
         elif outcome == "partial":
+            partial_values: dict[str, Any] = {
+                "status": "partial",
+                "lease_owner": None,
+                "lease_expires_at": None,
+                "error_category": error_category or "partial_source",
+                "error_message": error_message[:500],
+                "failed_seasons_by_source": failed_seasons_by_source or {},
+                "result_summary": result_summary or {},
+                "finished_at": now,
+                "updated_at": now,
+            }
+            # v1.2.13 T2：领取后遇新保护导致零请求改期时，不消耗真实失败重试次数（回退本次领取自增的 attempt_count）
+            if error_category == "source_cooling_deferred" and isinstance(result_summary, dict) and result_summary.get("deferred_cooling"):
+                partial_values["attempt_count"] = case(
+                    (IngestJobItem.attempt_count > 0, IngestJobItem.attempt_count - 1),
+                    else_=0,
+                )
             res_primary = await session.execute(
                 update(IngestJobItem)
                 .where(primary_where)
-                .values(
-                    status="partial",
-                    lease_owner=None,
-                    lease_expires_at=None,
-                    error_category=error_category or "partial_source",
-                    error_message=error_message[:500],
-                    failed_seasons_by_source=failed_seasons_by_source or {},
-                    result_summary=result_summary or {},
-                    finished_at=now,
-                    updated_at=now,
-                )
+                .values(**partial_values)
             )
             primary_matched = int(res_primary.rowcount or 0)
             settled_count += primary_matched
@@ -1854,8 +1861,8 @@ async def recover_pending_ingest_items(
             ).all()
 
             pool_summary: dict[str, dict[str, Any]] = {
-                "fast": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0},
-                "bulk": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0},
+                "fast": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0, "cooling_parked": 0},
+                "bulk": {"runnable_targets": 0, "retry_backoff_targets": 0, "claimed_targets": 0, "oldest_wait_seconds": 0, "local_dedup_skipped": 0, "cooling_parked": 0},
             }
             for p_name, cnt_v, oldest_dt in pool_agg_rows:
                 pk = str(p_name)
@@ -1942,6 +1949,196 @@ async def recover_pending_ingest_items(
                     targets = [(str(mt), int(tid), int(prio)) for mt, tid, prio, _ in rows_leg]
             else:
                 query_limit = eff_limit if can_wake else raw_batch
+
+                # v1.2.13 T2：Worker 唤醒前同步实时源冷却/操作冷却/爬坡搜索退避，与调度器共用同一套 evaluate_work_gap_readiness 判断；
+                # 完全无可执行内容的自动巡检任务直接在数据库更新 next_retry_at 与下次允许时间，不进入本地内存队列空转
+                rec_ops_to_sync: dict[str, tuple[str, ...]] = {
+                    "tmdb": ("tmdb_detail", "tmdb_season"),
+                    "douban": (
+                        "douban_search",
+                        "douban_subject",
+                        "douban_sub_celebrities",
+                        "douban_sub_desc_html",
+                        "douban_sub_rating",
+                    ),
+                    "neodb": ("neodb_fetch_external", "neodb_fetch_uuid"),
+                    "bangumi": ("bangumi_subject", "bangumi_search"),
+                }
+                rec_cooling_sources: set[str] = set()
+                rec_op_cooling_map: dict[tuple[str, str], bool] = {}
+                rec_search_ramp_throttled = False
+                if can_wake:
+                    from app.core.limiter import rate_circuit_manager
+                    from app.db.models import ExternalLink, WorkRecheckGap
+                    from app.services.gaps import (
+                        GAP_STATUS_OPEN,
+                        compute_cooling_defer_until,
+                        evaluate_work_gap_readiness,
+                    )
+                    from app.sources.douban import bump_douban_reduction_counter
+
+                    for c_src, c_ops in rec_ops_to_sync.items():
+                        await rate_circuit_manager.sync_shared_cooldown_batch(c_src, c_ops)
+                        if rate_circuit_manager.is_source_blocked_or_cooling(c_src):
+                            rec_cooling_sources.add(c_src)
+                        for c_op in c_ops:
+                            if rate_circuit_manager.is_source_blocked_or_cooling(c_src, operation=c_op):
+                                rec_op_cooling_map[(c_src, c_op)] = True
+                    if rate_circuit_manager.coordination_degraded:
+                        rec_cooling_sources.add("douban")
+                    rec_search_ramp_throttled, _ = rate_circuit_manager.is_search_ramp_throttled("douban")
+                    if rec_search_ramp_throttled:
+                        rec_op_cooling_map[("douban", "douban_search")] = True
+
+                async def _filter_and_park_pure_cooling_auto_candidates(
+                    cand_rows: list[tuple[str, int, int, int]],
+                ) -> tuple[set[tuple[str, int]], int]:
+                    """对拟唤醒候选批量执行与调度器一致的可执行检查；零可执行自动巡检项留在 DB 等待（不涨 attempt_count）"""
+                    if not can_wake or not cand_rows:
+                        return set(), 0
+                    min_ids = [int(x[3]) for x in cand_rows]
+                    item_rows = list(
+                        (
+                            await session.scalars(
+                                select(IngestJobItem).where(IngestJobItem.id.in_(min_ids))
+                            )
+                        ).all()
+                    )
+                    auto_by_target: dict[tuple[str, int], dict[str, Any]] = {}
+                    for ir in item_rows:
+                        sc_d = ir.target_scope if isinstance(ir.target_scope, dict) else {}
+                        p_orig = str(sc_d.get("plan_origin") or "").strip().lower()
+                        trig = str(sc_d.get("trigger") or "").strip().lower()
+                        if str(ir.source_origin or "") == "scheduler_patrol" or p_orig == "auto_patrol":
+                            if p_orig != "user_explicit":
+                                auto_by_target[(str(ir.media_type), int(ir.tmdb_id))] = {
+                                    "trigger": trig,
+                                    "scope": sc_d,
+                                }
+                    if not auto_by_target:
+                        return set(), 0
+
+                    auto_tids = sorted({tid for _mt, tid in auto_by_target})
+                    work_rows = list(
+                        (
+                            await session.scalars(
+                                select(Work).where(Work.is_demo.is_(False), Work.tmdb_id.in_(auto_tids))
+                            )
+                        ).all()
+                    )
+                    work_by_key = {(str(w.media_type), int(w.tmdb_id)): w for w in work_rows if (str(w.media_type), int(w.tmdb_id)) in auto_by_target}
+                    if not work_by_key:
+                        return set(), 0
+
+                    wids = [int(w.id) for w in work_by_key.values()]
+                    open_gaps_by_wid: dict[int, list[WorkRecheckGap]] = {}
+                    bound_w_by_wid: dict[int, set[str]] = {}
+                    bound_s_by_wid: dict[int, set[tuple[int, str]]] = {}
+                    if wids:
+                        for gr in (
+                            await session.scalars(
+                                select(WorkRecheckGap).where(
+                                    WorkRecheckGap.work_id.in_(wids),
+                                    WorkRecheckGap.status == GAP_STATUS_OPEN,
+                                )
+                            )
+                        ).all():
+                            open_gaps_by_wid.setdefault(int(gr.work_id), []).append(gr)
+                        for wid_v, sn_v, src_v in (
+                            await session.execute(
+                                select(ExternalLink.work_id, ExternalLink.season_number, ExternalLink.source).where(
+                                    ExternalLink.work_id.in_(wids),
+                                    ExternalLink.source.in_(("neodb", "douban", "bangumi")),
+                                )
+                            )
+                        ).all():
+                            if int(sn_v) == -1:
+                                bound_w_by_wid.setdefault(int(wid_v), set()).add(str(src_v))
+                            elif int(sn_v) >= 0:
+                                bound_s_by_wid.setdefault(int(wid_v), set()).add((int(sn_v), str(src_v)))
+
+                    parked_keys: set[tuple[str, int]] = set()
+                    for t_key, meta_d in auto_by_target.items():
+                        w_obj = work_by_key.get(t_key)
+                        if w_obj is None:
+                            continue
+                        is_air = w_obj.work_status in ("returning", "upcoming")
+                        trig = meta_d["trigger"]
+                        w_open_g = open_gaps_by_wid.get(int(w_obj.id)) or []
+                        defer_dt: datetime | None = None
+                        defer_reason = ""
+
+                        if is_air:
+                            if "tmdb" in rec_cooling_sources:
+                                defer_dt = compute_cooling_defer_until(int(w_obj.tmdb_id), {"tmdb"}, now=now)
+                                defer_reason = "source_cooling:tmdb"
+                        elif w_open_g or bool(w_obj.needs_recheck) or trig == "patrol_recheck":
+                            if w_open_g:
+                                import hashlib
+
+                                w_ty_sig = hashlib.sha256(
+                                    f"{w_obj.title or ''}|{w_obj.original_title or ''}|{w_obj.release_year or ''}".encode("utf-8")
+                                ).hexdigest()[:24]
+                                run_g, blk_g, blk_reasons = evaluate_work_gap_readiness(
+                                    w_open_g,
+                                    bound_work_sources=bound_w_by_wid.get(int(w_obj.id)) or set(),
+                                    bound_season_sources=bound_s_by_wid.get(int(w_obj.id)) or set(),
+                                    cooling_sources=rec_cooling_sources,
+                                    op_cooling_map=rec_op_cooling_map,
+                                    search_ramp_throttled=rec_search_ramp_throttled,
+                                    current_title_year_sig=w_ty_sig,
+                                    now=now,
+                                )
+                                if not run_g and blk_g:
+                                    na_cands: list[datetime] = []
+                                    blk_srcs = {str(bg.source) for bg in blk_g if bg.source}
+                                    for bg in blk_g:
+                                        if bg.next_allowed_at is not None:
+                                            b_na = bg.next_allowed_at.replace(tzinfo=timezone.utc) if bg.next_allowed_at.tzinfo is None else bg.next_allowed_at.astimezone(timezone.utc)
+                                            if b_na > now:
+                                                na_cands.append(b_na)
+                                    cool_dt = compute_cooling_defer_until(int(w_obj.tmdb_id), blk_srcs or {"douban"}, now=now)
+                                    defer_dt = min(na_cands) if (na_cands and not (blk_srcs & rec_cooling_sources)) else max([cool_dt, *na_cands])
+                                    defer_reason = ",".join(sorted(blk_reasons.keys()))[:160] or "all_gaps_blocked"
+                        elif trig == "patrol_freshness" and w_obj.sync_status == "ready" and bool(rec_cooling_sources & {"tmdb", "douban"}):
+                            defer_dt = compute_cooling_defer_until(int(w_obj.tmdb_id), rec_cooling_sources & {"tmdb", "douban"}, now=now)
+                            defer_reason = "freshness_core_cooling"
+
+                        if defer_dt is not None and defer_dt > now:
+                            all_pend = list(
+                                (
+                                    await session.scalars(
+                                        select(IngestJobItem).where(
+                                            IngestJobItem.media_type == t_key[0],
+                                            IngestJobItem.tmdb_id == t_key[1],
+                                            IngestJobItem.status == "pending",
+                                        )
+                                    )
+                                ).all()
+                            )
+                            has_non_auto = any(
+                                str(it_p.source_origin or "") != "scheduler_patrol"
+                                and str((it_p.target_scope or {}).get("plan_origin") or "") != "auto_patrol"
+                                for it_p in all_pend
+                            )
+                            if has_non_auto:
+                                continue
+                            for it_p in all_pend:
+                                it_p.next_retry_at = defer_dt
+                                it_p.error_category = "source_cooling_deferred"
+                                it_p.error_message = f"入队前冷却等待 ({defer_reason})"[:500]
+                                it_p.updated_at = now
+                            prev_nc = w_obj.next_check_at
+                            if prev_nc is not None and prev_nc.tzinfo is None:
+                                prev_nc = prev_nc.replace(tzinfo=timezone.utc)
+                            if w_obj.first_due_at is None and prev_nc is not None and prev_nc <= now:
+                                w_obj.first_due_at = prev_nc
+                            if prev_nc is None or prev_nc < defer_dt:
+                                w_obj.next_check_at = defer_dt
+                            parked_keys.add(t_key)
+                            bump_douban_reduction_counter("db_prequeue_cooling_parked", 1)
+
+                    return parked_keys, len(parked_keys)
 
                 async def _scan_pool_unqueued(
                     pool_key: str,
@@ -2038,6 +2235,7 @@ async def recover_pending_ingest_items(
                             scan_complete = True
                             break
 
+                        page_candidates: list[tuple[str, int, int, int, tuple[int, int, str, int]]] = []
                         for mt_v, tid_v, prio_v, min_id_v in rows:
                             mt_s = str(mt_v)
                             tid_i = int(tid_v)
@@ -2051,6 +2249,19 @@ async def recover_pending_ingest_items(
                             seen_keys.add((mt_s, tid_i))
                             if can_wake and f"ingest_target:{mt_s}:{tid_i}" in local_inflight_keys:
                                 dedup_skipped += 1
+                                continue
+                            page_candidates.append((mt_s, tid_i, prio_i, mid_i, row_cur))
+
+                        parked_set, parked_n = await _filter_and_park_pure_cooling_auto_candidates(
+                            [(mt_s, tid_i, prio_i, mid_i) for mt_s, tid_i, prio_i, mid_i, _rc in page_candidates]
+                        )
+                        if parked_n > 0:
+                            pool_summary[pool_key]["cooling_parked"] = int(pool_summary[pool_key].get("cooling_parked", 0)) + parked_n
+                            pool_summary[pool_key]["runnable_targets"] = max(0, int(pool_summary[pool_key]["runnable_targets"]) - parked_n)
+                            pool_summary[pool_key]["retry_backoff_targets"] = int(pool_summary[pool_key]["retry_backoff_targets"]) + parked_n
+
+                        for mt_s, tid_i, prio_i, _mid_i, row_cur in page_candidates:
+                            if (mt_s, tid_i) in parked_set:
                                 continue
                             collected.append((mt_s, tid_i, prio_i, row_cur))
                             if len(collected) >= max_need:

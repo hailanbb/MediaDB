@@ -500,18 +500,21 @@ class BaseSourceClient:
             if resp.status_code == 429:
                 recv_now = datetime.now(timezone.utc)
                 ra_secs, ra_at = parse_retry_after(resp.headers.get("Retry-After"), now=recv_now)
+                ra_source = "header"
                 if ra_secs is None or ra_at is None:
+                    ra_source = "local_fallback"
                     ra_secs = min(30.0, (2.0 ** attempt) + random.uniform(0.25, 1.0))
                     ra_at = recv_now + timedelta(seconds=ra_secs)
                 rate_circuit_manager.record_failure(
                     self.source_name,
-                    f"触发 429 频控 (op={operation or '-'}, Retry-After={ra_secs:.1f}s)",
+                    f"触发 429 频控 (op={operation or '-'}, Retry-After={ra_secs:.1f}s, src={ra_source})",
                     generation=lease.generation,
                     status_code=429,
                     latency_ms=elapsed_ms,
                     operation=operation,
                     retry_after_at=ra_at,
                     lease=lease,
+                    retry_after_source=ra_source,
                 )
                 # 短等待且有剩余重试机会且未超预算：足额等待到上游允许时刻后再试，绝不早于 Retry-After 发送
                 can_wait_inline = (
@@ -520,13 +523,15 @@ class BaseSourceClient:
                     and (task_deadline is None or (time.monotonic() + ra_secs) < task_deadline)
                 )
                 if can_wait_inline:
-                    sleep_sec = max(0.0, (ra_at - datetime.now(timezone.utc)).total_seconds())
-                    if sleep_sec > 0:
-                        await asyncio.sleep(sleep_sec)
+                    while True:
+                        rem_sleep = (ra_at - datetime.now(timezone.utc)).total_seconds()
+                        if rem_sleep <= 0:
+                            break
+                        await asyncio.sleep(rem_sleep + 0.005)
                     continue
                 raise SourceFetchError(
                     self.source_name,
-                    f"触发上游 429 速率限制 (Retry-After={ra_secs:.1f}s)",
+                    f"触发上游 429 速率限制 (Retry-After={ra_secs:.1f}s, src={ra_source})",
                     status_code=429,
                     operation=operation,
                     retryable=True,
@@ -835,18 +840,21 @@ class BaseSourceClient:
         if resp.status_code == 429:
             recv_now = datetime.now(timezone.utc)
             ra_secs, ra_at = parse_retry_after(resp.headers.get("Retry-After"), now=recv_now)
+            ra_source = "header"
             if ra_secs is None or ra_at is None:
+                ra_source = "local_fallback"
                 ra_secs = 5.0
                 ra_at = recv_now + timedelta(seconds=ra_secs)
             rate_circuit_manager.record_failure(
                 self.source_name,
-                f"触发上游 429 速率限制 (Retry-After={ra_secs:.1f}s)",
+                f"触发上游 429 速率限制 (Retry-After={ra_secs:.1f}s, src={ra_source})",
                 generation=lease.generation,
                 status_code=429,
                 latency_ms=elapsed_ms,
                 operation=operation,
                 retry_after_at=ra_at,
                 lease=lease,
+                retry_after_source=ra_source,
             )
             raise SourceFetchError(
                 self.source_name,

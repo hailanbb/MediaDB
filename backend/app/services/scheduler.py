@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import os
 import secrets
@@ -97,6 +98,9 @@ class PatrolScheduler:
         self._last_poster_reconcile_at: datetime | None = None
         self._patrol_interval_seconds: float = 300.0
         self._last_emby_receipt: dict[str, Any] = {}
+        # v1.2.13 T3：普通复核跨轮续扫游标 (next_check_at, work_id) 与各通道等待/保底遥测
+        self._recheck_scan_cursor: tuple[datetime | None, int] = (None, 0)
+        self._last_lane_stats: dict[str, Any] = {}
 
     def register_queue_handlers(self) -> None:
         task_queue.register_handler("enrich_work", handle_enrich_task)
@@ -568,7 +572,35 @@ class PatrolScheduler:
                         op_cooling_map[(src, op_name)] = True
             if rate_circuit_manager.coordination_degraded:
                 cooling_sources.add("douban")
+            search_ramp_throttled, _ = rate_circuit_manager.is_search_ramp_throttled("douban")
+            if search_ramp_throttled:
+                op_cooling_map[("douban", "douban_search")] = True
             self._last_cooldown_sync_diag = sync_diag
+
+            lane_stats: dict[str, Any] = {
+                "airing": {"candidates": 0, "dispatched": 0, "oldest_wait_seconds": 0, "p95_wait_seconds": 0},
+                "recheck": {"candidates": 0, "skipped_cooling": 0, "dispatched": 0, "oldest_wait_seconds": 0, "p95_wait_seconds": 0},
+                "freshness": {"candidates": 0, "dispatched": 0, "oldest_wait_seconds": 0, "p95_wait_seconds": 0},
+                "freshness_floor_applied": 0,
+                "freshness_floor_withdrawn_reason": "",
+                "recheck_cursor_persisted": False,
+                "recheck_cursor_work_id": 0,
+            }
+
+            def _calc_wait_sec(w_obj: Work) -> int:
+                ref_t = w_obj.first_due_at or w_obj.next_check_at
+                if ref_t is None:
+                    return 0
+                if ref_t.tzinfo is None:
+                    ref_t = ref_t.replace(tzinfo=timezone.utc)
+                return max(0, int((now - ref_t).total_seconds()))
+
+            def _p95_int(vals: list[int]) -> int:
+                if not vals:
+                    return 0
+                s_vals = sorted(vals)
+                idx = min(len(s_vals) - 1, int(len(s_vals) * 0.95))
+                return int(s_vals[idx])
 
             if not tmdb_budget_exhausted and not all_sources_exhausted:
                 scan_limit = min(600, max(120, patrol_batch_limit * 6))
@@ -628,10 +660,12 @@ class PatrolScheduler:
                 promote_overdue_sec = max(300, int(sched_cfg.get("recheck_promote_overdue_seconds", 1800)))
 
                 eligible_airing: list[tuple[str, int, dict[str, Any]]] = []
+                airing_waits: list[int] = []
                 for w in airing_due_rows:
                     if not _not_inflight(w):
                         skipped_inflight += 1
                         continue
+                    airing_waits.append(_calc_wait_sec(w))
                     eligible_airing.append(
                         (
                             w.media_type,
@@ -644,20 +678,47 @@ class PatrolScheduler:
                             },
                         )
                     )
+                lane_stats["airing"]["candidates"] = len(eligible_airing)
+                lane_stats["airing"]["oldest_wait_seconds"] = max(airing_waits) if airing_waits else 0
+                lane_stats["airing"]["p95_wait_seconds"] = _p95_int(airing_waits)
 
-                # 原方案 P0-3 + v1.2.12 H9：对普通复核到期候选实施有界续扫，并记录是否已有豆瓣绑定供恢复后优先派发
+                # 原方案 P0-3 + v1.2.12 H9 + v1.2.13 T3：对普通复核到期候选实施跨轮游标有界续扫，穿插最老项避免队首受阻饿死队尾
                 eligible_recheck: list[tuple[str, int, dict[str, Any], int, bool]] = []
-                cursor_nc: datetime | None = None
-                cursor_id: int = 0
+                recheck_waits: list[int] = []
+                seen_recheck_keys: set[tuple[str, int]] = set()
+                start_cursor_nc, start_cursor_id = self._recheck_scan_cursor
+                if start_cursor_nc is not None and start_cursor_nc.tzinfo is None:
+                    start_cursor_nc = start_cursor_nc.replace(tzinfo=timezone.utc)
+                cursor_nc: datetime | None = start_cursor_nc
+                cursor_id: int = int(start_cursor_id or 0)
+                wrapped_to_head = cursor_nc is None
+                reached_tail_end = False
+
+                base_rec_conds = [
+                    Work.is_demo.is_(False),
+                    Work.next_check_at.is_not(None),
+                    Work.next_check_at <= now,
+                    Work.needs_recheck.is_(True),
+                    ~Work.work_status.in_(("returning", "upcoming")),
+                    ~active_item_exists,
+                ]
+
+                # 若跨轮游标处于中后段，先穿插拉取一小批队首最老到期项（≤ patrol_batch_limit），保证刚解除冷却的最老作品不被游标跳过
+                head_interleave_rows: list[Work] = []
+                if cursor_nc is not None:
+                    head_interleave_rows = list(
+                        (
+                            await session.scalars(
+                                select(Work)
+                                .where(*base_rec_conds)
+                                .order_by(Work.next_check_at.asc(), Work.id.asc())
+                                .limit(min(60, max(10, patrol_batch_limit)))
+                            )
+                        ).all()
+                    )
+
                 for _scan_page in range(3):
-                    rec_conds = [
-                        Work.is_demo.is_(False),
-                        Work.next_check_at.is_not(None),
-                        Work.next_check_at <= now,
-                        Work.needs_recheck.is_(True),
-                        ~Work.work_status.in_(("returning", "upcoming")),
-                        ~active_item_exists,
-                    ]
+                    rec_conds = list(base_rec_conds)
                     if cursor_nc is not None:
                         rec_conds.append(
                             or_(
@@ -665,7 +726,7 @@ class PatrolScheduler:
                                 and_(Work.next_check_at == cursor_nc, Work.id > cursor_id),
                             )
                         )
-                    recheck_page_rows = list(
+                    page_fetched_rows = list(
                         (
                             await session.scalars(
                                 select(Work)
@@ -675,11 +736,45 @@ class PatrolScheduler:
                             )
                         ).all()
                     )
+                    if not page_fetched_rows:
+                        reached_tail_end = True
+                        if not wrapped_to_head:
+                            wrapped_to_head = True
+                            cursor_nc = None
+                            cursor_id = 0
+                            if head_interleave_rows:
+                                page_fetched_rows = []
+                            else:
+                                continue
+                        if not head_interleave_rows:
+                            break
+
+                    if page_fetched_rows:
+                        last_w = page_fetched_rows[-1]
+                        cursor_nc = last_w.next_check_at
+                        cursor_id = int(last_w.id)
+                        if len(page_fetched_rows) < scan_limit:
+                            reached_tail_end = True
+
+                    recheck_page_rows: list[Work] = []
+                    if _scan_page == 0 and head_interleave_rows:
+                        recheck_page_rows.extend(head_interleave_rows)
+                        head_interleave_rows = []
+                    recheck_page_rows.extend(page_fetched_rows)
                     if not recheck_page_rows:
                         break
-                    last_w = recheck_page_rows[-1]
-                    cursor_nc = last_w.next_check_at
-                    cursor_id = int(last_w.id)
+
+                    dedup_page_rows: list[Work] = []
+                    for rw in recheck_page_rows:
+                        rkey = (str(rw.media_type), int(rw.tmdb_id))
+                        if rkey not in seen_recheck_keys:
+                            seen_recheck_keys.add(rkey)
+                            dedup_page_rows.append(rw)
+                    recheck_page_rows = dedup_page_rows
+                    if not recheck_page_rows:
+                        if reached_tail_end:
+                            break
+                        continue
 
                     page_wids = [int(w.id) for w in recheck_page_rows]
                     gaps_by_work: dict[int, list[WorkRecheckGap]] = {}
@@ -732,12 +827,17 @@ class PatrolScheduler:
                             if not open_g:
                                 skipped_paused += 1
                                 continue
+                            w_ty_sig = hashlib.sha256(
+                                f"{w.title or ''}|{w.original_title or ''}|{w.release_year or ''}".encode("utf-8")
+                            ).hexdigest()[:24]
                             runnable_g, _blocked_g, _ = evaluate_work_gap_readiness(
                                 open_g,
                                 bound_work_sources=bound_work_srcs.get(int(w.id)) or set(),
                                 bound_season_sources=bound_season_srcs.get(int(w.id)) or set(),
                                 cooling_sources=cooling_sources,
                                 op_cooling_map=op_cooling_map,
+                                search_ramp_throttled=search_ramp_throttled,
+                                current_title_year_sig=w_ty_sig,
                                 now=now,
                             )
                             if not runnable_g:
@@ -776,21 +876,38 @@ class PatrolScheduler:
                                 for g in w_gaps
                             )
                             is_bound_first = not needs_db_search
+                            recheck_waits.append(wait_s)
                             eligible_recheck.append((w.media_type, int(w.tmdb_id), scope, wait_s, is_bound_first))
 
-                    if len(eligible_recheck) >= patrol_batch_limit or len(recheck_page_rows) < scan_limit:
+                    if len(eligible_recheck) >= patrol_batch_limit or reached_tail_end:
                         break
+
+                # v1.2.13 T3：若三页扫完仍未覆盖队尾且可执行项未满单轮上限，跨轮保留游标以便下轮直接续扫未覆盖尾项；否则归零
+                if (not reached_tail_end) and cursor_nc is not None and len(eligible_recheck) < patrol_batch_limit:
+                    self._recheck_scan_cursor = (cursor_nc, cursor_id)
+                    lane_stats["recheck_cursor_persisted"] = True
+                    lane_stats["recheck_cursor_work_id"] = cursor_id
+                else:
+                    self._recheck_scan_cursor = (None, 0)
+
+                lane_stats["recheck"]["candidates"] = len(eligible_recheck)
+                lane_stats["recheck"]["skipped_cooling"] = skipped_cooling
+                lane_stats["recheck"]["oldest_wait_seconds"] = max(recheck_waits) if recheck_waits else 0
+                lane_stats["recheck"]["p95_wait_seconds"] = _p95_int(recheck_waits)
 
                 # v1.2.12 H9：恢复后优先派发已有豆瓣绑定的最老作品（只需详情请求），未绑定需搜索的排在后面
                 douban_ramp_active, _ = rate_circuit_manager.is_search_ramp_up_active("douban")
                 if eligible_recheck and (douban_ramp_active or any(item[4] for item in eligible_recheck)):
                     eligible_recheck.sort(key=lambda item: (0 if item[4] else 1, -item[3]))
 
-                eligible_fresh: list[tuple[str, int, dict[str, Any]]] = []
+                eligible_fresh: list[tuple[str, int, dict[str, Any], int]] = []
+                fresh_waits: list[int] = []
                 for w in freshness_due_rows:
                     if not _not_inflight(w):
                         skipped_inflight += 1
                         continue
+                    fw_s = _calc_wait_sec(w)
+                    fresh_waits.append(fw_s)
                     eligible_fresh.append(
                         (
                             w.media_type,
@@ -801,15 +918,40 @@ class PatrolScheduler:
                                 "plan_origin": "auto_patrol",
                                 "policy_version": TARGETED_POLICY_VERSION,
                             },
+                            fw_s,
                         )
                     )
+                lane_stats["freshness"]["candidates"] = len(eligible_fresh)
+                lane_stats["freshness"]["oldest_wait_seconds"] = max(fresh_waits) if fresh_waits else 0
+                lane_stats["freshness"]["p95_wait_seconds"] = _p95_int(fresh_waits)
 
-                # 可借用份额配额（C.3）：保留在播 35% 预留与普通复核最低 25% 份额；数据库积压达到单轮上限时优先削减低价值整库保鲜
+                # v1.2.13 T3：普通保鲜保底（核心源健康、在播已保障、复核等待可控且存在高龄保鲜时，每轮预留 1-2 个名额；在播时效恶化即自动撤回）
                 reserved_airing = max(1, int(patrol_batch_limit * 0.35))
                 reserved_recheck = max(1, int(patrol_batch_limit * 0.25))
-                take_airing = min(len(eligible_airing), reserved_airing)
-                take_recheck = min(len(eligible_recheck), max(0, min(reserved_recheck, patrol_batch_limit - take_airing)))
-                rem_budget = patrol_batch_limit - take_airing - take_recheck
+                backlog_elevated = db_backlog_items >= patrol_batch_limit
+                aux_core_cooling = bool(cooling_sources & {"tmdb", "douban"})
+                cfg_floor_quota = max(0, min(5, int(sched_cfg.get("freshness_floor_quota", 2 if patrol_batch_limit >= 25 else 1))))
+                floor_min_age_s = max(60, int(sched_cfg.get("freshness_floor_min_age_seconds", 1800)))
+                airing_sla_s = max(300, int(sched_cfg.get("airing_sla_guard_seconds", 1800)))
+                recheck_sla_s = max(600, int(sched_cfg.get("recheck_sla_guard_seconds", 7200)))
+
+                floor_fresh = 0
+                if cfg_floor_quota > 0 and eligible_fresh and patrol_batch_limit >= 4:
+                    if aux_core_cooling:
+                        lane_stats["freshness_floor_withdrawn_reason"] = "core_source_cooling"
+                    elif len(eligible_airing) > (patrol_batch_limit - cfg_floor_quota) or lane_stats["airing"]["oldest_wait_seconds"] > airing_sla_s:
+                        lane_stats["freshness_floor_withdrawn_reason"] = "airing_sla_degraded"
+                    elif lane_stats["recheck"]["oldest_wait_seconds"] > recheck_sla_s:
+                        lane_stats["freshness_floor_withdrawn_reason"] = "recheck_wait_exceeded"
+                    elif lane_stats["freshness"]["oldest_wait_seconds"] < floor_min_age_s:
+                        lane_stats["freshness_floor_withdrawn_reason"] = "freshness_not_aged"
+                    else:
+                        floor_fresh = min(len(eligible_fresh), cfg_floor_quota, max(0, patrol_batch_limit - len(eligible_airing)))
+
+                eff_cap_after_floor = max(0, patrol_batch_limit - floor_fresh)
+                take_airing = min(len(eligible_airing), min(reserved_airing, eff_cap_after_floor))
+                take_recheck = min(len(eligible_recheck), max(0, min(reserved_recheck, eff_cap_after_floor - take_airing)))
+                rem_budget = eff_cap_after_floor - take_airing - take_recheck
 
                 if rem_budget > 0 and len(eligible_airing) > take_airing:
                     extra_air = min(len(eligible_airing) - take_airing, rem_budget)
@@ -820,9 +962,9 @@ class PatrolScheduler:
                     take_recheck += extra_rec
                     rem_budget -= extra_rec
 
-                backlog_elevated = db_backlog_items >= patrol_batch_limit
-                aux_core_cooling = bool(cooling_sources & {"tmdb", "douban"})
-                take_fresh = 0 if (backlog_elevated or aux_core_cooling) else min(len(eligible_fresh), rem_budget)
+                extra_fresh = 0 if (backlog_elevated or aux_core_cooling) else min(max(0, len(eligible_fresh) - floor_fresh), rem_budget)
+                take_fresh = floor_fresh + extra_fresh
+                lane_stats["freshness_floor_applied"] = floor_fresh
 
                 recheck_chosen = eligible_recheck[:take_recheck]
                 recheck_high: list[tuple[str, int, dict[str, Any]]] = []
@@ -839,8 +981,18 @@ class PatrolScheduler:
                     else:
                         recheck_bulk.append((mt, tid, sc))
 
+                fresh_chosen: list[tuple[str, int, dict[str, Any]]] = []
+                for idx_f, (mt_f, tid_f, sc_f, _fw_s) in enumerate(eligible_fresh[:take_fresh]):
+                    if idx_f < floor_fresh:
+                        sc_f = {**sc_f, "freshness_floor": True, "verify_changed_only": True}
+                    fresh_chosen.append((mt_f, tid_f, sc_f))
+
+                lane_stats["airing"]["dispatched"] = take_airing
+                lane_stats["recheck"]["dispatched"] = len(recheck_chosen)
+                lane_stats["freshness"]["dispatched"] = len(fresh_chosen)
+
                 high_selected = eligible_airing[:take_airing] + recheck_high
-                bulk_selected = recheck_bulk + eligible_fresh[:take_fresh]
+                bulk_selected = recheck_bulk + fresh_chosen
 
                 high_patrol = [(mt, tid) for mt, tid, _ in high_selected]
                 high_scopes = {(mt, tid): sc for mt, tid, sc in high_selected}
@@ -877,6 +1029,7 @@ class PatrolScheduler:
             patrol_select_ms = round((time.perf_counter() - t_patrol_sel0) * 1000.0, 1)
             self._last_skipped_cooling = skipped_cooling
             self._last_skipped_paused = skipped_paused
+            self._last_lane_stats = lane_stats
 
             # 5. 同窗口对齐的有效采集变更率与缺口解决率（按北京时间今日窗口去重统计，无法对齐返回 None）
             self._effective_changes_total = int(await session.scalar(select(func.count(WorkChangeLog.seq))) or 0)
@@ -1141,6 +1294,7 @@ class PatrolScheduler:
             "oldest_overdue_seconds": self._oldest_overdue_seconds,
             "oldest_overdue_kind": self._oldest_overdue_kind,
             "recheck_oldest_overdue_seconds": self._recheck_oldest_overdue_seconds,
+            "patrol_lane_stats": dict(self._last_lane_stats),
             "cycle_timings_ms": dict(self._last_cycle_timings_ms),
             "emby_expansion_gate": dict(self._last_emby_gate),
             "effective_changes_total": self._effective_changes_total,

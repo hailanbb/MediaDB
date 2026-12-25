@@ -34,9 +34,15 @@ _DOUBAN_REDUCTION_STATS: dict[str, int] = {
     "desc_html_saved": 0,
     "rating_saved": 0,
     "mapping_backoff_skipped": 0,
+    "no_match_cache_skipped": 0,
     "protection_deferred_count": 0,
     "protected_ready_preserved": 0,
+    "valid_old_subresource_preserved": 0,
+    "valid_old_subject_preserved": 0,
+    "optional_subrequests_billed": 0,
+    "optional_ramp_deferred": 0,
     "zero_req_cooling_rescheduled": 0,
+    "db_prequeue_cooling_parked": 0,
 }
 
 _DOUBAN_SEARCH_REASON_STATS: dict[str, int] = {
@@ -44,6 +50,8 @@ _DOUBAN_SEARCH_REASON_STATS: dict[str, int] = {
     "binding_invalid": 0,
     "manual_unbind": 0,
     "low_confidence": 0,
+    "cached_no_match": 0,
+    "unavailable": 0,
     "new_work": 0,
     "other": 0,
 }
@@ -165,16 +173,23 @@ class DoubanClient(BaseSourceClient):
         reuse_subresources_from: dict[str, Any] | None = None,
         reusable_sub_targets: set[str] | None = None,
         optional_budget_allowed: bool = True,
+        is_aged_optional: bool = False,
+        force_optional: bool = False,
+        bill_per_subrequest: bool = False,
     ) -> dict[str, Any]:
         """
         优先移动端结构化 JSON，失败且允许时降级登录 Cookie 网页端；触发风控/熔断时严禁切通道继续请求：
         - 同一事件循环内相同 subject_id 并发请求自动 singleflight 合并；
         - 传入脱敏 target_key=f"subject:{douban_id}"，单条 400 参数异常隔离该条目绝不误触发整源 900s 熔断；
-        - 支持按字段时效复用已有演职员/简介/评分分布子资源，并严格分列统计“确认免抓”与“暂缓”。
+        - 支持按字段时效复用已有演职员/简介/评分分布子资源，并支持按实发子请求逐项扣减可选预算（v1.2.13 T4）。
         """
         did = str(douban_id or "").strip()
         reuse_sig = ",".join(sorted(reusable_sub_targets)) if reusable_sub_targets else ""
-        sf_key = (media_type, did, f"{reuse_sig}|opt={int(bool(optional_budget_allowed))}")
+        sf_key = (
+            media_type,
+            did,
+            f"{reuse_sig}|opt={int(bool(optional_budget_allowed))}|aged={int(bool(is_aged_optional))}|fopt={int(bool(force_optional))}|bps={int(bool(bill_per_subrequest))}",
+        )
         loop = asyncio.get_running_loop()
         inflight_map = _DOUBAN_INFLIGHT_SUBJECTS.setdefault(loop, {})
         existing_fut = inflight_map.get(sf_key)
@@ -192,6 +207,9 @@ class DoubanClient(BaseSourceClient):
                 reuse_subresources_from=reuse_subresources_from,
                 reusable_sub_targets=reusable_sub_targets,
                 optional_budget_allowed=optional_budget_allowed,
+                is_aged_optional=is_aged_optional,
+                force_optional=force_optional,
+                bill_per_subrequest=bill_per_subrequest,
             )
             if not fut.done():
                 fut.set_result(res)
@@ -213,6 +231,9 @@ class DoubanClient(BaseSourceClient):
         reuse_subresources_from: dict[str, Any] | None = None,
         reusable_sub_targets: set[str] | None = None,
         optional_budget_allowed: bool = True,
+        is_aged_optional: bool = False,
+        force_optional: bool = False,
+        bill_per_subrequest: bool = False,
     ) -> dict[str, Any]:
         last_err: Exception | None = None
         tk = f"subject:{douban_id}"
@@ -235,6 +256,9 @@ class DoubanClient(BaseSourceClient):
                             reuse_from=reuse_subresources_from,
                             reusable_targets=reusable_sub_targets,
                             optional_budget_allowed=optional_budget_allowed,
+                            is_aged_optional=is_aged_optional,
+                            force_optional=force_optional,
+                            bill_per_subrequest=bill_per_subrequest,
                         )
                         rate_circuit_manager.record_channel_hit("douban", "frodo_ok")
                         return {"channel": "frodo", "raw": data, "normalized": self.normalize_frodo(data)}
@@ -383,6 +407,9 @@ class DoubanClient(BaseSourceClient):
         reuse_from: dict[str, Any] | None = None,
         reusable_targets: set[str] | None = None,
         optional_budget_allowed: bool = True,
+        is_aged_optional: bool = False,
+        force_optional: bool = False,
+        bill_per_subrequest: bool = False,
     ) -> None:
         """
         纳管限流与熔断的子资源顺序补抓（每次子请求独立取得豆瓣源预算与计数，严禁旁路并发）：
@@ -435,41 +462,55 @@ class DoubanClient(BaseSourceClient):
         sub_missing: list[str] = []
         protection_hit = False
 
+        def _preserve_same_binding_old_field(field_k: str) -> bool:
+            """同一绑定已有有效旧子资源时承接旧值而不覆盖时间戳（v1.2.13 T1/T4，避免暂缓或保护清空已有演职员/简介/评分分布）"""
+            if not prev_raw:
+                return False
+            if field_k == "celebrities":
+                v = prev_raw.get("_celebrities_detail")
+                if isinstance(v, dict) and (v.get("actors") or v.get("directors") or v.get("writers")):
+                    if "_celebrities_detail" not in data:
+                        data["_celebrities_detail"] = copy.deepcopy(v)
+                    return True
+            elif field_k == "desc_html":
+                v = prev_raw.get("_desc_map")
+                if isinstance(v, dict) and v:
+                    if "_desc_map" not in data:
+                        data["_desc_map"] = copy.deepcopy(v)
+                    return True
+            elif field_k == "rating":
+                v = prev_raw.get("_rating_detail")
+                if isinstance(v, dict) and isinstance(v.get("stats"), list) and len(v["stats"]) == 5:
+                    if "_rating_detail" not in data:
+                        data["_rating_detail"] = copy.deepcopy(v)
+                    return True
+            return False
+
         for _idx, (k, mode, target_url) in enumerate(plan):
-            # 1) 字段级时效复用：确认已有有效非空子资源且在复用期内，直接承接免发请求
+            # 1) 字段级时效复用：确认已有有效非空子资源且在复用期内，直接承接免发请求（不扣可选预算）
             if k in reusable_set and prev_raw:
-                if k == "celebrities" and isinstance(prev_raw.get("_celebrities_detail"), dict) and (
-                    prev_raw["_celebrities_detail"].get("actors") or prev_raw["_celebrities_detail"].get("directors")
-                ):
-                    data["_celebrities_detail"] = copy.deepcopy(prev_raw["_celebrities_detail"])
+                if k == "celebrities" and _preserve_same_binding_old_field("celebrities"):
                     sub_status[k] = "reused"
                     sub_reused.append(k)
                     _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
                     _DOUBAN_REDUCTION_STATS["celebrities_saved"] += 1
                     continue
-                if k == "desc_html" and isinstance(prev_raw.get("_desc_map"), dict) and prev_raw["_desc_map"]:
-                    data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
+                if k == "desc_html" and _preserve_same_binding_old_field("desc_html"):
                     sub_status[k] = "reused"
                     sub_reused.append(k)
                     _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
                     _DOUBAN_REDUCTION_STATS["desc_html_saved"] += 1
                     continue
-                if k == "rating" and isinstance(prev_raw.get("_rating_detail"), dict) and prev_raw["_rating_detail"].get("stats"):
-                    data["_rating_detail"] = copy.deepcopy(prev_raw["_rating_detail"])
+                if k == "rating" and _preserve_same_binding_old_field("rating"):
                     sub_status[k] = "reused"
                     sub_reused.append(k)
                     _DOUBAN_REDUCTION_STATS["subresources_reused_saved"] += 1
                     _DOUBAN_REDUCTION_STATS["rating_saved"] += 1
                     continue
 
-            # 2) 可选配额不足：将非紧急子资源记为暂缓并保留旧值，释放执行槽而不算作“免抓节省”
+            # 2) 可选配额不足（整作品开关或 v1.2.13 T4 按实发子请求独立计费）：暂缓并保留同一绑定的有效旧值
             if not optional_budget_allowed and only_targets is None:
-                if k == "celebrities" and isinstance(prev_raw.get("_celebrities_detail"), dict):
-                    data["_celebrities_detail"] = copy.deepcopy(prev_raw["_celebrities_detail"])
-                elif k == "desc_html" and isinstance(prev_raw.get("_desc_map"), dict):
-                    data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
-                elif k == "rating" and isinstance(prev_raw.get("_rating_detail"), dict):
-                    data["_rating_detail"] = copy.deepcopy(prev_raw["_rating_detail"])
+                _preserve_same_binding_old_field(k)
                 sub_status[k] = "deferred_budget"
                 sub_deferred.append(k)
                 sub_missing.append(f"{k}:deferred_budget")
@@ -477,9 +518,38 @@ class DoubanClient(BaseSourceClient):
                 continue
 
             if protection_hit:
+                _preserve_same_binding_old_field(k)
                 sub_status[k] = "skipped_protected"
                 sub_missing.append(f"{k}:skipped_protected")
                 continue
+
+            billed_sub_quota = False
+            if bill_per_subrequest and not force_optional and only_targets is None:
+                op_name_k = f"douban_sub_{k}"
+                if rate_circuit_manager.is_source_blocked_or_cooling("douban") or rate_circuit_manager.is_source_blocked_or_cooling("douban", operation=op_name_k):
+                    protection_hit = True
+                    _preserve_same_binding_old_field(k)
+                    sub_status[k] = "circuit_open"
+                    sub_missing.append(f"{k}:circuit_open")
+                    continue
+                sub_allowed, _ = await rate_circuit_manager.check_optional_budget_async(
+                    "douban",
+                    is_aged_guaranteed=is_aged_optional,
+                    consume=True,
+                )
+                if not sub_allowed:
+                    _preserve_same_binding_old_field(k)
+                    ramp_on, _ = rate_circuit_manager.is_search_ramp_up_active("douban")
+                    if ramp_on:
+                        _DOUBAN_REDUCTION_STATS["optional_ramp_deferred"] += 1
+                    sub_status[k] = "deferred_budget"
+                    sub_deferred.append(k)
+                    sub_missing.append(f"{k}:deferred_budget")
+                    _DOUBAN_REDUCTION_STATS["subresources_deferred"] += 1
+                    continue
+                billed_sub_quota = True
+                _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] += 1
+
             try:
                 _DOUBAN_REDUCTION_STATS["subresources_refetched"] += 1
                 if mode == "text":
@@ -496,8 +566,7 @@ class DoubanClient(BaseSourceClient):
                         sub_fetched_at[k] = now_iso
                     else:
                         # v1.2.12 H3：无有效影片信息表格不得标 ok，保留同一绑定的旧值与缺口，不覆盖时间戳
-                        if isinstance(prev_raw.get("_desc_map"), dict) and prev_raw["_desc_map"] and "_desc_map" not in data:
-                            data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
+                        _preserve_same_binding_old_field(k)
                         sub_status[k] = "empty_payload"
                         sub_missing.append(f"{k}:empty_payload")
                 else:
@@ -524,19 +593,27 @@ class DoubanClient(BaseSourceClient):
                             sub_fetched_at[k] = now_iso
                         else:
                             # v1.2.12 H3：空对象或缺关键字段标 empty_payload，保留同一绑定旧值与时间戳，保留缺口
-                            prev_field_val = prev_raw.get(f"_{k}_detail")
-                            if isinstance(prev_field_val, dict) and prev_field_val and f"_{k}_detail" not in data:
-                                data[f"_{k}_detail"] = copy.deepcopy(prev_field_val)
+                            _preserve_same_binding_old_field(k)
                             sub_status[k] = "empty_payload"
                             sub_missing.append(f"{k}:empty_payload")
                     else:
+                        _preserve_same_binding_old_field(k)
                         sub_status[k] = "invalid_payload"
                         sub_missing.append(f"{k}:invalid_payload")
             except CircuitOpenError:
+                # 未实际发出 HTTP 请求：退回已预扣的可选额度并计数归位
+                _DOUBAN_REDUCTION_STATS["subresources_refetched"] = max(0, _DOUBAN_REDUCTION_STATS["subresources_refetched"] - 1)
+                if billed_sub_quota:
+                    await rate_circuit_manager.refund_optional_budget_async("douban")
+                    _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] = max(
+                        0, _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] - 1
+                    )
                 protection_hit = True
+                _preserve_same_binding_old_field(k)
                 sub_status[k] = "circuit_open"
                 sub_missing.append(f"{k}:circuit_open")
             except SourceFetchError as exc:
+                _preserve_same_binding_old_field(k)
                 if exc.is_blocked or exc.status_code in (403, 418):
                     protection_hit = True
                     sub_status[k] = f"blocked_{exc.status_code or 'risk'}"
@@ -553,6 +630,7 @@ class DoubanClient(BaseSourceClient):
                     sub_status[k] = f"error_{exc.status_code or exc.error_kind}"
                     sub_missing.append(f"{k}:{exc.status_code or exc.error_kind}")
             except Exception as exc:
+                _preserve_same_binding_old_field(k)
                 sub_status[k] = f"error_{type(exc).__name__}"
                 sub_missing.append(f"{k}:{type(exc).__name__}")
 
