@@ -195,6 +195,10 @@ class _CircuitState:
     op_timeout_clean_windows: dict[str, int] = field(default_factory=dict)
     optional_budget_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     last_shared_sync_epoch: float = 0.0
+    last_trip_was_risk: bool = False
+    recovered_from_403_at_epoch: float = 0.0
+    ramp_last_search_epoch: float = 0.0
+    search_ramp_deferred_count: int = 0
     last_risk_error: str = ""
     last_risk_at: str | None = None
     channel_stats: dict[str, int] = field(default_factory=dict)
@@ -254,6 +258,47 @@ class SourceRateAndCircuitManager:
         self._policy_sync_error: str = ""
         self._coordination_degraded: bool = False
         self._shared_sync_cache: dict[str, float] = {}
+        # v1.2.12 H8：403/418 恢复爬坡节流配置 (duration_sec, search_interval_sec)，只收紧不突破 0.2 req/s 总限速
+        self._search_ramp_configs: dict[str, tuple[int, int]] = {"douban": (600, 120)}
+
+    def configure_search_ramp(self, source: str, *, duration_seconds: int = 600, interval_seconds: int = 120) -> None:
+        dur = max(0, min(3600, int(duration_seconds)))
+        itv = max(10, min(600, int(interval_seconds)))
+        self._search_ramp_configs[str(source)] = (dur, itv)
+
+    def is_search_ramp_up_active(self, source: str = "douban", *, now_epoch: float | None = None) -> tuple[bool, float]:
+        circuit = self._circuits.get(source)
+        if circuit is None or circuit.recovered_from_403_at_epoch <= 0:
+            return False, 0.0
+        dur, _ = self._search_ramp_configs.get(source, (0, 120))
+        if dur <= 0:
+            return False, 0.0
+        ref_ep = time.time() if now_epoch is None else float(now_epoch)
+        rem = (circuit.recovered_from_403_at_epoch + float(dur)) - ref_ep
+        if rem <= 0:
+            return False, 0.0
+        return True, rem
+
+    def _schedule_shared_ramp_publish(self, source: str, recovered_at_epoch: float) -> None:
+        if recovered_at_epoch <= 0 or not (get_settings().redis_url or "").strip():
+            return
+        dur, _ = self._search_ramp_configs.get(source, (600, 120))
+        if dur <= 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._publish_shared_ramp(source, recovered_at_epoch, dur + 15))
+        except RuntimeError:
+            pass
+
+    async def _publish_shared_ramp(self, source: str, recovered_at_epoch: float, ttl_sec: int) -> None:
+        client = cache._get_redis_client()
+        if client is None:
+            return
+        try:
+            await client.set(f"mediadb:ramp:{source}", f"{recovered_at_epoch:.3f}", ex=max(10, int(ttl_sec)))
+        except Exception:
+            pass
 
     def set_applied_sources_revision(self, revision: int, sync_error: str = "") -> None:
         self._applied_sources_revision = max(1, int(revision or 1))
@@ -610,6 +655,15 @@ class SourceRateAndCircuitManager:
                     op_until = float(op_parts[0])
                     if op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
                         circuit.operation_cooldowns[operation] = op_until
+            raw_ramp = await client.get(f"mediadb:ramp:{source}")
+            if raw_ramp:
+                rval = raw_ramp.decode("utf-8", errors="ignore") if isinstance(raw_ramp, (bytes, bytearray)) else str(raw_ramp)
+                try:
+                    ramp_ep = float(rval.strip())
+                    if ramp_ep > circuit.recovered_from_403_at_epoch:
+                        circuit.recovered_from_403_at_epoch = ramp_ep
+                except ValueError:
+                    pass
             circuit.last_shared_sync_epoch = now_epoch
             self._coordination_degraded = False
         except Exception:
@@ -708,6 +762,25 @@ class SourceRateAndCircuitManager:
                 )
             elif op_key in circuit.operation_cooldowns:
                 circuit.operation_cooldowns.pop(op_key, None)
+
+        # 2.5 v1.2.12 H8：403/418 恢复爬坡期对搜索操作实施节流，优先保留容量给已绑定作品详情核验
+        if circuit.status == "closed" and op_key == "douban_search":
+            ramp_active, _ = self.is_search_ramp_up_active(source, now_epoch=now_epoch)
+            if ramp_active:
+                _, ramp_itv = self._search_ramp_configs.get(source, (600, 120))
+                if circuit.ramp_last_search_epoch > 0 and (now_epoch - circuit.ramp_last_search_epoch) < float(ramp_itv):
+                    rem_ramp = float(ramp_itv) - (now_epoch - circuit.ramp_last_search_epoch)
+                    if count_skip:
+                        circuit.blocked_skips += 1
+                        circuit.rejected_count += 1
+                        circuit.search_ramp_deferred_count += 1
+                    raise CircuitOpenError(
+                        source,
+                        max(1, int(rem_ramp + 0.999)),
+                        "豆瓣 403/418 恢复爬坡期暂缓非紧急搜索",
+                        operation=op_key,
+                        retry_after_at=datetime.fromtimestamp(now_epoch + rem_ramp, tz=timezone.utc),
+                    )
 
         # 3. 半开单探测校验（含过期自动回收）
         is_probe = False
@@ -833,6 +906,10 @@ class SourceRateAndCircuitManager:
             circuit.admitted_count += 1
             circuit.sent_count += 1
             circuit.total_requests += 1
+            if operation == "douban_search":
+                ramp_active, _ = self.is_search_ramp_up_active(source)
+                if ramp_active:
+                    circuit.ramp_last_search_epoch = time.time()
             if is_redirect_hop:
                 circuit.redirect_hops_count += 1
             if is_retry:
@@ -955,6 +1032,7 @@ class SourceRateAndCircuitManager:
 
         if circuit.status == "half_open":
             rel_tok = circuit.half_open_probe_token
+            was_risk_trip = bool(circuit.last_trip_was_risk)
             circuit.consecutive_failures = 0
             circuit.status = "closed"
             circuit.opened_at = None
@@ -962,7 +1040,13 @@ class SourceRateAndCircuitManager:
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
+            circuit.last_trip_was_risk = False
             circuit.generation += 1
+            if was_risk_trip and source in self._search_ramp_configs and self._search_ramp_configs[source][0] > 0:
+                now_rec_ep = time.time()
+                circuit.recovered_from_403_at_epoch = now_rec_ep
+                circuit.ramp_last_search_epoch = 0.0
+                self._schedule_shared_ramp_publish(source, now_rec_ep)
             if not is_404:
                 circuit.last_error = ""
             if rel_tok:
@@ -1145,6 +1229,10 @@ class SourceRateAndCircuitManager:
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
+            if is_risk_block or status_code in (403, 418):
+                circuit.last_trip_was_risk = True
+                circuit.recovered_from_403_at_epoch = 0.0
+                circuit.ramp_last_search_epoch = 0.0
             circuit.generation += 1
             circuit.last_risk_error = safe_err
             circuit.last_risk_at = now_iso
@@ -1185,6 +1273,9 @@ class SourceRateAndCircuitManager:
         circuit.half_open_probe_in_flight = False
         circuit.half_open_probe_started_at = None
         circuit.half_open_probe_token = ""
+        circuit.last_trip_was_risk = False
+        circuit.recovered_from_403_at_epoch = 0.0
+        circuit.ramp_last_search_epoch = 0.0
         circuit.last_error = ""
         circuit.generation += 1
         if rel_tok:
@@ -1226,8 +1317,12 @@ class SourceRateAndCircuitManager:
                 if dq429:
                     op_429_5m[op_k] = len(dq429)
             op_timeout_deg = {k: bool(v) for k, v in circuit.op_timeout_degraded.items() if v}
+            ramp_active, ramp_rem = self.is_search_ramp_up_active(source, now_epoch=now_epoch)
             out[source] = {
                 "status": status,
+                "search_ramp_active": ramp_active,
+                "search_ramp_remaining_seconds": int(ramp_rem) if ramp_active else 0,
+                "search_ramp_deferred_count": circuit.search_ramp_deferred_count,
                 "rate_per_sec": policy.rate_per_sec,
                 "jitter_max_sec": policy.jitter_max_sec,
                 "cooldown_seconds": policy.cooldown_seconds,

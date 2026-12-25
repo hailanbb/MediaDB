@@ -28,7 +28,11 @@ from app.core.usage_buffer import usage_buffer
 from app.db.init_db import ALLOWED_SOURCES, build_default_runtime_config, get_setting_value
 from app.db.models import DailyHealingStats, ExternalLink, IngestJobItem, Season, Work, WorkChangeLog, WorkRecheckGap
 from app.db.session import get_engine, get_session_factory
-from app.services.emby_sync import evaluate_emby_expansion_gate, sync_from_emby_server
+from app.services.emby_sync import (
+    evaluate_emby_expansion_gate,
+    make_emby_gate_hold_decision,
+    sync_from_emby_server,
+)
 from app.services.fusion import recalculate_season_aggregates, record_work_change
 from app.services.gaps import (
     GAP_STATUS_OPEN,
@@ -45,7 +49,11 @@ from app.services.ingest_jobs import (
     recover_pending_ingest_items,
     wake_local_worker_if_running,
 )
-from app.services.poster_storage import reconcile_storage_stats
+from app.services.poster_storage import (
+    get_last_reconcile_duration_ms,
+    reconcile_storage_stats,
+    trigger_background_reconcile_async,
+)
 from app.services.search import sync_meilisearch_from_changelog
 
 logger = logging.getLogger("mediadb.scheduler")
@@ -87,6 +95,8 @@ class PatrolScheduler:
         self._last_error: str = ""
         self._last_error_at: str | None = None
         self._last_poster_reconcile_at: datetime | None = None
+        self._patrol_interval_seconds: float = 300.0
+        self._last_emby_receipt: dict[str, Any] = {}
 
     def register_queue_handlers(self) -> None:
         task_queue.register_handler("enrich_work", handle_enrich_task)
@@ -111,7 +121,10 @@ class PatrolScheduler:
             self._task = None
 
     async def _loop(self) -> None:
+        """v1.2.12 H7：按单调时钟严格对齐 300 秒节拍，错过节拍直接跳到下一次，绝不并发补跑"""
         await asyncio.sleep(15)
+        interval = max(0.01, float(self._patrol_interval_seconds or 300.0))
+        next_tick = time.monotonic()
         while self._running:
             try:
                 await self.run_once(include_trending=True, include_emby=True)
@@ -128,7 +141,12 @@ class PatrolScheduler:
                     last_error=self._last_error,
                     mark_success=False,
                 )
-            await asyncio.sleep(300)
+            now_m = time.monotonic()
+            while next_tick <= now_m:
+                next_tick += interval
+            sleep_s = max(0.0, next_tick - now_m)
+            if sleep_s > 0:
+                await asyncio.sleep(sleep_s)
 
     def _refresh_source_daily_budget_state(
         self,
@@ -277,6 +295,7 @@ class PatrolScheduler:
 
             renew_task = asyncio.create_task(_renew_redis_lock())
 
+        t_cycle0 = time.perf_counter()
         try:
             async with factory() as session:
                 res = await self._run_once_locked(
@@ -287,8 +306,30 @@ class PatrolScheduler:
                     include_emby=include_emby,
                 )
             # 巡检会话已释放后再执行 Emby 外部 HTTP 差量同步，避免长外部请求占用巡检数据库事务
+            emby_ms: float | None = None
             if res.pop("_run_emby_sync", False):
+                emby_gate_decision = res.pop("_emby_gate_decision", None) or make_emby_gate_hold_decision(
+                    ["巡检未生成有效门槛决策，默认拒绝自动放行"]
+                )
                 emby_gate_hold = res.pop("_emby_auto_hold_reasons", [])
+
+                async def _reeval_emby_gate(emby_sess: Any) -> dict[str, Any]:
+                    tele_fresh = await build_aggregated_runtime_telemetry(
+                        emby_sess,
+                        ALLOWED_SOURCES,
+                        local_scheduler_status=self.status(),
+                    )
+                    trend_fresh = await asyncio.to_thread(
+                        patrol_trend,
+                        get_settings().logs_dir,
+                        datetime.fromisoformat(tele_fresh["snapshot_generated_at"]),
+                        tele_fresh["adjudication_healing"],
+                    )
+                    gate_fresh = evaluate_emby_expansion_gate(tele_fresh, trend_fresh)
+                    self._last_emby_gate = gate_fresh
+                    return gate_fresh
+
+                t_emby0 = time.perf_counter()
                 try:
                     async with factory() as emby_session:
                         emby_res = await sync_from_emby_server(
@@ -296,13 +337,34 @@ class PatrolScheduler:
                             mode="delta",
                             triggered_by="scheduler",
                             auto_hold_reasons=emby_gate_hold if emby_gate_hold else None,
+                            gate_decision=emby_gate_decision,
+                            gate_reevaluator=_reeval_emby_gate,
+                            enforce_gate=True,
                         )
                     if emby_res.get("ok"):
                         self._last_emby_sync_at = now
                         self._last_emby_enqueued = int(emby_res.get("enqueued") or 0)
+                        self._last_emby_receipt = {
+                            "run_id": emby_res.get("run_id"),
+                            "decision_id": emby_res.get("decision_id"),
+                            "gate": emby_res.get("gate"),
+                            "enqueued": int(emby_res.get("enqueued") or 0),
+                            "hold_reason": emby_res.get("hold_reason") or "",
+                            "staged_remaining_count": int(emby_res.get("staged_remaining_count") or 0),
+                        }
                     res["emby_sync"] = emby_res
                 except Exception as exc:
                     res["emby_sync"] = {"ok": False, "error": str(exc)}
+                finally:
+                    emby_ms = round((time.perf_counter() - t_emby0) * 1000.0, 1)
+            else:
+                res.pop("_emby_gate_decision", None)
+                res.pop("_emby_auto_hold_reasons", None)
+
+            cycle_total_ms = round((time.perf_counter() - t_cycle0) * 1000.0, 1)
+            self._last_cycle_timings_ms["emby_ms"] = emby_ms if emby_ms is not None else 0.0
+            self._last_cycle_timings_ms["poster_reconcile_ms"] = get_last_reconcile_duration_ms()
+            self._last_cycle_timings_ms["cycle_total_ms"] = cycle_total_ms
             self._last_error = ""
             st_full = self.status()
             await upsert_service_heartbeat(
@@ -473,10 +535,21 @@ class PatrolScheduler:
             skipped_paused = 0
             skipped_inflight = 0
 
-            # 4.2 节：每轮显式批量同步整源与关键操作级冷却（Redis 跨进程实时可见）
+            # v1.2.12 H5/H8：同步豆瓣恢复爬坡参数，并补齐评分与影片信息子资源操作的跨进程冷却同步
+            rate_circuit_manager.configure_search_ramp(
+                "douban",
+                duration_seconds=int(sched_cfg.get("douban_search_ramp_duration_seconds", 600)),
+                interval_seconds=int(sched_cfg.get("douban_search_ramp_interval_seconds", 120)),
+            )
             ops_to_sync: dict[str, tuple[str, ...]] = {
                 "tmdb": ("tmdb_detail", "tmdb_season"),
-                "douban": ("douban_search", "douban_subject", "douban_sub_celebrities"),
+                "douban": (
+                    "douban_search",
+                    "douban_subject",
+                    "douban_sub_celebrities",
+                    "douban_sub_desc_html",
+                    "douban_sub_rating",
+                ),
                 "neodb": ("neodb_fetch_external", "neodb_fetch_uuid"),
                 "bangumi": ("bangumi_subject", "bangumi_search"),
             }
@@ -572,8 +645,8 @@ class PatrolScheduler:
                         )
                     )
 
-                # 原方案 P0-3：对普通复核到期候选实施有界续扫（最多 3 页按 (next_check_at, id) 推进），避免前 300 冷却挡住后续可执行作品
-                eligible_recheck: list[tuple[str, int, dict[str, Any], int]] = []
+                # 原方案 P0-3 + v1.2.12 H9：对普通复核到期候选实施有界续扫，并记录是否已有豆瓣绑定供恢复后优先派发
+                eligible_recheck: list[tuple[str, int, dict[str, Any], int, bool]] = []
                 cursor_nc: datetime | None = None
                 cursor_id: int = 0
                 for _scan_page in range(3):
@@ -695,10 +768,23 @@ class PatrolScheduler:
                             if ref_dt is not None and ref_dt.tzinfo is None:
                                 ref_dt = ref_dt.replace(tzinfo=timezone.utc)
                             wait_s = max(0, int((now - ref_dt).total_seconds())) if ref_dt is not None else 0
-                            eligible_recheck.append((w.media_type, int(w.tmdb_id), scope, wait_s))
+                            w_bound_srcs = bound_work_srcs.get(int(w.id)) or set()
+                            w_bound_s = bound_season_srcs.get(int(w.id)) or set()
+                            has_db_binding = ("douban" in w_bound_srcs) or any(bs == "douban" for _, bs in w_bound_s)
+                            needs_db_search = any(
+                                g.status == GAP_STATUS_OPEN and g.source == "douban" and not has_db_binding
+                                for g in w_gaps
+                            )
+                            is_bound_first = not needs_db_search
+                            eligible_recheck.append((w.media_type, int(w.tmdb_id), scope, wait_s, is_bound_first))
 
                     if len(eligible_recheck) >= patrol_batch_limit or len(recheck_page_rows) < scan_limit:
                         break
+
+                # v1.2.12 H9：恢复后优先派发已有豆瓣绑定的最老作品（只需详情请求），未绑定需搜索的排在后面
+                douban_ramp_active, _ = rate_circuit_manager.is_search_ramp_up_active("douban")
+                if eligible_recheck and (douban_ramp_active or any(item[4] for item in eligible_recheck)):
+                    eligible_recheck.sort(key=lambda item: (0 if item[4] else 1, -item[3]))
 
                 eligible_fresh: list[tuple[str, int, dict[str, Any]]] = []
                 for w in freshness_due_rows:
@@ -744,7 +830,7 @@ class PatrolScheduler:
                 # 原方案 P0-3：积压期按等待年龄提权但限制单轮提权份额（≤ 50%），避免复核把高优池全部占满
                 max_promote_high = max(1, (len(recheck_chosen) + 1) // 2)
                 promoted_high_cnt = 0
-                for mt, tid, sc, wait_s in recheck_chosen:
+                for mt, tid, sc, wait_s, _bound_first in recheck_chosen:
                     if not backlog_elevated:
                         recheck_high.append((mt, tid, sc))
                     elif wait_s >= promote_overdue_sec and promoted_high_cnt < max_promote_high:
@@ -866,26 +952,31 @@ class PatrolScheduler:
             await wake_local_worker_if_running(patrol_wake_targets)
 
         # 顺带回收租约超时的持久化明细；仅消费进程才唤醒本地队列（独立 scheduler 不塞本地内存队列）
+        t_rec0 = time.perf_counter()
         recovery_res = await recover_pending_ingest_items(
             reclaim_other_owners=False,
             wake_queue=get_settings().effective_enable_workers and task_queue.is_running,
             check_legacy_jobs=False,
         )
+        recovery_ms = round((time.perf_counter() - t_rec0) * 1000.0, 1)
 
         if should_trending:
             trending_res = await sync_trending_auto()
             self._last_trending_at = now
 
-        # 定期后台校对海报磁盘统计持久化快照（每 60 分钟最多 1 次，避免日常读取阻塞）
-        if self._last_poster_reconcile_at is None or (now - self._last_poster_reconcile_at) >= timedelta(minutes=60):
+        # v1.2.12 H7：海报磁盘对账降频为每 6 小时异步非阻塞后台触发，绝不阻塞巡检主循环节拍
+        if self._last_poster_reconcile_at is None or (now - self._last_poster_reconcile_at) >= timedelta(hours=6):
             try:
-                await asyncio.to_thread(reconcile_storage_stats)
-                self._last_poster_reconcile_at = now
+                started_rec = await trigger_background_reconcile_async()
+                if started_rec:
+                    self._last_poster_reconcile_at = now
             except Exception:
                 pass
 
         t_diag0 = time.perf_counter()
-        emby_auto_hold_reasons: list[str] = []
+        # v1.2.12 H1：默认初始化为 fail-closed 暂缓决策，确保诊断抛异常时绝不误放行新批次
+        emby_gate_decision: dict[str, Any] = make_emby_gate_hold_decision(["本轮诊断评估异常，默认拒绝自动放行"])
+        emby_auto_hold_reasons: list[str] = list(emby_gate_decision["reasons"])
         self._last_patrol_at = now.isoformat()
         logger.info(
             "Patrol cycle finished: dispatched=%d, skipped_cooling=%d, skipped_paused=%d, skipped_inflight=%d, airtime_refreshed=%d, airtime_changed=%d, oldest_overdue=%ds(%s), recheck_oldest=%ds",
@@ -948,13 +1039,21 @@ class PatrolScheduler:
 
             gate_eval = evaluate_emby_expansion_gate(tele, self._recheck_trend)
             self._last_emby_gate = gate_eval
-            if gate_eval.get("gate") == "hold":
-                emby_auto_hold_reasons = list(gate_eval.get("reasons") or [])
+            emby_gate_decision = gate_eval
+            # v1.2.12 H1：确保顶层与嵌套快照携带完全一致的本轮决策（同一 decision_id），绝不带出上一帧旧值
+            tele["emby_expansion_gate"] = gate_eval
+            tele["scheduler"]["emby_expansion_gate"] = gate_eval
+            if gate_eval.get("gate") != "pilot_ready":
+                emby_auto_hold_reasons = list(gate_eval.get("reasons") or [f"门槛状态 {gate_eval.get('gate')} 不允许自动放行"])
+            else:
+                emby_auto_hold_reasons = []
 
             diag_ms = round((time.perf_counter() - t_diag0) * 1000.0, 1)
             self._last_cycle_timings_ms = {
                 "patrol_select_ms": patrol_select_ms,
+                "recovery_ms": recovery_ms,
                 "diag_ms": diag_ms,
+                "poster_reconcile_ms": get_last_reconcile_duration_ms(),
             }
             ident = get_settings().effective_build_identity()
             inst_id = get_process_instance_id("scheduler")
@@ -982,6 +1081,9 @@ class PatrolScheduler:
                     },
                     "operation_deltas": op_deltas,
                     "emby_expansion_gate": gate_eval,
+                    "last_emby_receipt": dict(self._last_emby_receipt),
+                    "douban_reduction": tele.get("douban_reduction") or {},
+                    "mediaflow_mapping": tele.get("mediaflow_mapping") or {},
                     "adjudication_healing": tele["adjudication_healing"],
                     "queue": tele["queue"],
                     "sources_health": tele["sources_health"],
@@ -990,6 +1092,9 @@ class PatrolScheduler:
                 instance_id=inst_id,
             )
         except Exception as diag_exc:
+            emby_gate_decision = make_emby_gate_hold_decision([f"诊断评估异常，默认拒绝自动放行: {str(diag_exc)[:120]}"])
+            emby_auto_hold_reasons = list(emby_gate_decision["reasons"])
+            self._last_emby_gate = emby_gate_decision
             logger.warning("Failed to refresh weekly diagnostic summary: %s", diag_exc)
 
         return {
@@ -1009,6 +1114,7 @@ class PatrolScheduler:
             "trending": trending_res,
             "emby_sync": emby_res,
             "_run_emby_sync": should_emby,
+            "_emby_gate_decision": emby_gate_decision,
             "_emby_auto_hold_reasons": emby_auto_hold_reasons,
         }
 

@@ -503,13 +503,28 @@ async def build_aggregated_runtime_telemetry(
         if isinstance(sh, dict):
             remote_snaps.append((row.role, str(row.instance_id or row.service_key), alive, upd_epoch, sh))
 
-    split_mode = settings.normalized_app_role in ("api", "candidate")
-    telemetry_incomplete = bool(split_mode and not worker_hb_alive)
+    # v1.2.12 H1：独立 scheduler 进程也属于分进程模式，必须检测 worker 心跳离线（修复仅 api/candidate 填充 missing_roles 的漏口）
+    app_role = settings.normalized_app_role
+    split_mode = app_role in ("api", "candidate", "scheduler")
+    if app_role == "all":
+        effective_worker_alive = bool(worker_hb_alive or settings.effective_enable_workers)
+        effective_scheduler_alive = True
+    elif app_role == "scheduler":
+        effective_worker_alive = bool(worker_hb_alive)
+        effective_scheduler_alive = True
+    elif app_role == "worker":
+        effective_worker_alive = True
+        effective_scheduler_alive = bool(scheduler_hb_alive)
+    else:
+        effective_worker_alive = bool(worker_hb_alive)
+        effective_scheduler_alive = bool(scheduler_hb_alive)
+
+    telemetry_incomplete = bool(split_mode and not effective_worker_alive)
     missing_roles: list[str] = []
     if split_mode:
-        if not worker_hb_alive:
+        if not effective_worker_alive:
             missing_roles.append("worker")
-        if not scheduler_hb_alive:
+        if not effective_scheduler_alive:
             missing_roles.append("scheduler")
 
     sampled_roles_set: set[str] = {settings.normalized_app_role}
@@ -1273,8 +1288,8 @@ async def build_aggregated_runtime_telemetry(
         "worker_sync_error": str(worker_meta.get("policy_sync_error") or "") if worker_meta else "",
         "scheduler_applied_revision": scheduler_meta.get("applied_sources_revision") if scheduler_meta else None,
         "scheduler_sync_error": str(scheduler_meta.get("policy_sync_error") or "") if scheduler_meta else "",
-        "worker_alive": worker_hb_alive,
-        "scheduler_alive": scheduler_hb_alive,
+        "worker_alive": effective_worker_alive,
+        "scheduler_alive": effective_scheduler_alive,
     }
 
     today_four_req = sum(int((merged_sources.get(src) or {}).get("today_requests") or 0) for src in allowed_sources)
@@ -1290,11 +1305,20 @@ async def build_aggregated_runtime_telemetry(
     from app.services.mediaflow_metadata import get_mediaflow_mapping_stats
     from app.sources.douban import get_douban_reduction_stats
 
-    douban_reduction = dict(get_douban_reduction_stats())
+    douban_reduction = {
+        k: (dict(v) if isinstance(v, dict) else v) for k, v in get_douban_reduction_stats().items()
+    }
     remote_db_red = worker_meta.get("douban_reduction_stats") if (worker_meta and worker_hb_alive) else None
     if isinstance(remote_db_red, dict):
         for rk, rv in remote_db_red.items():
-            douban_reduction[str(rk)] = int(douban_reduction.get(str(rk), 0)) + int(rv or 0)
+            rk_s = str(rk)
+            if isinstance(rv, dict):
+                base_map = dict(douban_reduction.get(rk_s) or {}) if isinstance(douban_reduction.get(rk_s), dict) else {}
+                for sub_k, sub_v in rv.items():
+                    base_map[str(sub_k)] = int(base_map.get(str(sub_k), 0)) + int(sub_v or 0)
+                douban_reduction[rk_s] = base_map
+            else:
+                douban_reduction[rk_s] = int(douban_reduction.get(rk_s, 0) or 0) + int(rv or 0)
 
     mf_mapping = get_mediaflow_mapping_stats(settings_kv.get("runtime_config") if isinstance(settings_kv.get("runtime_config"), dict) else None)
     remote_mf_map = worker_meta.get("mediaflow_mapping_stats") if (worker_meta and worker_hb_alive) else None
@@ -1340,6 +1364,8 @@ async def build_aggregated_runtime_telemetry(
         "snapshot_generated_at": now.isoformat(),
         "roles_freshness": roles_freshness,
         "missing_roles": missing_roles,
+        "worker_online": effective_worker_alive,
+        "telemetry_incomplete": telemetry_incomplete,
         "policy_sync": policy_sync,
         "sources_health": merged_sources,
         "image_hosts": rate_circuit_manager.snapshot_image_host_stats(),
@@ -1351,7 +1377,10 @@ async def build_aggregated_runtime_telemetry(
         "douban_reduction": douban_reduction,
         "mediaflow_mapping": mf_mapping,
     }
-    tele_out["emby_expansion_gate"] = evaluate_emby_expansion_gate(
+    gate_now = evaluate_emby_expansion_gate(
         tele_out, eff_sched.get("recheck_trend") if isinstance(eff_sched.get("recheck_trend"), dict) else None
     )
+    tele_out["emby_expansion_gate"] = gate_now
+    if isinstance(tele_out.get("scheduler"), dict):
+        tele_out["scheduler"]["emby_expansion_gate"] = gate_now
     return tele_out

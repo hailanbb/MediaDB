@@ -18,25 +18,78 @@ _DOUBAN_INFLIGHT_SUBJECTS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str, str], asyncio.Future[dict[str, Any]]]
 ] = weakref.WeakKeyDictionary()
 
+# v1.2.12 H8：按事件循环隔离的豆瓣同名并发搜索单飞合并表
+_DOUBAN_INFLIGHT_SEARCHES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, str, int, int], asyncio.Future[list[dict[str, Any]]]]
+] = weakref.WeakKeyDictionary()
+
 # 豆瓣请求减量与延期分列统计（严格区分“确认免抓”与“预算暂缓”，绝不混淆）
 _DOUBAN_REDUCTION_STATS: dict[str, int] = {
     "singleflight_merged": 0,
+    "search_singleflight_merged": 0,
     "subresources_reused_saved": 0,
     "subresources_deferred": 0,
     "subresources_refetched": 0,
     "celebrities_saved": 0,
     "desc_html_saved": 0,
     "rating_saved": 0,
+    "mapping_backoff_skipped": 0,
+    "protection_deferred_count": 0,
+    "protected_ready_preserved": 0,
+    "zero_req_cooling_rescheduled": 0,
+}
+
+_DOUBAN_SEARCH_REASON_STATS: dict[str, int] = {
+    "no_binding": 0,
+    "binding_invalid": 0,
+    "manual_unbind": 0,
+    "low_confidence": 0,
+    "new_work": 0,
+    "other": 0,
+}
+
+_DOUBAN_SEARCH_ORIGIN_STATS: dict[str, int] = {
+    "patrol_recheck": 0,
+    "patrol_airing": 0,
+    "patrol_freshness": 0,
+    "emby_batch": 0,
+    "user_explicit": 0,
+    "legacy_batch": 0,
+    "other": 0,
 }
 
 
-def get_douban_reduction_stats() -> dict[str, int]:
-    return dict(_DOUBAN_REDUCTION_STATS)
+def bump_douban_reduction_counter(key: str, delta: int = 1) -> None:
+    if key in _DOUBAN_REDUCTION_STATS:
+        _DOUBAN_REDUCTION_STATS[key] = int(_DOUBAN_REDUCTION_STATS.get(key, 0)) + int(delta)
+
+
+def record_douban_search_telemetry(*, search_reason: str = "", task_origin: str = "") -> None:
+    r = str(search_reason or "").strip().lower()
+    if r not in _DOUBAN_SEARCH_REASON_STATS:
+        r = "other"
+    _DOUBAN_SEARCH_REASON_STATS[r] += 1
+    o = str(task_origin or "").strip().lower()
+    if o not in _DOUBAN_SEARCH_ORIGIN_STATS:
+        o = "other"
+    _DOUBAN_SEARCH_ORIGIN_STATS[o] += 1
+
+
+def get_douban_reduction_stats() -> dict[str, Any]:
+    return {
+        **dict(_DOUBAN_REDUCTION_STATS),
+        "search_by_reason": dict(_DOUBAN_SEARCH_REASON_STATS),
+        "search_by_origin": dict(_DOUBAN_SEARCH_ORIGIN_STATS),
+    }
 
 
 def reset_douban_reduction_stats() -> None:
     for k in _DOUBAN_REDUCTION_STATS:
         _DOUBAN_REDUCTION_STATS[k] = 0
+    for k in _DOUBAN_SEARCH_REASON_STATS:
+        _DOUBAN_SEARCH_REASON_STATS[k] = 0
+    for k in _DOUBAN_SEARCH_ORIGIN_STATS:
+        _DOUBAN_SEARCH_ORIGIN_STATS[k] = 0
 
 MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48",
@@ -211,32 +264,88 @@ class DoubanClient(BaseSourceClient):
 
         raise SourceFetchError("douban", f"豆瓣条目 {douban_id} 获取失败: {last_err}", operation="douban_subject")
 
-    async def search_subject(self, keyword: str, count: int = 8) -> list[dict[str, Any]]:
-        """搜索豆瓣词条：空数组仅代表正常无匹配；熔断、403/418/429 及网络异常必须向上抛出"""
-        data = await self.request_json(
-            "GET",
-            "https://m.douban.com/rexxar/api/v2/search/weixin",
-            params={"q": keyword, "start": 0, "count": count},
-            headers=self._mobile_headers(),
-            retries=1,
-            operation="douban_search",
+    async def search_subject(
+        self,
+        keyword: str,
+        count: int = 8,
+        *,
+        media_type: str = "",
+        year: int | None = None,
+        season_number: int = -1,
+        search_reason: str = "",
+        task_origin: str = "",
+    ) -> list[dict[str, Any]]:
+        """
+        搜索豆瓣词条（v1.2.12 H8 单飞合并 + H11 异常响应严格拦截）：
+        - 同一规范化标题/年份/类型/季号在进程内的并发搜索只发一次真实请求，其余共享结果；
+        - 仅当返回 dict 且 items 为列表时按列表解析（空数组代表正常无匹配）；
+        - 返回非 dict、缺少 items 字段或 items 非列表均抛结构异常（严禁误判为“确认无匹配”销账）。
+        """
+        norm_kw = re.sub(r"\s+", " ", to_simplified(str(keyword or "")).strip()).lower()
+        sf_key = (
+            norm_kw,
+            str(year or ""),
+            str(media_type or "").strip().lower(),
+            int(season_number),
+            int(count),
         )
-        if not isinstance(data, dict):
-            return []
-        items = data.get("items") or []
-        out = []
-        for it in items:
-            target = it.get("target") or it
-            if target.get("id"):
-                out.append({
-                    "douban_id": str(target["id"]),
-                    "title": to_simplified(target.get("title") or ""),
-                    "year": target.get("year"),
-                    "type": target.get("type") or it.get("target_type") or "tv",
-                    "rating": (target.get("rating") or {}).get("value"),
-                    "url": f"https://movie.douban.com/subject/{target['id']}/",
-                })
-        return out
+        loop = asyncio.get_running_loop()
+        inflight_map = _DOUBAN_INFLIGHT_SEARCHES.setdefault(loop, {})
+        existing_fut = inflight_map.get(sf_key)
+        if existing_fut is not None:
+            _DOUBAN_REDUCTION_STATS["search_singleflight_merged"] += 1
+            shared = await asyncio.shield(existing_fut)
+            return copy.deepcopy(shared)
+
+        if search_reason or task_origin:
+            record_douban_search_telemetry(search_reason=search_reason, task_origin=task_origin)
+
+        fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
+        inflight_map[sf_key] = fut
+        try:
+            data = await self.request_json(
+                "GET",
+                "https://m.douban.com/rexxar/api/v2/search/weixin",
+                params={"q": keyword, "start": 0, "count": count},
+                headers=self._mobile_headers(),
+                retries=1,
+                operation="douban_search",
+            )
+            if not isinstance(data, dict) or "items" not in data or not isinstance(data.get("items"), list):
+                err_msg = "豆瓣搜索返回结构异常（缺少 items 列表）"
+                rate_circuit_manager.record_failure(
+                    "douban",
+                    err_msg,
+                    operation="douban_search",
+                    error_class="invalid_payload",
+                )
+                raise SourceFetchError("douban", err_msg, operation="douban_search", error_kind="invalid_payload")
+            items = data.get("items") or []
+            out: list[dict[str, Any]] = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                target = it.get("target") or it
+                if isinstance(target, dict) and target.get("id"):
+                    out.append({
+                        "douban_id": str(target["id"]),
+                        "title": to_simplified(target.get("title") or ""),
+                        "year": target.get("year"),
+                        "type": target.get("type") or it.get("target_type") or "tv",
+                        "rating": (target.get("rating") or {}).get("value") if isinstance(target.get("rating"), dict) else None,
+                        "url": f"https://movie.douban.com/subject/{target['id']}/",
+                    })
+            if not fut.done():
+                fut.set_result(out)
+            return copy.deepcopy(out)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+                _ = fut.exception()
+            raise
+        finally:
+            if inflight_map.get(sf_key) is fut:
+                inflight_map.pop(sf_key, None)
 
     async def search_tv(self, keyword: str, count: int = 8) -> list[dict[str, Any]]:
         return await self.search_subject(keyword, count=count)
@@ -297,9 +406,26 @@ class DoubanClient(BaseSourceClient):
             want = set(only_targets)
             plan = [item for item in plan if item[0] in want]
 
-        prev_raw = reuse_from if isinstance(reuse_from, dict) else {}
-        prev_fetched_at = dict(prev_raw.get("_subresource_fetched_at") or {}) if isinstance(prev_raw.get("_subresource_fetched_at"), dict) else {}
-        reusable_set = set(reusable_targets or set())
+        # v1.2.12 H4 入口二次防御：校验 reuse_from 的条目 ID 必须与当前 douban_id 严格一致，不一致或缺失则隔离旧值绝不跨条目复制
+        target_did = str(douban_id or "").strip()
+        raw_reuse = reuse_from if isinstance(reuse_from, dict) else {}
+        reuse_did = str(raw_reuse.get("id") or raw_reuse.get("douban_id") or "").strip()
+        if raw_reuse and target_did and reuse_did == target_did:
+            prev_raw = raw_reuse
+            reusable_set = set(reusable_targets or set())
+        else:
+            prev_raw = {}
+            reusable_set = set()
+
+        prev_fetched_at = (
+            dict(prev_raw.get("_subresource_fetched_at") or {})
+            if isinstance(prev_raw.get("_subresource_fetched_at"), dict)
+            else {}
+        )
+        if not prev_fetched_at and isinstance(data.get("_subresource_fetched_at"), dict):
+            data_did = str(data.get("id") or data.get("douban_id") or "").strip()
+            if not data_did or data_did == target_did:
+                prev_fetched_at = dict(data.get("_subresource_fetched_at") or {})
         now_iso = datetime.now(timezone.utc).isoformat()
 
         sub_status: dict[str, str] = {}
@@ -363,10 +489,17 @@ class DoubanClient(BaseSourceClient):
                         operation=f"douban_sub_{k}",
                         target_key=tk,
                     )
-                    if "<table" in txt:
-                        data["_desc_map"] = self._parse_h5_desc_table(txt)
-                    sub_status[k] = "ok"
-                    sub_fetched_at[k] = now_iso
+                    parsed_desc = self._parse_h5_desc_table(txt) if (isinstance(txt, str) and "<table" in txt) else {}
+                    if parsed_desc:
+                        data["_desc_map"] = parsed_desc
+                        sub_status[k] = "ok"
+                        sub_fetched_at[k] = now_iso
+                    else:
+                        # v1.2.12 H3：无有效影片信息表格不得标 ok，保留同一绑定的旧值与缺口，不覆盖时间戳
+                        if isinstance(prev_raw.get("_desc_map"), dict) and prev_raw["_desc_map"] and "_desc_map" not in data:
+                            data["_desc_map"] = copy.deepcopy(prev_raw["_desc_map"])
+                        sub_status[k] = "empty_payload"
+                        sub_missing.append(f"{k}:empty_payload")
                 else:
                     j = await self.request_json(
                         "GET",
@@ -377,9 +510,25 @@ class DoubanClient(BaseSourceClient):
                         target_key=tk,
                     )
                     if isinstance(j, dict):
-                        data[f"_{k}_detail"] = j
-                        sub_status[k] = "ok"
-                        sub_fetched_at[k] = now_iso
+                        if k == "celebrities":
+                            has_valid_payload = bool(j.get("actors") or j.get("directors") or j.get("writers"))
+                        elif k == "rating":
+                            stats_v = j.get("stats")
+                            has_valid_payload = isinstance(stats_v, list) and len(stats_v) == 5
+                        else:
+                            has_valid_payload = bool(j)
+
+                        if has_valid_payload:
+                            data[f"_{k}_detail"] = j
+                            sub_status[k] = "ok"
+                            sub_fetched_at[k] = now_iso
+                        else:
+                            # v1.2.12 H3：空对象或缺关键字段标 empty_payload，保留同一绑定旧值与时间戳，保留缺口
+                            prev_field_val = prev_raw.get(f"_{k}_detail")
+                            if isinstance(prev_field_val, dict) and prev_field_val and f"_{k}_detail" not in data:
+                                data[f"_{k}_detail"] = copy.deepcopy(prev_field_val)
+                            sub_status[k] = "empty_payload"
+                            sub_missing.append(f"{k}:empty_payload")
                     else:
                         sub_status[k] = "invalid_payload"
                         sub_missing.append(f"{k}:invalid_payload")
@@ -430,10 +579,24 @@ class DoubanClient(BaseSourceClient):
         media_type: str = "tv",
         only_targets: list[str] | None = None,
     ) -> dict[str, Any]:
-        """仅补抓缺失的豆瓣可选子资源（如角色/影片信息/评分分布），复用已有主资料快照，绝不重抓整剧"""
-        merged_raw = dict(existing_raw or {})
+        """仅补抓缺失的豆瓣可选子资源（如角色/影片信息/评分分布），严格校验绑定 ID 一致性，绝不跨条目复制旧值"""
+        target_did = str(douban_id or "").strip()
+        raw_in = existing_raw if isinstance(existing_raw, dict) else {}
+        in_did = str(raw_in.get("id") or raw_in.get("douban_id") or "").strip()
+        if raw_in and target_did and in_did == target_did:
+            merged_raw = copy.deepcopy(raw_in)
+            reuse_src = raw_in
+        else:
+            merged_raw = {"id": target_did} if target_did else {}
+            reuse_src = None
         kind = "tv" if media_type == "tv" else "movie"
-        await self._enrich_frodo_subresources(kind, douban_id, merged_raw, only_targets=only_targets)
+        await self._enrich_frodo_subresources(
+            kind,
+            target_did,
+            merged_raw,
+            only_targets=only_targets,
+            reuse_from=reuse_src,
+        )
         return {"channel": "frodo_subresources", "raw": merged_raw, "normalized": self.normalize_frodo(merged_raw)}
 
     @staticmethod

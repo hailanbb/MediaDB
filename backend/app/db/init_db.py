@@ -129,6 +129,9 @@ def build_default_runtime_config() -> dict[str, Any]:
             "douban_subresource_reuse_days": 7,
             "douban_rating_reuse_hours": 24,
             "recheck_stagger_max_minutes": 60,
+            "douban_search_ramp_duration_seconds": 600,
+            "douban_search_ramp_interval_seconds": 120,
+            "protection_defer_max_minutes": 120,
         },
         "fusion": {
             "short_drama_max_minutes": 20,

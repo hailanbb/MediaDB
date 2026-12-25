@@ -315,13 +315,21 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         out_t["plan_origin"] = str(scope["plan_origin"])[:24]
     if scope.get("policy_version"):
         out_t["policy_version"] = str(scope["policy_version"])[:16]
+    if scope.get("source_origin"):
+        out_t["source_origin"] = str(scope["source_origin"])[:32]
     if "sampled_in" in scope and isinstance(scope.get("sampled_in"), bool):
         out_t["sampled_in"] = bool(scope["sampled_in"])
     return out_t
 
 
 def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[str, Any] | None) -> bool:
-    """判定已执行范围 executed_scope 是否完全覆盖候选范围 candidate_scope（窄范围绝不得结算全量任务）"""
+    """判定已执行范围 executed_scope 是否完全覆盖候选范围 candidate_scope（v1.2.12 H6：绝不拆散来源与季的组合）"""
+    if not isinstance(executed_scope, dict) or not executed_scope:
+        return False
+    exec_mode_raw = str(executed_scope.get("mode") or "full").strip().lower()
+    if exec_mode_raw == "targeted":
+        if not executed_scope.get("sources") and not executed_scope.get("targets"):
+            return False
     exec_s = normalize_target_scope(executed_scope)
     cand_s = normalize_target_scope(candidate_scope)
     if exec_s["mode"] == "full":
@@ -333,12 +341,20 @@ def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[st
     if exec_targets and cand_targets:
         return all(any(_target_tuple_covers(et, ct) for et in exec_targets) for ct in cand_targets)
     if exec_targets and not cand_targets:
-        # 候选为无 targets 的整源宽定向，仅当 exec_targets 对每个候选源均具备作品级全覆盖时才算覆盖
+        # 候选为无 targets 的定向范围：按候选 (source, rk, season) 组合逐一校验，绝不放过跨季/跨源漏覆盖
         cand_srcs = set(cand_s.get("sources") or [])
+        cand_seasons = set(cand_s.get("seasons") or [])
         cand_rk = set(cand_s.get("resource_kinds") or [])
-        if not cand_rk:
-            return all((cs, "all", -1) in exec_targets for cs in cand_srcs)
-        return False
+        if not cand_srcs:
+            return False
+        rk_list = sorted(cand_rk) if cand_rk else ["all"]
+        sn_list = sorted(cand_seasons) if cand_seasons else [-1]
+        for cs in cand_srcs:
+            for crk in rk_list:
+                for csn in sn_list:
+                    if not any(_target_tuple_covers(et, (cs, crk, csn)) for et in exec_targets):
+                        return False
+        return True
 
     exec_srcs = set(exec_s.get("sources") or [])
     cand_srcs = set(cand_s.get("sources") or [])
@@ -1232,8 +1248,9 @@ async def _settle_items_tx(
         ).all()
         affected_jobs.update(int(j) for j in primary_jids)
 
-        # 第二步：仅当主租约有效结算且允许共享结算（非冷却延后/非零有效覆盖）时，才按实际验证覆盖范围共享结算后到 pending 项（P0-2）
-        effective_cover_scope = verified_scope if verified_scope is not None else executed_scope
+        # 第二步：仅当主租约有效结算且允许共享结算（非冷却延后/非零有效覆盖）时，才按实际验证覆盖范围共享结算后到 pending 项（v1.2.12 H6）
+        # 无有效验证范围（verified_scope 为 None）默认禁止共享，严禁回退使用未经核验的 executed_scope
+        effective_cover_scope = verified_scope
         if allow_shared_settlement and outcome in ("succeeded", "partial") and effective_cover_scope is not None:
             extra_conds = [
                 IngestJobItem.media_type == media_type,
@@ -1312,6 +1329,9 @@ async def process_ingest_target(
     claimed_tokens = [(int(c["id"]), int(c["lease_generation"])) for c in claimed]
     min_claimed_at = min((c["claimed_at"] for c in claimed if c.get("claimed_at") is not None), default=None)
     executed_scope = merge_claimed_scopes([c.get("target_scope") for c in claimed])
+    claimed_origins = [str(c.get("source_origin") or "").strip().lower() for c in claimed if c.get("source_origin")]
+    if claimed_origins and not executed_scope.get("source_origin"):
+        executed_scope = {**executed_scope, "source_origin": claimed_origins[0][:32]}
 
     renew_stop = asyncio.Event()
     renew_interval = max(1.0, float(lease_seconds) / 3.0)
@@ -1369,37 +1389,88 @@ async def process_ingest_target(
         is_deferred_cooling = bool(res.get("deferred_cooling"))
         fetched_srcs = list(res.get("fetched_sources") or [])
         verified_srcs = list(res.get("verified_sources") or fetched_srcs)
+        raw_verified_targets = res.get("verified_targets")
+        prot_deferred_srcs = {
+            str(s).strip().lower() for s in (res.get("protection_deferred_sources") or []) if str(s).strip()
+        }
 
-        # P0-2：区分计划范围、实际验证覆盖范围与跳过范围；冷却延后或零有效覆盖严禁共享结算后到任务
+        # v1.2.12 H6（原 P0-2）：区分计划范围、实际验证覆盖范围与跳过范围；
+        # 1) 冷却延后或显式空验证（即使 data_available=True）一律禁止共享结算；
+        # 2) 部分成功或存在保护暂缓源时，严格使用实际验证元组 targets，绝不将来源和季拆散为笛卡尔积。
         effective_verified_scope: dict[str, Any] | None = None
         allow_shared = True
+        has_explicit_coverage_fields = any(
+            k in res for k in ("verified_sources", "fetched_sources", "verified_targets")
+        )
+        parsed_verified_targets: list[dict[str, Any]] = []
+        if isinstance(raw_verified_targets, list):
+            for vt in raw_verified_targets:
+                if isinstance(vt, dict) and vt.get("source"):
+                    vt_s = str(vt["source"]).strip().lower()
+                    vt_rk = str(vt.get("resource_kind") or "work_meta").strip().lower()
+                    vt_sn_raw = vt.get("season_number", -1)
+                    vt_sn = int(vt_sn_raw) if isinstance(vt_sn_raw, int) and not isinstance(vt_sn_raw, bool) else -1
+                    if vt_s not in errors and vt_s not in prot_deferred_srcs and vt_sn not in (failed_seasons.get(vt_s) or []):
+                        parsed_verified_targets.append({"source": vt_s, "resource_kind": vt_rk, "season_number": vt_sn})
+
         if is_deferred_cooling:
             allow_shared = False
             effective_verified_scope = None
-        elif enrichment_complete:
-            # 完整成功：仅当非空验证或测试 mock 未显式声明空覆盖时允许按执行范围共享结算
-            if ("verified_sources" in res or "fetched_sources" in res) and not verified_srcs and not fetched_srcs and not res.get("data_available", True):
-                allow_shared = False
+        elif has_explicit_coverage_fields and not verified_srcs and not fetched_srcs and not parsed_verified_targets:
+            # 显式返回空抓取与空验证：即使 data_available=True 也不允许共享结算后到任务
+            allow_shared = False
+            effective_verified_scope = None
+        elif enrichment_complete and not prot_deferred_srcs:
+            if parsed_verified_targets and executed_scope.get("mode") == "targeted":
+                effective_verified_scope = {
+                    "mode": "targeted",
+                    "sources": sorted({t["source"] for t in parsed_verified_targets}),
+                    "targets": parsed_verified_targets,
+                }
             else:
                 effective_verified_scope = executed_scope
         else:
-            # 部分成功：仅允许共享已真实验证通过且无错误的精确来源集合，严禁用 planned full 覆盖后到全量用户请求
+            # 部分成功或存在保护暂缓源：仅允许共享实际真实验证通过的精确 (source, resource_kind, season) 元组
             clean_verified = sorted(
                 {
                     str(s).strip().lower()
                     for s in verified_srcs
                     if str(s).strip()
                     and str(s).strip().lower() not in errors
+                    and str(s).strip().lower() not in prot_deferred_srcs
                     and str(s).strip().lower() not in failed_seasons
                 }
             )
-            if clean_verified:
+            if parsed_verified_targets:
                 effective_verified_scope = {
                     "mode": "targeted",
-                    "sources": clean_verified,
-                    "seasons": list(executed_scope.get("seasons") or []),
-                    "resource_kinds": list(executed_scope.get("resource_kinds") or []),
+                    "sources": sorted({t["source"] for t in parsed_verified_targets}),
+                    "targets": parsed_verified_targets,
                 }
+            elif clean_verified:
+                exec_targets_tuples = _extract_scope_targets(executed_scope)
+                if exec_targets_tuples:
+                    filtered_targets = [
+                        {"source": t_s, "resource_kind": t_rk, "season_number": int(t_sn)}
+                        for t_s, t_rk, t_sn in exec_targets_tuples
+                        if t_s in clean_verified and t_sn not in (failed_seasons.get(t_s) or [])
+                    ]
+                    if filtered_targets:
+                        effective_verified_scope = {
+                            "mode": "targeted",
+                            "sources": sorted({t["source"] for t in filtered_targets}),
+                            "targets": filtered_targets,
+                        }
+                    else:
+                        allow_shared = False
+                        effective_verified_scope = None
+                else:
+                    effective_verified_scope = {
+                        "mode": "targeted",
+                        "sources": clean_verified,
+                        "seasons": list(executed_scope.get("seasons") or []),
+                        "resource_kinds": list(executed_scope.get("resource_kinds") or []),
+                    }
             else:
                 allow_shared = False
                 effective_verified_scope = None

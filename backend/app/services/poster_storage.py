@@ -25,8 +25,14 @@ logger = logging.getLogger(__name__)
 _STATS_LOCK = threading.Lock()
 _STORAGE_STATS_CACHE: dict[str, dict[str, int]] = {}
 _RECONCILE_IN_FLIGHT: set[str] = set()
+_LAST_RECONCILE_DURATION_MS: float | None = None
 _POSTER_VERSIONS: dict[tuple[str, str], str] = {}
 _VERSION_SEQ = 0
+
+
+def get_last_reconcile_duration_ms() -> float | None:
+    with _STATS_LOCK:
+        return _LAST_RECONCILE_DURATION_MS
 
 
 def _posters_root() -> Path:
@@ -103,8 +109,8 @@ def _record_poster_version(rel_path: str, explicit_ver: str = "") -> str:
     return ver
 
 
-def _trigger_background_reconcile() -> bool:
-    """后台守护线程单飞触发磁盘盘点，绝不在主 HTTP 请求线程内同步 os.walk 海量 NAS 目录"""
+def _trigger_background_reconcile(*, on_done: Any = None) -> bool:
+    """后台守护线程单飞触发磁盘盘点，绝不在主 HTTP/巡检协程内同步等待海量 NAS 遍历（v1.2.12 H7）"""
     root_key = _posters_root_key()
     with _STATS_LOCK:
         if root_key in _RECONCILE_IN_FLIGHT:
@@ -119,10 +125,65 @@ def _trigger_background_reconcile() -> bool:
         finally:
             with _STATS_LOCK:
                 _RECONCILE_IN_FLIGHT.discard(root_key)
+            if callable(on_done):
+                try:
+                    on_done()
+                except Exception:
+                    pass
 
     t = threading.Thread(target=_run, name="mediadb-poster-reconcile", daemon=True)
     t.start()
     return True
+
+
+async def trigger_background_reconcile_async(*, lock_ttl_seconds: int = 1800) -> bool:
+    """
+    v1.2.12 H7：异步非阻塞触发后台海报目录对账（进程内单飞 + 多实例 Redis 互斥锁）：
+    - 绝不 await 等待盘点完成，调度器主循环可严格按 300s 节拍推进；
+    - 多实例部署时借助 Redis NX 锁防止重复遍历 NAS；盘点结束后异步释放锁。
+    """
+    import asyncio
+    from app.core.cache import cache
+
+    root_key = _posters_root_key()
+    with _STATS_LOCK:
+        if root_key in _RECONCILE_IN_FLIGHT:
+            return False
+
+    lock_key = "mediadb:poster_reconcile:lock"
+    lock_token = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    redis_client = cache._get_redis_client() if (get_settings().redis_url or "").strip() else None
+    redis_acquired = False
+    if redis_client is not None:
+        try:
+            redis_acquired = bool(await redis_client.set(lock_key, lock_token, nx=True, ex=max(60, int(lock_ttl_seconds))))
+            if not redis_acquired:
+                return False
+        except Exception:
+            redis_acquired = False
+
+    loop = asyncio.get_running_loop()
+
+    def _release_redis() -> None:
+        if not redis_acquired or redis_client is None:
+            return
+
+        async def _del_lock() -> None:
+            try:
+                lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+                await redis_client.eval(lua, 1, lock_key, lock_token)
+            except Exception:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_del_lock()))
+        except RuntimeError:
+            pass
+
+    started = _trigger_background_reconcile(on_done=_release_redis)
+    if not started and redis_acquired:
+        _release_redis()
+    return started
 
 
 def _apply_storage_delta(is_people: bool, delta_count: int, delta_bytes: int) -> None:
@@ -501,37 +562,51 @@ def _format_stats_payload(entry: dict[str, int], *, scanning: bool = False, sour
 
 
 def reconcile_storage_stats() -> dict[str, Any]:
-    """扫描磁盘校对并刷新海报存储统计缓存（仅供后台定时/冷启动异步线程调用，绝不阻塞 HTTP 主请求）"""
+    """扫描磁盘校对并刷新海报存储统计缓存（v1.2.12 H7：改用 os.scandir + DirEntry.stat 减少 NAS 系统调用，并记录耗时）"""
+    global _LAST_RECONCILE_DURATION_MS
+    t0 = time.perf_counter()
     root_dir = _posters_root()
     root_key = str(root_dir)
     work_posters = 0
     people_posters = 0
     poster_bytes = 0
     if root_dir.exists():
-        for root, _, filenames in os.walk(root_dir):
-            rel_root = Path(root).relative_to(root_dir).as_posix()
-            is_people = rel_root == "people" or rel_root.startswith("people/")
-            for fn in filenames:
-                p = Path(root) / fn
-                try:
-                    fsize = p.stat().st_size
-                    poster_bytes += fsize
-                    if is_people:
-                        people_posters += 1
-                    else:
-                        work_posters += 1
-                except OSError:
-                    continue
+        stack: list[tuple[str, bool]] = [(root_key, False)]
+        while stack:
+            cur_dir, cur_is_people = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                child_is_people = cur_is_people or (cur_dir == root_key and entry.name == "people")
+                                stack.append((entry.path, child_is_people))
+                            elif entry.is_file(follow_symlinks=False):
+                                fsize = entry.stat(follow_symlinks=False).st_size
+                                poster_bytes += fsize
+                                if cur_is_people:
+                                    people_posters += 1
+                                else:
+                                    work_posters += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     entry = {
         "work_posters_count": work_posters,
         "people_posters_count": people_posters,
         "poster_bytes": poster_bytes,
         "checked_at": int(time.time()),
+        "reconcile_duration_ms": int(round(dur_ms)),
     }
     with _STATS_LOCK:
         _STORAGE_STATS_CACHE[root_key] = entry
+        _LAST_RECONCILE_DURATION_MS = dur_ms
     _persist_storage_stats_entry(entry)
-    return _format_stats_payload(entry, scanning=False, source="reconciled")
+    out = _format_stats_payload(entry, scanning=False, source="reconciled")
+    out["reconcile_duration_ms"] = dur_ms
+    return out
 
 
 def invalidate_storage_stats_cache() -> None:

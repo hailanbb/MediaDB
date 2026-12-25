@@ -2312,9 +2312,11 @@ async def admin_sync_emby_inventory(
     _admin: AdminUser = Depends(require_admin),
     session: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """将 Emby 新增存量（支持分批限量放行与从待发清单续传）或全量投递至后台批量采集队列"""
+    """将 Emby 新增存量（支持分批限量放行与从待发清单续传）或全量投递至后台批量采集队列（附带统一门槛判断）"""
     try:
-        return await sync_from_emby_server(
+        tele = await build_aggregated_runtime_telemetry(session, ALLOWED_SOURCES)
+        gate_now = tele.get("emby_expansion_gate") if isinstance(tele, dict) else None
+        res = await sync_from_emby_server(
             session,
             mode=body.mode,
             library_ids_override=body.library_ids,
@@ -2323,7 +2325,11 @@ async def admin_sync_emby_inventory(
             batch_limit_override=body.batch_limit,
             idempotency_key=body.idempotency_key,
             release_staged_only=body.release_staged_only,
+            gate_decision=gate_now if isinstance(gate_now, dict) else None,
         )
+        if isinstance(res, dict) and isinstance(gate_now, dict):
+            res["emby_expansion_gate"] = gate_now
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2582,6 +2588,35 @@ async def admin_update_runtime_settings(
             if sm < 15 or sm > 120 or isinstance(sched["recheck_stagger_max_minutes"], bool):
                 raise HTTPException(status_code=422, detail="recheck_stagger_max_minutes 必须在 15~120 分钟之间")
             sched["recheck_stagger_max_minutes"] = sm
+        if "douban_search_ramp_duration_seconds" in sched:
+            try:
+                rdur = int(sched["douban_search_ramp_duration_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_search_ramp_duration_seconds 必须为整数")
+            if rdur < 0 or rdur > 3600 or isinstance(sched["douban_search_ramp_duration_seconds"], bool):
+                raise HTTPException(status_code=422, detail="douban_search_ramp_duration_seconds 必须在 0~3600 秒之间")
+            sched["douban_search_ramp_duration_seconds"] = rdur
+        if "douban_search_ramp_interval_seconds" in sched:
+            try:
+                ritv = int(sched["douban_search_ramp_interval_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_search_ramp_interval_seconds 必须为整数")
+            if ritv < 10 or ritv > 600 or isinstance(sched["douban_search_ramp_interval_seconds"], bool):
+                raise HTTPException(status_code=422, detail="douban_search_ramp_interval_seconds 必须在 10~600 秒之间")
+            sched["douban_search_ramp_interval_seconds"] = ritv
+        if "protection_defer_max_minutes" in sched:
+            try:
+                pmax = int(sched["protection_defer_max_minutes"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="protection_defer_max_minutes 必须为整数")
+            if pmax < 15 or pmax > 360 or isinstance(sched["protection_defer_max_minutes"], bool):
+                raise HTTPException(status_code=422, detail="protection_defer_max_minutes 必须在 15~360 分钟之间")
+            sched["protection_defer_max_minutes"] = pmax
+        rate_circuit_manager.configure_search_ramp(
+            "douban",
+            duration_seconds=int(sched.get("douban_search_ramp_duration_seconds", 600)),
+            interval_seconds=int(sched.get("douban_search_ramp_interval_seconds", 120)),
+        )
 
     mf_sec = merged.get("mediaflow")
     if isinstance(mf_sec, dict):

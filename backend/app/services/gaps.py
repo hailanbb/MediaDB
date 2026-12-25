@@ -166,7 +166,8 @@ def resolve_targeted_ingest_decision(
         allowed = {str(s).strip().lower() for s in sources_filter if str(s).strip()}
     elif explicit_targeted_scope:
         allowed = {str(s).strip().lower() for s in (scope_dict.get("sources") or []) if str(s).strip()}
-    elif effective_targeted_mode == "active" and not force_all_seasons and not is_first_ingest and not is_work_airing:
+    elif auto_patrol_narrow_allowed:
+        # v1.2.12 H6（原 P0-2）：自动缩小范围严格限定在获准的 auto_patrol；人工全量(user_explicit)与强制全量(force_full)保持原意
         if non_tmdb_only_gaps:
             allowed = {str(g.get("source") or "") for g in open_gaps if g.get("source") in all_four}
         elif open_gaps and reusable_verified_sources:
@@ -195,6 +196,79 @@ def resolve_targeted_ingest_decision(
     }
 
 
+DOUBAN_SUBRESOURCE_FIELD_TO_OP: dict[str, str] = {
+    "celebrities": "douban_sub_celebrities",
+    "desc_html": "douban_sub_desc_html",
+    "desc": "douban_sub_desc_html",
+    "rating": "douban_sub_rating",
+}
+
+MAPPING_BACKOFF_DAYS: tuple[int, ...] = (1, 3, 7, 14)
+
+
+def extract_douban_subresource_fields(gap: Any) -> list[str]:
+    """从缺口 evidence_json 或历史 last_error 中解析豆瓣实际缺失的子资源字段名列表"""
+    ev = gap.get("evidence_json") if isinstance(gap, dict) else getattr(gap, "evidence_json", None)
+    last_err = gap.get("last_error") if isinstance(gap, dict) else getattr(gap, "last_error", "")
+    raw_items: list[str] = []
+    if isinstance(ev, dict) and isinstance(ev.get("missing_fields"), list):
+        raw_items.extend(str(x) for x in ev["missing_fields"] if str(x).strip())
+    if not raw_items and last_err:
+        raw_items.extend(part.strip() for part in str(last_err).split(",") if part.strip())
+    fields: list[str] = []
+    for item in raw_items:
+        tok = item.strip()
+        if tok.startswith("S") and ":" in tok and tok[1 : tok.index(":")].isdigit():
+            tok = tok.split(":", 1)[1]
+        field_key = tok.split(":", 1)[0].strip().lower()
+        if field_key == "desc":
+            field_key = "desc_html"
+        if field_key in ("celebrities", "desc_html", "rating") and field_key not in fields:
+            fields.append(field_key)
+    return fields
+
+
+def extract_douban_subresource_ops(gap: Any) -> list[str]:
+    """v1.2.12 H5：将豆瓣子资源缺口解析为实际需要执行的操作集合，不再一律映射成 celebrities"""
+    fields = extract_douban_subresource_fields(gap)
+    if not fields:
+        return ["douban_sub_celebrities", "douban_sub_desc_html", "douban_sub_rating"]
+    ops: list[str] = []
+    for f in fields:
+        op = DOUBAN_SUBRESOURCE_FIELD_TO_OP.get(f)
+        if op and op not in ops:
+            ops.append(op)
+    return ops or ["douban_sub_celebrities", "douban_sub_desc_html", "douban_sub_rating"]
+
+
+def compute_mapping_candidate_signature(
+    *,
+    title: str,
+    original_title: str,
+    release_year: int | None,
+    candidates: list[dict[str, Any]],
+    source: str,
+) -> tuple[str, str, list[str]]:
+    """v1.2.12 H10：生成低置信映射候选稳定签名（标题+年份+候选ID集），用于无变化时逐级延后搜索"""
+    title_year_sig = hashlib.sha256(
+        f"{title or ''}|{original_title or ''}|{release_year or ''}".encode("utf-8")
+    ).hexdigest()[:24]
+    cand_ids: list[str] = []
+    for c in candidates or []:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("douban_id") or c.get("uuid") or c.get("id") or c.get("url") or "").strip()
+        if cid and cid not in cand_ids:
+            cand_ids.append(cid)
+    cand_ids.sort()
+    sig_raw = json.dumps(
+        {"source": str(source or ""), "ty": title_year_sig, "ids": cand_ids[:20]},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:24], title_year_sig, cand_ids[:20]
+
+
 def evaluate_work_gap_readiness(
     open_gaps: list[Any],
     *,
@@ -205,10 +279,10 @@ def evaluate_work_gap_readiness(
     now: datetime,
 ) -> tuple[list[Any], list[Any], dict[str, int]]:
     """
-    调度器与 Worker 共用的“本轮可执行判断”纯函数（4.2 节）：
+    调度器与 Worker 共用的“本轮可执行判断”纯函数（4.2 节 + v1.2.12 H5）：
     - 同时识别作品级绑定与单季级绑定（避免调度器与 Worker 判断分裂）；
-    - 按 (source, resource_kind, season_number) 映射真实所需操作（如无绑定需 douban_search / neodb_fetch_external，有绑定走 subject / uuid）；
-    - 返回 (runnable_gaps, blocked_gaps, blocked_reason_counts)。
+    - 按 (source, resource_kind, season_number) 及子资源缺失字段映射真实所需操作集合；
+    - 豆瓣子资源支持按可用操作子集派发，仅当全部所需操作均冷却时才拦截。
     """
     op_cool = op_cooling_map or {}
     season_bound = bound_season_sources or set()
@@ -237,27 +311,75 @@ def evaluate_work_gap_readiness(
         has_binding = (src in bound_work_sources) or (sn >= 1 and (sn, src) in season_bound) or (
             sn == -1 and any(bs_src == src for _, bs_src in season_bound)
         )
-        req_op = ""
+        req_ops: list[str] = []
         if src == "douban":
             if rk == "subresources":
-                req_op = "douban_sub_celebrities"
+                req_ops = extract_douban_subresource_ops(g)
             elif not has_binding:
-                req_op = "douban_search"
+                req_ops = ["douban_search"]
             else:
-                req_op = "douban_subject"
+                req_ops = ["douban_subject"]
         elif src == "neodb":
-            req_op = "neodb_fetch_uuid" if has_binding else "neodb_fetch_external"
+            req_ops = ["neodb_fetch_uuid" if has_binding else "neodb_fetch_external"]
         elif src == "bangumi":
-            req_op = "bangumi_subject" if has_binding else "bangumi_search"
+            req_ops = ["bangumi_subject" if has_binding else "bangumi_search"]
 
-        if req_op and op_cool.get((src, req_op)):
-            blocked.append(g)
-            reasons[f"op_cooling:{src}:{req_op}"] = reasons.get(f"op_cooling:{src}:{req_op}", 0) + 1
-            continue
+        if req_ops:
+            cooled_ops = [op for op in req_ops if op_cool.get((src, op))]
+            if len(cooled_ops) == len(req_ops):
+                blocked.append(g)
+                for cop in cooled_ops:
+                    reasons[f"op_cooling:{src}:{cop}"] = reasons.get(f"op_cooling:{src}:{cop}", 0) + 1
+                continue
+            if cooled_ops:
+                for cop in cooled_ops:
+                    reasons[f"partial_op_cooling:{src}:{cop}"] = reasons.get(f"partial_op_cooling:{src}:{cop}", 0) + 1
 
         runnable.append(g)
 
     return runnable, blocked, reasons
+
+
+def compute_protection_defer_until(
+    tmdb_id: int,
+    source: str,
+    *,
+    base_until: datetime | None,
+    now: datetime,
+    max_spread_minutes: int = 120,
+    estimated_backlog: int = 0,
+) -> datetime:
+    """
+    v1.2.12 H9：保护类异常延后的 next_allowed_at 确定性打散：
+    - 避免冷却结束瞬间上千部同时到期涌回豆瓣触发二次 403；
+    - 在冷却截止时刻之后，按作品稳定哈希分布偏移，窗口上限可配置（默认 120 分钟）。
+    """
+    ref_now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    if base_until is not None:
+        base_dt = base_until.replace(tzinfo=timezone.utc) if base_until.tzinfo is None else base_until.astimezone(timezone.utc)
+    else:
+        src_cd = rate_circuit_manager.get_source_cooldown_until(source) if source in ALLOWED_SOURCES else None
+        base_dt = src_cd if src_cd is not None else (ref_now + timedelta(minutes=10))
+    floor_base = max(base_dt, ref_now + timedelta(minutes=1))
+
+    cap_min = max(15, min(360, int(max_spread_minutes or 120)))
+    pol = rate_circuit_manager._policies.get(source)
+    rps = float(pol.rate_per_sec) if (pol is not None and pol.rate_per_sec > 0) else 1.0
+    if estimated_backlog > 0:
+        est_min = int((estimated_backlog / max(rps, 0.1)) / 60.0)
+        spread_min = max(15, min(cap_min, est_min))
+    elif source == "douban" or rps <= 0.5:
+        spread_min = cap_min
+    elif source == "neodb" or rps <= 3.5:
+        spread_min = min(cap_min, 30)
+    else:
+        spread_min = min(cap_min, 15)
+
+    h_bytes = hashlib.blake2b(f"prot_defer:{source}:{int(tmdb_id)}".encode("utf-8"), digest_size=4).digest()
+    h_val = int.from_bytes(h_bytes[:2], "big")
+    sec_jitter = int.from_bytes(h_bytes[2:], "big") % 60
+    stagger_min = (h_val % max(1, spread_min)) + 1
+    return floor_base + timedelta(minutes=stagger_min, seconds=sec_jitter)
 
 
 def compute_cooling_defer_until(
@@ -681,6 +803,10 @@ async def reconcile_work_gaps_after_enrich(
     douban_subresources_evaluated_seasons: set[int] | None = None,
     douban_season_subject_ids: dict[int, str] | None = None,
     bound_external_ids: dict[str, str] | None = None,
+    protection_deferred_sources: dict[str, dict[str, Any]] | None = None,
+    protection_deferred_seasons: dict[str, dict[int, dict[str, Any]]] | None = None,
+    existing_valid_sources: set[str] | None = None,
+    protection_defer_max_minutes: int = 120,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -705,6 +831,12 @@ async def reconcile_work_gaps_after_enrich(
     await invalidate_stale_verification_facts(session, work=work, bound_external_ids=ext_map, now=ts)
 
     existing_gaps = list((await session.scalars(select(WorkRecheckGap).where(WorkRecheckGap.work_id == work.id))).all())
+    existing_gap_by_key: dict[tuple[str, str, int], WorkRecheckGap] = {
+        (str(g.source), str(g.resource_kind), int(g.season_number)): g for g in existing_gaps
+    }
+    valid_srcs_set = set(existing_valid_sources or set())
+    prot_deferred_srcs = dict(protection_deferred_sources or {})
+    prot_deferred_seasons = dict(protection_deferred_seasons or {})
     had_unresolved_before = bool(prior_needs_recheck) or any(g.status != GAP_STATUS_RESOLVED for g in existing_gaps)
 
     # 确定所有适用源（含已禁用的，用于识别老数据里是否因禁用源无法判定已全部恢复）
@@ -745,41 +877,139 @@ async def reconcile_work_gaps_after_enrich(
             now=ts,
         )
 
+    # 1.0 v1.2.12 H9：保护类异常（熔断/操作冷却/爬坡期未发请求）绝不累加尝试次数、绝不打回已有有效快照的已完成作品，且打散 next_allowed_at
+    for p_src, p_info in prot_deferred_srcs.items():
+        if p_src not in ALLOWED_SOURCES or not _is_source_active_for_work(sources_cfg, p_src, is_anime=is_anime):
+            continue
+        p_info_d = p_info if isinstance(p_info, dict) else {}
+        base_ra = p_info_d.get("retry_after_at") or retry_after_map.get(p_src) or rate_circuit_manager.get_source_cooldown_until(p_src)
+        staggered_na = compute_protection_defer_until(
+            int(work.tmdb_id or 0),
+            p_src,
+            base_until=base_ra,
+            now=ts,
+            max_spread_minutes=protection_defer_max_minutes,
+        )
+        ex_work_gap = existing_gap_by_key.get((p_src, "work_meta", -1))
+        has_open_src_gap = any(
+            g.source == p_src and g.status == GAP_STATUS_OPEN and g.resource_kind in ("work_meta", "mapping", "legacy_unclassified")
+            for g in existing_gaps
+        )
+        if p_src in valid_srcs_set and not has_open_src_gap:
+            # 已有有效绑定与快照且无历史缺口：仅记本轮暂缓，绝不开新缺口、不打回待复核
+            continue
+        if ex_work_gap is not None and ex_work_gap.status == GAP_STATUS_OPEN:
+            prev_na = ex_work_gap.next_allowed_at
+            if prev_na is not None and prev_na.tzinfo is None:
+                prev_na = prev_na.replace(tzinfo=timezone.utc)
+            if prev_na is None or prev_na < staggered_na:
+                ex_work_gap.next_allowed_at = staggered_na
+            ex_work_gap.reason = "deferred_protection"
+            ex_work_gap.updated_at = ts
+        else:
+            _, opened = await upsert_work_gap(
+                session,
+                work_id=work.id,
+                source=p_src,
+                resource_kind="work_meta",
+                season_number=-1,
+                reason="deferred_protection",
+                status=GAP_STATUS_OPEN,
+                next_allowed_at=staggered_na,
+                last_error=str(p_info_d.get("error") or "保护期内暂缓，未发出请求"),
+                bump_attempt=False,
+                now=ts,
+            )
+            if opened:
+                opened_cnt += 1
+
+    for p_src, sn_map in prot_deferred_seasons.items():
+        if p_src not in ALLOWED_SOURCES or not _is_source_active_for_work(sources_cfg, p_src, is_anime=is_anime):
+            continue
+        for sn_v, p_info in (sn_map or {}).items():
+            sn_i = int(sn_v)
+            p_info_d = p_info if isinstance(p_info, dict) else {}
+            base_ra = p_info_d.get("retry_after_at") or rate_circuit_manager.get_source_cooldown_until(p_src)
+            staggered_na = compute_protection_defer_until(
+                int(work.tmdb_id or 0) * 100 + sn_i,
+                p_src,
+                base_until=base_ra,
+                now=ts,
+                max_spread_minutes=protection_defer_max_minutes,
+            )
+            ex_sn_gap = existing_gap_by_key.get((p_src, "season", sn_i))
+            if ex_sn_gap is not None and ex_sn_gap.status == GAP_STATUS_OPEN:
+                ex_sn_gap.next_allowed_at = max(
+                    staggered_na,
+                    ex_sn_gap.next_allowed_at.replace(tzinfo=timezone.utc)
+                    if (ex_sn_gap.next_allowed_at and ex_sn_gap.next_allowed_at.tzinfo is None)
+                    else (ex_sn_gap.next_allowed_at or staggered_na),
+                )
+                ex_sn_gap.reason = "deferred_protection"
+                ex_sn_gap.updated_at = ts
+            elif not p_info_d.get("has_valid_season_snapshot"):
+                _, opened = await upsert_work_gap(
+                    session,
+                    work_id=work.id,
+                    source=p_src,
+                    resource_kind="season",
+                    season_number=sn_i,
+                    reason="deferred_protection",
+                    status=GAP_STATUS_OPEN,
+                    next_allowed_at=staggered_na,
+                    last_error=str(p_info_d.get("error") or "保护期内暂缓，未发出请求"),
+                    bump_attempt=False,
+                    now=ts,
+                )
+                if opened:
+                    opened_cnt += 1
+
     for err_key, err_val in errors.items():
         if err_key.endswith("_seasons"):
             continue
         src = err_key if err_key in ALLOWED_SOURCES else "unknown"
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
             continue
+        err_str = str(err_val)
+        is_prot_err = "处于冷却/熔断保护中" in err_str
         ra_at = retry_after_map.get(src) or rate_circuit_manager.get_source_cooldown_until(src)
+        if is_prot_err:
+            ra_at = compute_protection_defer_until(
+                int(work.tmdb_id or 0),
+                src,
+                base_until=ra_at,
+                now=ts,
+                max_spread_minutes=protection_defer_max_minutes,
+            )
         _, opened = await upsert_work_gap(
             session,
             work_id=work.id,
             source=src,
             resource_kind="work_meta",
             season_number=-1,
-            reason="source_error_or_cooldown",
+            reason="deferred_protection" if is_prot_err else "source_error_or_cooldown",
             status=GAP_STATUS_OPEN,
             next_allowed_at=ra_at,
-            last_error=str(err_val),
-            bump_attempt=True,
+            last_error=err_str,
+            bump_attempt=not is_prot_err,
             now=ts,
         )
         if opened:
             opened_cnt += 1
-        await upsert_verification_fact(
-            session,
-            work_id=work.id,
-            source=src,
-            resource_kind="work_meta",
-            season_number=-1,
-            outcome="error",
-            bound_external_id=ext_map.get(src, ""),
-            content_sig=title_year_sig,
-            next_allowed_at=ra_at,
-            detail=str(err_val),
-            now=ts,
-        )
+        if not is_prot_err:
+            await upsert_verification_fact(
+                session,
+                work_id=work.id,
+                source=src,
+                resource_kind="work_meta",
+                season_number=-1,
+                outcome="error",
+                bound_external_id=ext_map.get(src, ""),
+                content_sig=title_year_sig,
+                next_allowed_at=ra_at,
+                detail=err_str,
+                now=ts,
+            )
 
     for src, snums in failed_seasons.items():
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
@@ -819,6 +1049,22 @@ async def reconcile_work_gaps_after_enrich(
     for src, cands in unmatched_candidates.items():
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
             continue
+        # v1.2.12 H10：低置信映射记录候选签名，标题/年份/候选未变时按 1d -> 3d -> 7d -> 14d 逐级延后搜索
+        m_sig, m_ty_sig, m_cand_ids = compute_mapping_candidate_signature(
+            title=str(work.title or ""),
+            original_title=str(work.original_title or ""),
+            release_year=work.release_year,
+            candidates=list(cands or []),
+            source=src,
+        )
+        ex_map_gap = existing_gap_by_key.get((src, "mapping", -1))
+        prev_ev = dict(ex_map_gap.evidence_json or {}) if (ex_map_gap is not None and isinstance(ex_map_gap.evidence_json, dict)) else {}
+        if ex_map_gap is not None and ex_map_gap.status == GAP_STATUS_OPEN and prev_ev.get("mapping_sig") == m_sig:
+            backoff_level = min(int(prev_ev.get("backoff_level") or 1) + 1, len(MAPPING_BACKOFF_DAYS))
+        else:
+            backoff_level = 1
+        delay_days = MAPPING_BACKOFF_DAYS[backoff_level - 1]
+        na_map = ts + timedelta(days=delay_days)
         _, opened = await upsert_work_gap(
             session,
             work_id=work.id,
@@ -827,7 +1073,15 @@ async def reconcile_work_gaps_after_enrich(
             season_number=-1,
             reason="low_confidence_match",
             status=GAP_STATUS_OPEN,
+            next_allowed_at=na_map,
             last_error=f"候选置信度不足 ({len(cands)}项)",
+            evidence_json={
+                "mapping_sig": m_sig,
+                "title_year_sig": m_ty_sig,
+                "candidate_ids": m_cand_ids,
+                "backoff_level": backoff_level,
+                "backoff_days": delay_days,
+            },
             bump_attempt=True,
             now=ts,
         )
@@ -842,6 +1096,7 @@ async def reconcile_work_gaps_after_enrich(
             outcome="low_confidence",
             bound_external_id=ext_map.get(src, ""),
             content_sig=title_year_sig,
+            next_allowed_at=na_map,
             detail=f"low_confidence_candidates={len(cands)}",
             now=ts,
         )
@@ -903,22 +1158,46 @@ async def reconcile_work_gaps_after_enrich(
     if db_sub_by_season and _is_source_active_for_work(sources_cfg, "douban", is_anime=is_anime):
         ra_at = rate_circuit_manager.get_source_cooldown_until("douban")
         for sub_sn, sub_fields in sorted(db_sub_by_season.items()):
+            ex_sub_gap = existing_gap_by_key.get(("douban", "subresources", sub_sn))
+            prev_sub_attempts = int(ex_sub_gap.attempt_count or 0) if ex_sub_gap is not None else 0
+            all_prot_or_budget = bool(sub_fields) and all(
+                any(tag in sf for tag in (":circuit_open", ":skipped_protected", ":deferred_budget"))
+                for sf in sub_fields
+            )
+            has_empty_or_invalid = any(
+                any(tag in sf for tag in (":empty_payload", ":invalid_payload"))
+                for sf in sub_fields
+            )
+            sub_na = ra_at
+            if all_prot_or_budget:
+                sub_na = compute_protection_defer_until(
+                    int(work.tmdb_id or 0) * 10 + max(0, sub_sn),
+                    "douban",
+                    base_until=ra_at,
+                    now=ts,
+                    max_spread_minutes=protection_defer_max_minutes,
+                )
+            elif has_empty_or_invalid:
+                # v1.2.12 H3：空响应/结构异常子资源有限重试（12h -> 24h -> 7d）
+                next_att = prev_sub_attempts + 1
+                backoff_dt = ts + (timedelta(hours=12) if next_att == 1 else (timedelta(hours=24) if next_att == 2 else timedelta(days=7)))
+                sub_na = max(sub_na, backoff_dt) if sub_na is not None else backoff_dt
             _, opened = await upsert_work_gap(
                 session,
                 work_id=work.id,
                 source="douban",
                 resource_kind="subresources",
                 season_number=sub_sn,
-                reason="douban_subresources_incomplete",
+                reason="deferred_protection" if all_prot_or_budget else "douban_subresources_incomplete",
                 status=GAP_STATUS_OPEN,
-                next_allowed_at=ra_at,
+                next_allowed_at=sub_na,
                 last_error=",".join(sub_fields)[:300],
                 evidence_json={
                     "subject_id": db_subj_map.get(sub_sn) or ext_map.get("douban", ""),
                     "season_number": sub_sn,
                     "missing_fields": sub_fields[:20],
                 },
-                bump_attempt=True,
+                bump_attempt=not all_prot_or_budget,
                 now=ts,
             )
             if opened:

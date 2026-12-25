@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import re
 import time
@@ -20,6 +20,7 @@ logger = logging.getLogger("mediadb.mediaflow_metadata")
 MAX_LOOKUP_BATCH_SIZE = 50
 VALID_LOOKUP_STATUSES = {"hit", "stale", "miss", "conflict", "unavailable"}
 FUSED_OR_SUMMARY_KINDS = {"fused_summary", "summary", "tmdb_douban_fused", "local_scan"}
+TRUSTED_ORIGIN_SOURCES = {"douban", "neodb", "tmdb", "bangumi", "pt", "mediaflow_binding_cache"}
 VALID_MAPPING_MODES = {"off", "observe", "active"}
 
 _MAPPING_STATS: dict[str, Any] = {
@@ -209,15 +210,26 @@ def validate_mediaflow_mapping_item(
     if local_douban_id and str(local_douban_id) != douban_id:
         return {"status": "conflict", "accepted": False, "reason": "existing_binding_conflict", "is_mismatch": True}
 
-    # 4. 校验已核验标志、带时区采集时间与有效期
-    if item.get("verified") is False:
+    # 4. v1.2.12 H8（P0-6）：严格校验布尔真 verified、合法且非未来的带时区采集时间、合法未过期 expires_at、可信原源与非摘要
+    if item.get("verified") is not True:
         return {"status": "stale", "accepted": False, "reason": "not_verified"}
     observed_at = _parse_aware_iso(item.get("observed_at"))
-    expires_at = _parse_aware_iso(item.get("expires_at"))
     if observed_at is None:
         return {"status": "stale", "accepted": False, "reason": "missing_tz_observed_at"}
-    if expires_at is not None and expires_at <= ref_now:
-        return {"status": "stale", "accepted": False, "reason": "expired"}
+    if observed_at > ref_now + timedelta(seconds=60):
+        return {"status": "stale", "accepted": False, "reason": "future_observed_at"}
+    raw_expires = item.get("expires_at")
+    expires_at: datetime | None = None
+    if raw_expires not in (None, ""):
+        expires_at = _parse_aware_iso(raw_expires)
+        if expires_at is None:
+            return {"status": "stale", "accepted": False, "reason": "invalid_expires_at"}
+        if expires_at <= ref_now:
+            return {"status": "stale", "accepted": False, "reason": "expired"}
+
+    origin_source = str(item.get("origin_source") or "").strip().lower()
+    if origin_source not in TRUSTED_ORIGIN_SOURCES:
+        return {"status": "stale", "accepted": False, "reason": "untrusted_origin_source"}
 
     # 5. 同名不同年拦截
     item_year_raw = item.get("year") or item.get("release_year")
@@ -238,16 +250,36 @@ def validate_mediaflow_mapping_item(
             # 无年份且标题完全不交叠：谨慎拒绝自动绑定
             return {"status": "conflict", "accepted": False, "reason": "title_mismatch_without_year", "is_mismatch": True}
 
-    ev_kind = str(item.get("evidence_kind") or "verified_binding").strip().lower()
+    ev_kind = str(item.get("evidence_kind") or "").strip().lower()
+    if not ev_kind:
+        return {"status": "stale", "accepted": False, "reason": "missing_evidence_kind"}
     is_summary_only = ev_kind in FUSED_OR_SUMMARY_KINDS
     fields_present = [str(f) for f in (item.get("fields_present") or []) if str(f).strip()]
+    if is_summary_only:
+        # 融合摘要仅记作候选线索，严禁进入自动命中或免搜分支
+        return {
+            "status": "stale",
+            "accepted": False,
+            "reason": "summary_only_clue",
+            "douban_id": douban_id,
+            "season_number": item_sn,
+            "origin_source": origin_source,
+            "provided_by": str(item.get("provided_by") or "mediaflow"),
+            "evidence_kind": ev_kind,
+            "observed_at": observed_at.isoformat(),
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "can_save_search": False,
+            "is_summary_only": True,
+            "can_clear_full_gap": False,
+            "independent_episode_evidence": False,
+        }
 
     return {
         "status": "hit",
         "accepted": True,
         "douban_id": douban_id,
         "season_number": item_sn,
-        "origin_source": str(item.get("origin_source") or "douban"),
+        "origin_source": origin_source,
         "provided_by": str(item.get("provided_by") or "mediaflow"),
         "evidence_kind": ev_kind,
         "observed_at": observed_at.isoformat(),
@@ -256,7 +288,7 @@ def validate_mediaflow_mapping_item(
         "content_signature": str(item.get("content_signature") or ""),
         "fields_present": fields_present,
         "can_save_search": True,
-        "is_summary_only": is_summary_only,
+        "is_summary_only": False,
         # 仅摘要或融合结果只保留 ID 线索，绝不能据此清掉完整资料缺口
         "can_clear_full_gap": False,
         "independent_episode_evidence": is_independent_episode_evidence(item),
@@ -336,11 +368,9 @@ async def lookup_mediaflow_douban_binding(
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code == 404:
-            # 对端 MediaFlow 尚未部署只读查询接口：短时静默降级 300s，不影响原流程
-            _MAPPING_STATS["unavailable_count"] += 1
-            _MAPPING_STATS["last_error"] = "HTTP 404 (对端尚未提供 metadata/cache/lookup 接口)"
-            _MAPPING_STATS["degraded_until_epoch"] = time.time() + 300.0
-            return {"used": False, "mode": mode, "status": "unavailable", "reason": "endpoint_not_found"}
+            # v1.2.12 H8：404 视为目标未命中 miss，不再触发 300 秒全局降级（接口探测单独识别）
+            _MAPPING_STATS["miss_count"] += 1
+            return {"used": False, "mode": mode, "status": "miss", "reason": "http_404_miss"}
         if resp.status_code >= 400:
             _MAPPING_STATS["unavailable_count"] += 1
             _MAPPING_STATS["last_error"] = f"HTTP {resp.status_code}"
@@ -354,13 +384,37 @@ async def lookup_mediaflow_douban_binding(
         _MAPPING_STATS["degraded_until_epoch"] = time.time() + 120.0
         return {"used": False, "mode": mode, "status": "unavailable", "reason": "network_or_timeout"}
 
-    items = body.get("items") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+    # 兼容标准开放 API 包裹 {data: {items: [...]}} 及旧版顶层 items / 数组，并按请求键精准匹配
+    items: Any = []
+    if isinstance(body, dict):
+        data_node = body.get("data")
+        if isinstance(data_node, dict) and isinstance(data_node.get("items"), list):
+            items = data_node.get("items")
+        elif isinstance(body.get("items"), list):
+            items = body.get("items")
+    elif isinstance(body, list):
+        items = body
     if not isinstance(items, list) or not items:
         _MAPPING_STATS["miss_count"] += 1
         return {"used": False, "mode": mode, "status": "miss"}
 
+    matched_item = None
+    for cand in items:
+        if not isinstance(cand, dict):
+            continue
+        c_mt = str(cand.get("media_type") or "").strip().lower()
+        try:
+            c_tid = int(cand.get("tmdb_id"))
+        except (TypeError, ValueError):
+            continue
+        if c_mt == str(media_type).strip().lower() and c_tid == int(tmdb_id):
+            matched_item = cand
+            break
+    if matched_item is None:
+        matched_item = items[0]
+
     validated = validate_mediaflow_mapping_item(
-        items[0],
+        matched_item,
         expected_media_type=media_type,
         expected_tmdb_id=int(tmdb_id),
         expected_season_number=int(season_number),
@@ -374,6 +428,8 @@ async def lookup_mediaflow_douban_binding(
         _MAPPING_STATS["miss_count"] += 1
         return {"used": False, "mode": mode, **validated}
     if st == "stale":
+        if validated.get("is_summary_only"):
+            _MAPPING_STATS["summary_clue_only"] += 1
         _MAPPING_STATS["stale_count"] += 1
         return {"used": False, "mode": mode, **validated}
     if st == "unavailable":
@@ -396,9 +452,12 @@ async def lookup_mediaflow_douban_binding(
         )
         return {"used": False, "mode": mode, **validated}
 
-    # 有效 hit
-    if validated.get("is_summary_only"):
-        _MAPPING_STATS["summary_clue_only"] += 1
+    # 有效 hit（仅非摘要、严格验证通过的记录方可进入自动免搜）
+    if not validated.get("accepted") or not validated.get("can_save_search"):
+        if validated.get("is_summary_only"):
+            _MAPPING_STATS["summary_clue_only"] += 1
+        _MAPPING_STATS["stale_count"] += 1
+        return {"used": False, "mode": mode, **validated}
     if mode == "observe":
         _MAPPING_STATS["observe_would_save_hits"] += 1
         return {"used": False, "observe_hit": True, "mode": "observe", **validated}
