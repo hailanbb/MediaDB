@@ -672,10 +672,21 @@ async def test_e08_emby_sync_atomic_rollback_and_dedup(v124_env, monkeypatch: py
     async def _boom(*args, **kwargs):
         raise RuntimeError("injected failure inside create_ingest_job_in_tx")
 
+    def _mk_test_gate(tag: str) -> dict:
+        now_g = utcnow()
+        return {
+            "decision_id": f"gate_e08_{tag}",
+            "sampled_at": now_g.isoformat(),
+            "expires_at": (now_g + timedelta(minutes=10)).isoformat(),
+            "gate": "pilot_ready",
+            "allowed_batch": 20,
+            "reasons": ["e08_test_gate"],
+        }
+
     monkeypatch.setattr(ingest_jobs_mod, "create_ingest_job_in_tx", _boom)
     async with get_session_factory()() as session:
         with pytest.raises(RuntimeError, match="injected failure"):
-            await emby_mod.sync_from_emby_server(session, triggered_by="scheduler")
+            await emby_mod.sync_from_emby_server(session, triggered_by="scheduler", gate_decision=_mk_test_gate("fail"))
 
     async with get_session_factory()() as session:
         assert await get_setting_value(session, "emby_auto_sync_state") is None
@@ -684,12 +695,12 @@ async def test_e08_emby_sync_atomic_rollback_and_dedup(v124_env, monkeypatch: py
     # 恢复后连跑两次，仅建 1 个批次且第二次零重复入队
     monkeypatch.setattr(ingest_jobs_mod, "create_ingest_job_in_tx", orig_create)
     async with get_session_factory()() as session:
-        r1 = await emby_mod.sync_from_emby_server(session, triggered_by="scheduler")
+        r1 = await emby_mod.sync_from_emby_server(session, triggered_by="scheduler", gate_decision=_mk_test_gate("ok1"))
         assert r1["enqueued"] == 1
         assert r1["job_id"] is not None
 
     async with get_session_factory()() as session:
-        r2 = await emby_mod.sync_from_emby_server(session, triggered_by="scheduler")
+        r2 = await emby_mod.sync_from_emby_server(session, triggered_by="scheduler", gate_decision=_mk_test_gate("ok2"))
         assert r2["enqueued"] == 0
         assert r2["job_id"] is None
         assert int(await session.scalar(select(func.count(IngestJob.id))) or 0) == 1

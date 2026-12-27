@@ -25,9 +25,10 @@ LEGACY_SCHEMA_VERSION_01 = "20261220_01_p0_changelog_and_job_items"
 LEGACY_SCHEMA_VERSION_02 = "20261220_02_r1_r2_r4_leases_and_heartbeats"
 LEGACY_SCHEMA_VERSION_03 = "20261222_03_v126_gaps_scope_and_usage_batches"
 LEGACY_SCHEMA_VERSION_04 = "20261222_04_v128_evidence_healing_and_emby_staged"
-CURRENT_SCHEMA_VERSION = "20261224_05_v1211_first_due_and_mediaflow_coop"
+LEGACY_SCHEMA_VERSION_05 = "20261224_05_v1211_first_due_and_mediaflow_coop"
+CURRENT_SCHEMA_VERSION = "20261227_06_v1214_state_events_and_strict_verification"
 CURRENT_SCHEMA_DESCRIPTION = (
-    "向前兼容增量升级：works.first_due_at 原始计划到期时刻保真与 MediaFlow 同机只读映射协同配置"
+    "向前兼容增量升级：作品复核状态守恒事件表 work_state_events、缺口本轮打开时刻 opened_at 与 Emby 门槛一次性回执表"
 )
 
 
@@ -112,6 +113,11 @@ def build_default_runtime_config() -> dict[str, Any]:
             "staged_batch_enabled": True,
             "batch_release_limit": 100,
             "pause_new_batches": False,
+            "staged_reeval_mode": "suggest_only",
+            "staged_reeval_interval_minutes": 30,
+            "approved_pilot_stage_cap": 20,
+            "post_release_observe_hours": 24,
+            "daily_release_cap": 40,
         },
         "scheduler": {
             "enabled": s.enable_scheduler,
@@ -322,6 +328,12 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
         ],
         "work_recheck_gaps": [
             ("evidence_json", "JSON NOT NULL DEFAULT '{}'", "JSONB NOT NULL DEFAULT '{}'::jsonb"),
+            ("opened_at", "DATETIME", "TIMESTAMPTZ"),
+        ],
+        "daily_healing_stats": [
+            ("first_entered_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
+            ("reopened_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
+            ("scope_delta_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
         ],
     }
 

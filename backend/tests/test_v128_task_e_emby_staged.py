@@ -246,10 +246,28 @@ async def test_e01_260_overlap_30_staged_batches_100_100_60_pause_idempotency_an
         await set_setting_value(s, "runtime_config", rt_rb)
         await s.commit()
 
-    # 4. 恢复放行 -> 定时任务放行第 2 批 100 部（余 60 部）
+    # 4. 恢复放行 -> 定时任务在已批准 100 部阶段门槛下放行第 2 批 100 部（余 60 部）
     await client.post("/api/admin/imports/emby/pause", json={"paused": False}, headers=headers)
     async with factory() as s:
-        b2_auto = await sync_from_emby_server(s, mode="delta", triggered_by="scheduler")
+        rt_cap = await emby_mod.get_setting_value(s, "runtime_config")
+        rt_cap["emby"]["approved_pilot_stage_cap"] = 100
+        rt_cap["emby"]["daily_release_cap"] = 300
+        await set_setting_value(s, "runtime_config", rt_cap)
+        await s.commit()
+        now_g = utcnow()
+        b2_auto = await sync_from_emby_server(
+            s,
+            mode="delta",
+            triggered_by="scheduler",
+            gate_decision={
+                "decision_id": "gate_task_e_stage100",
+                "sampled_at": now_g.isoformat(),
+                "expires_at": (now_g + timedelta(minutes=10)).isoformat(),
+                "gate": "pilot_ready",
+                "allowed_batch": 100,
+                "reasons": ["approved_100_stage_test"],
+            },
+        )
     assert b2_auto["enqueued"] == 100 and b2_auto["staged_remaining_count"] == 60
 
     # 5. 模拟第 3 批创建任务中途异常崩溃回滚 -> 待发仍保持 60 部，恢复正常后放行最后 60 部（余 0 部）

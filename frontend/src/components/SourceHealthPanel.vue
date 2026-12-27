@@ -379,18 +379,27 @@ const secondaryIssues = computed<string[]>(() => {
 
 const detailMetricsList = computed<Array<[string, string]>>(() => {
   const s = currentSource.value
-  const inc = Boolean(s.telemetry_incomplete)
-  const val = (field: string, unit = '') => (inc ? '—' : fmtUnit(s[field], unit))
+  const hasTele = Boolean(s && typeof s === 'object' && Object.keys(s).length > 0 && !s.telemetry_incomplete)
+  const val = (field: string, unit = '') => (!hasTele ? '未知' : (s[field] == null ? '未知' : fmtUnit(s[field], unit)))
+  const degradedOps = s?.op_timeout_degraded && typeof s.op_timeout_degraded === 'object'
+    ? Object.keys(s.op_timeout_degraded).filter((k) => s.op_timeout_degraded[k])
+    : []
+  const openGapsCur = openGapsForSource(selectedSource.value)
   const rows: Array<[string, string]> = [
     ['近 1 分钟发送', val('sent_1m', ' 次')],
-    ['近 5 分钟平均', inc || s.sent_5m == null ? '—' : fmtUnit(Number(s.sent_5m) / 5, ' 次/分', 2)],
+    ['近 5 分钟平均', !hasTele || s.sent_5m == null ? '未知' : fmtUnit(Number(s.sent_5m) / 5, ' 次/分', 2)],
+    ['令牌等待均值（累计/实发）', val('token_wait_ms_per_sent', ' ms')],
+    ['网络耗时均值（累计/完成）', val('network_latency_ms_per_completed', ' ms')],
     ['P50 成功耗时参考', val('p50_latency_ms_5m', ' ms')],
     ['随机抖动上限', fmtUnit(s.jitter_max_sec, ' 秒')],
     ['配置保护冷却', fmtUnit(s.cooldown_seconds, ' 秒')],
     ['当前连续失败', val('consecutive_failures')],
-    ['持久化累计请求', fmtNum(s.total_requests)],
+    ['持久化累计请求', s?.total_requests == null ? '未知' : fmtNum(s.total_requests)],
     ['进程累计失败（重启重计）', val('total_failures')],
     ['进程触发保护次数', val('cooldown_triggers')],
+    ['连通恢复 / 业务操作恢复', !hasTele ? '未知' : `${fmtNum(s.connectivity_recoveries ?? 0)} / ${fmtNum(s.business_recoveries ?? 0)} 次`],
+    ['操作连续超时降级', !hasTele ? '未知' : (degradedOps.length ? degradedOps.join('、') : '无')],
+    ['当前开放缺口数', openGapsCur === null ? '未知' : fmtUnit(openGapsCur, ' 项')],
     ['HTTP 403 / 418', val('http_403_418_count')],
     ['业务风控拦截', val('risk_block_count')],
     ['单条 400 参数隔离（不熔断）', val('http_400_item_isolated_count')],
@@ -792,7 +801,7 @@ onBeforeUnmount(() => {
           </span>
         </span>
         <span class="sh-rate">
-          <span class="sh-figure">{{ fmtNum(actualRpm(sourcesMap[k], rateSpan), 2) }}</span>
+          <span class="sh-figure">{{ actualRpm(sourcesMap[k], rateSpan) === null ? '未知' : fmtNum(actualRpm(sourcesMap[k], rateSpan), 2) }}</span>
           <span class="sh-sub">次 / 分钟</span>
         </span>
         <span class="sh-meter" aria-hidden="true">
@@ -831,39 +840,43 @@ onBeforeUnmount(() => {
       <div class="sh-measures">
         <div>
           <div class="sh-sub">实测速率 · 近 {{ rateSpan }} 分钟</div>
-          <strong>{{ fmtUnit(actualRps(currentSource, rateSpan), ' 次/秒', 3) }}</strong>
-          <div class="sh-sub">配置参考 {{ fmtUnit(capPerSec(currentSource), ' 次/秒', 2) }}</div>
+          <strong>{{ actualRps(currentSource, rateSpan) === null ? '未知' : fmtUnit(actualRps(currentSource, rateSpan), ' 次/秒', 3) }}</strong>
+          <div class="sh-sub">配置上限 {{ capPerSec(currentSource) === null ? '未知' : fmtUnit(capPerSec(currentSource), ' 次/秒', 2) }}</div>
         </div>
         <div>
-          <div class="sh-sub">近 5 分钟发送</div>
-          <strong>{{ currentSource.telemetry_incomplete ? '—' : fmtUnit(currentSource.sent_5m, ' 次') }}</strong>
+          <div class="sh-sub">近 5 分钟发送 / 令牌等待</div>
+          <strong>{{ !currentSource || !Object.keys(currentSource).length || currentSource.telemetry_incomplete ? '未知' : fmtUnit(currentSource.sent_5m, ' 次') }}</strong>
           <div class="sh-sub">
-            成功 {{ currentSource.telemetry_incomplete ? '—' : fmtNum(currentSource.completed_5m) }}
-            · 错误 {{ currentSource.telemetry_incomplete ? '—' : fmtNum(currentSource.errors_5m) }}
+            等待均值 {{ currentSource?.token_wait_ms_per_sent == null || currentSource.telemetry_incomplete ? '未知' : fmtUnit(currentSource.token_wait_ms_per_sent, ' ms', 1) }}
+            · 错误 {{ currentSource.telemetry_incomplete || currentSource?.errors_5m == null ? '未知' : fmtNum(currentSource.errors_5m) }}
           </div>
         </div>
         <div>
-          <div class="sh-sub">成功平均耗时</div>
-          <strong>{{ fmtUnit(avgSuccessLatencyMs(currentSource), ' ms', 1) }}</strong>
+          <div class="sh-sub">网络响应耗时</div>
+          <strong>{{ avgSuccessLatencyMs(currentSource) === null ? '未知' : fmtUnit(avgSuccessLatencyMs(currentSource), ' ms', 1) }}</strong>
           <div class="sh-sub">
-            P95 参考 {{ currentSource.telemetry_incomplete ? '—' : fmtUnit(currentSource.p95_latency_ms_5m, ' ms', 1) }}
+            P95 参考 {{ currentSource.telemetry_incomplete || currentSource?.p95_latency_ms_5m == null ? '未知' : fmtUnit(currentSource.p95_latency_ms_5m, ' ms', 1) }}
           </div>
         </div>
         <div>
-          <div class="sh-sub">来源保护状态</div>
+          <div class="sh-sub">操作风险与恢复状态</div>
           <strong>
-            <template v-if="currentSource.status === 'open'">
+            <template v-if="!currentSource || !Object.keys(currentSource).length">未知</template>
+            <template v-else-if="currentSource.status === 'open'">
               暂停（剩余 {{ fmtUnit(currentSource.retry_after_seconds, ' 秒') }}）
             </template>
             <template v-else-if="currentSource.telemetry_incomplete">未知（采样不全）</template>
             <template v-else-if="currentSource.status === 'half_open'">等待单次试探</template>
+            <template v-else-if="currentSource.search_ramp_active">
+              恢复爬坡中（剩余 {{ fmtUnit(currentSource.search_ramp_remaining_seconds, ' 秒') }}）
+            </template>
             <template v-else-if="currentOpCooldowns.length > 0">
               {{ currentOpCooldowns.length }} 项操作冷却中
             </template>
-            <template v-else>未暂停</template>
+            <template v-else>正常未受限</template>
           </strong>
           <div class="sh-sub">
-            保护跳过 {{ currentSource.telemetry_incomplete ? '—' : fmtUnit(currentSource.blocked_skips, ' 次') }}（不算出站）
+            保护跳过 {{ currentSource.telemetry_incomplete || currentSource?.blocked_skips == null ? '未知' : fmtUnit(currentSource.blocked_skips, ' 次') }}（不算出站）
           </div>
         </div>
       </div>

@@ -26,6 +26,7 @@ from app.db.models import (
     Season,
     ServiceHeartbeat,
     SourceDailyUsage,
+    SourceSnapshot,
     SystemSetting,
     Work,
     WorkRecheckGap,
@@ -351,7 +352,15 @@ async def build_aggregated_runtime_telemetry(
             await session.scalars(
                 select(SystemSetting).where(
                     SystemSetting.key.in_(
-                        ("sources_config_revision", "sources_config", "circuit_reset_signals", "healing_net_metrics")
+                        (
+                            "sources_config_revision",
+                            "sources_config",
+                            "runtime_config",
+                            "circuit_reset_signals",
+                            "healing_net_metrics",
+                            "emby_auto_sync_state",
+                            "emby_staged_reeval_state",
+                        )
                     )
                 )
             )
@@ -623,6 +632,10 @@ async def build_aggregated_runtime_telemetry(
         op_timeout_degraded: dict[str, bool] = {
             str(ok): bool(ov) for ok, ov in (base.get("op_timeout_degraded") or {}).items() if ov
         }
+        manual_opt_overrides = int(base.get("manual_optional_override_count") or 0)
+        conn_recoveries = int(base.get("connectivity_recoveries") or 0)
+        biz_recoveries = int(base.get("business_recoveries") or 0)
+        pending_biz_op = str(base.get("pending_business_recovery_op") or "")
         redirect_hops = int(base.get("redirect_hops_count") or 0)
         retries_cnt = int(base.get("retries_count") or 0)
         status = str(base.get("status") or "closed")
@@ -715,6 +728,11 @@ async def build_aggregated_runtime_telemetry(
                 for ok, ov in (r_item.get("op_timeout_degraded") or {}).items():
                     if ov:
                         op_timeout_degraded[str(ok)] = True
+                manual_opt_overrides += int(r_item.get("manual_optional_override_count") or 0)
+                conn_recoveries += int(r_item.get("connectivity_recoveries") or 0)
+                biz_recoveries += int(r_item.get("business_recoveries") or 0)
+                if r_item.get("pending_business_recovery_op") and not pending_biz_op:
+                    pending_biz_op = str(r_item.get("pending_business_recovery_op") or "")
                 redirect_hops += int(r_item.get("redirect_hops_count") or 0)
                 retries_cnt += int(r_item.get("retries_count") or 0)
                 coord_degraded = coord_degraded or bool(r_item.get("coordination_degraded"))
@@ -806,6 +824,23 @@ async def build_aggregated_runtime_telemetry(
         }
 
         op_sent_sum = sum(int(d.get("sent") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_comp_sum = sum(
+            int(d.get("ok") or 0) + int(d.get("fail") or 0)
+            for d in merged_op_stats.values()
+            if isinstance(d, dict)
+        )
+        op_token_wait_sum = sum(int(d.get("token_wait_ms_sum") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_latency_sum = sum(int(d.get("latency_ms_sum") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        token_wait_avg_ms = (
+            round(op_token_wait_sum / op_sent_sum, 1)
+            if (not telemetry_incomplete and op_sent_sum > 0)
+            else None
+        )
+        net_latency_avg_ms = (
+            round(op_latency_sum / op_comp_sum, 1)
+            if (not telemetry_incomplete and op_comp_sum > 0)
+            else None
+        )
         eff_sent_count = max(sent_cnt, op_sent_sum, proc_req)
         total_req = max(proc_req, all_time_usage.get(src, 0))
         today_req = max(today_usage.get(src, 0), proc_req if all_time_usage.get(src, 0) == 0 else 0)
@@ -851,6 +886,12 @@ async def build_aggregated_runtime_telemetry(
                 "op_429_5m": op_429_5m,
                 "op_cooldown_seconds_sum": op_cooldown_sec_sum,
                 "op_timeout_degraded": op_timeout_degraded,
+                "manual_optional_override_count": manual_opt_overrides,
+                "connectivity_recoveries": conn_recoveries,
+                "business_recoveries": biz_recoveries,
+                "pending_business_recovery_op": pending_biz_op,
+                "token_wait_ms_per_sent": token_wait_avg_ms,
+                "network_latency_ms_per_completed": net_latency_avg_ms,
                 "redirect_hops_count": redirect_hops,
                 "retries_count": retries_cnt,
                 "last_risk_error": last_risk_err,
@@ -926,11 +967,20 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
-    # 与资料库一级分类、筛选条件一致；同时单 SQL 双算“严格完成”与 v1.2.13 T1“主体可用 (core_ready) / 仅待补充 (optional_only)”（零额外 SQL 预算）
-    has_any_active_gap_expr = exists(
+    # 与资料库一级分类、筛选条件一致；同时单 SQL 双算“严格完成”与 v1.2.14 P1-4“主体可用 (core_ready) / 仅欠可选资料 (optional_only)”（零额外 SQL 预算）：
+    # - 解决 ingest.py 仅缺子资源时写 sync_status='partial' 导致原统计要求 sync_status=='ready' 全部返回 0 的漏算；
+    # - 绝不放行所有 partial：对 partial（及有快照的记录）独立核验 TMDB 主体快照、各可选缺口对应源主体快照、剧集正片季集数据、无非可选缺口、无已暂停缺口、无未锁集数争议。
+    has_open_optional_gap_expr = exists(
         select(1).where(
             WorkRecheckGap.work_id == Work.id,
-            WorkRecheckGap.status.in_(("open", "paused")),
+            WorkRecheckGap.status == "open",
+            WorkRecheckGap.resource_kind == "subresources",
+        )
+    )
+    has_paused_gap_expr = exists(
+        select(1).where(
+            WorkRecheckGap.work_id == Work.id,
+            WorkRecheckGap.status == "paused",
         )
     )
     has_non_optional_gap_expr = exists(
@@ -948,16 +998,63 @@ async def build_aggregated_runtime_telemetry(
             Season.adjudication_source.in_(("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")),
         )
     )
-    has_core_identity_expr = and_(
-        Work.sync_status == "ready",
-        Work.title.is_not(None),
-        Work.title != "",
-        ~has_non_optional_gap_expr,
-        ~has_season_dispute_expr,
+    has_any_snapshot_expr = exists(
+        select(1).where(SourceSnapshot.work_id == Work.id)
+    )
+    has_tmdb_subject_snap_expr = exists(
+        select(1).where(
+            SourceSnapshot.work_id == Work.id,
+            SourceSnapshot.source == "tmdb",
+            SourceSnapshot.season_number == -1,
+        )
+    )
+    missing_subresource_parent_snap_expr = exists(
+        select(1).where(
+            WorkRecheckGap.work_id == Work.id,
+            WorkRecheckGap.status == "open",
+            WorkRecheckGap.resource_kind == "subresources",
+            ~exists(
+                select(1).where(
+                    SourceSnapshot.work_id == Work.id,
+                    SourceSnapshot.source == WorkRecheckGap.source,
+                    SourceSnapshot.season_number.in_((-1, WorkRecheckGap.season_number)),
+                )
+            ),
+        )
+    )
+    has_required_tv_season_expr = or_(
+        Work.media_type != "tv",
+        Work.work_status == "upcoming",
+        exists(
+            select(1).where(
+                Season.work_id == Work.id,
+                Season.season_number >= 1,
+                func.coalesce(Season.total_episodes, 0) >= 1,
+            )
+        ),
+    )
+    verified_subject_and_seasons_expr = and_(
+        has_tmdb_subject_snap_expr,
+        ~missing_subresource_parent_snap_expr,
+        has_required_tv_season_expr,
     )
     is_strict_complete_expr = and_(Work.sync_status == "ready", Work.needs_recheck.is_(False))
-    is_optional_only_expr = and_(has_core_identity_expr, Work.needs_recheck.is_(True), has_any_active_gap_expr)
-    is_core_ready_expr = and_(has_core_identity_expr, or_(Work.needs_recheck.is_(False), has_any_active_gap_expr))
+    is_optional_only_expr = and_(
+        Work.sync_status.in_(("ready", "partial")),
+        Work.needs_recheck.is_(True),
+        Work.tmdb_id > 0,
+        Work.title.is_not(None),
+        Work.title != "",
+        has_open_optional_gap_expr,
+        ~has_non_optional_gap_expr,
+        ~has_paused_gap_expr,
+        ~has_season_dispute_expr,
+        or_(
+            verified_subject_and_seasons_expr,
+            and_(Work.sync_status == "ready", ~has_any_snapshot_expr),
+        ),
+    )
+    is_core_ready_expr = or_(is_strict_complete_expr, is_optional_only_expr)
 
     cat_rows = (
         await session.execute(
@@ -1150,9 +1247,22 @@ async def build_aggregated_runtime_telemetry(
                 func.coalesce(func.sum(case((and_(is_due_now_expr, is_queued_expr), 1), else_=0)), 0).label("due_and_queued"),
                 func.coalesce(func.sum(case((and_(is_due_now_expr, is_backoff_expr), 1), else_=0)), 0).label("due_and_backoff"),
                 func.coalesce(func.sum(case((and_(is_due_now_expr, no_active_item_expr), 1), else_=0)), 0).label("due_and_unassigned"),
-                # 4.2 / 5.3 节：按原始计划时间已到期（first_due_at）与当前允许时间可执行（next_check_at）双维度
+                # 4.2 / 5.3 节 + v1.2.14 P1-4：按原始计划时间已到期（first_due_at）× 当前排期（next_check_at）精确交集
                 func.coalesce(func.sum(case((planned_due_expr, 1), else_=0)), 0).label("planned_due_works"),
                 func.coalesce(func.sum(case((Work.first_due_at.is_not(None), 1), else_=0)), 0).label("has_first_due_cnt"),
+                func.coalesce(func.sum(case((and_(planned_due_expr, is_due_now_expr), 1), else_=0)), 0).label("plan_due_cur_due"),
+                func.coalesce(
+                    func.sum(case((and_(planned_due_expr, Work.next_check_at.is_not(None), Work.next_check_at > now), 1), else_=0)),
+                    0,
+                ).label("plan_due_cur_future"),
+                func.coalesce(
+                    func.sum(case((and_(planned_due_expr, Work.next_check_at.is_(None)), 1), else_=0)),
+                    0,
+                ).label("plan_due_cur_unscheduled"),
+                func.coalesce(
+                    func.sum(case((and_(~planned_due_expr, Work.next_check_at.is_not(None), Work.next_check_at > now), 1), else_=0)),
+                    0,
+                ).label("plan_future_cur_future"),
                 func.min(case((is_due_now_expr, Work.next_check_at), else_=None)).label(
                     "oldest_overdue_dt"
                 ),
@@ -1194,6 +1304,32 @@ async def build_aggregated_runtime_telemetry(
         "backoff": int(recheck_agg_row.due_and_backoff or 0),
         "unassigned": int(recheck_agg_row.due_and_unassigned or 0),
     }
+    first_due_plan_matrix = {
+        "planned_due_and_current_due": int(recheck_agg_row.plan_due_cur_due or 0),
+        "planned_due_and_current_future": int(recheck_agg_row.plan_due_cur_future or 0),
+        "planned_due_and_unscheduled": int(recheck_agg_row.plan_due_cur_unscheduled or 0),
+        "planned_future_and_current_future": int(recheck_agg_row.plan_future_cur_future or 0),
+    }
+    sched_lane_recheck = ((eff_sched.get("patrol_lane_stats") or {}).get("recheck") or {}) if isinstance(eff_sched.get("patrol_lane_stats"), dict) else {}
+    runnable_unassigned_works = (
+        int(sched_lane_recheck["runnable_unassigned"])
+        if isinstance(sched_lane_recheck.get("runnable_unassigned"), int)
+        else None
+    )
+    runnable_scan_exhaustive = (
+        bool(sched_lane_recheck["scan_exhaustive"])
+        if isinstance(sched_lane_recheck.get("scan_exhaustive"), bool)
+        else None
+    )
+    runnable_now_works = (
+        recheck_due_intersection["running"] + recheck_due_intersection["queued"] + runnable_unassigned_works
+        if runnable_unassigned_works is not None
+        else (
+            recheck_due_intersection["running"] + recheck_due_intersection["queued"]
+            if recheck_due_intersection["unassigned"] == 0
+            else None
+        )
+    )
 
     oldest_overdue_dt = recheck_agg_row.oldest_overdue_dt
     if oldest_overdue_dt is not None and oldest_overdue_dt.tzinfo is None:
@@ -1309,6 +1445,9 @@ async def build_aggregated_runtime_telemetry(
             "opened_gaps": int(daily_stats_row.opened_gaps or 0),
             "resolved_gaps": int(daily_stats_row.resolved_gaps or 0),
             "recovered_works_count": int(daily_stats_row.recovered_works_count or 0),
+            "first_entered_works": int(getattr(daily_stats_row, "first_entered_works", 0) or 0),
+            "reopened_works": int(getattr(daily_stats_row, "reopened_works", 0) or 0),
+            "scope_delta_works": int(getattr(daily_stats_row, "scope_delta_works", 0) or 0),
             "updated_at": daily_stats_row.updated_at.isoformat() if daily_stats_row.updated_at else None,
         }
     elif isinstance(healing_net_raw, dict) and healing_net_raw.get("day_cst") == today_str:
@@ -1317,6 +1456,9 @@ async def build_aggregated_runtime_telemetry(
             "opened_gaps": int(healing_net_raw.get("opened_gaps") or 0),
             "resolved_gaps": int(healing_net_raw.get("resolved_gaps") or 0),
             "recovered_works_count": int(healing_net_raw.get("recovered_works_count") or 0),
+            "first_entered_works": int(healing_net_raw.get("first_entered_works") or 0),
+            "reopened_works": int(healing_net_raw.get("reopened_works") or 0),
+            "scope_delta_works": int(healing_net_raw.get("scope_delta_works") or 0),
             "updated_at": healing_net_raw.get("updated_at"),
         }
     else:
@@ -1325,6 +1467,9 @@ async def build_aggregated_runtime_telemetry(
             "opened_gaps": 0,
             "resolved_gaps": 0,
             "recovered_works_count": 0,
+            "first_entered_works": 0,
+            "reopened_works": 0,
+            "scope_delta_works": 0,
             "updated_at": None,
         }
 
@@ -1350,9 +1495,13 @@ async def build_aggregated_runtime_telemetry(
         "recheck_works_total": recheck_works_total,
         "due_recheck_works": due_recheck_works,
         "eligible_now_works": due_recheck_works,
+        "runnable_now_works": runnable_now_works,
+        "runnable_unassigned_works": runnable_unassigned_works,
+        "runnable_scan_exhaustive": runnable_scan_exhaustive,
         "planned_due_works": planned_due_works,
         "has_first_due_baseline": has_first_due_baseline,
         "recheck_due_intersection": recheck_due_intersection,
+        "first_due_plan_matrix": first_due_plan_matrix,
         "recheck_stages": stage_counts,
         "recheck_expired_lease_works": expired_lease_works,
         "recheck_reasons": reason_counts,
@@ -1454,6 +1603,8 @@ async def build_aggregated_runtime_telemetry(
         "mediaflow_mapping": mf_mapping,
     }
 
+    emby_auto_raw = settings_kv.get("emby_auto_sync_state")
+    emby_reeval_raw = settings_kv.get("emby_staged_reeval_state")
     tele_out = {
         "snapshot_generated_at": now.isoformat(),
         "roles_freshness": roles_freshness,
@@ -1470,9 +1621,16 @@ async def build_aggregated_runtime_telemetry(
         "efficiency_metrics": efficiency_metrics,
         "douban_reduction": douban_reduction,
         "mediaflow_mapping": mf_mapping,
+        "emby_last_auto_sync": emby_auto_raw if isinstance(emby_auto_raw, dict) else {},
+        "emby_staged_reeval": emby_reeval_raw if isinstance(emby_reeval_raw, dict) else {},
     }
+    rt_cfg_db = settings_kv.get("runtime_config") if isinstance(settings_kv.get("runtime_config"), dict) else {}
+    emby_cfg_db = rt_cfg_db.get("emby") if isinstance(rt_cfg_db.get("emby"), dict) else {}
+    approved_cap_db = max(1, min(100, int(emby_cfg_db.get("approved_pilot_stage_cap", 20) or 20)))
     gate_now = evaluate_emby_expansion_gate(
-        tele_out, eff_sched.get("recheck_trend") if isinstance(eff_sched.get("recheck_trend"), dict) else None
+        tele_out,
+        eff_sched.get("recheck_trend") if isinstance(eff_sched.get("recheck_trend"), dict) else None,
+        max_pilot_batch=approved_cap_db,
     )
     tele_out["emby_expansion_gate"] = gate_now
     if isinstance(tele_out.get("scheduler"), dict):

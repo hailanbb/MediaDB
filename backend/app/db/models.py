@@ -540,6 +540,7 @@ class WorkRecheckGap(Base):
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
     evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    opened_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
@@ -576,7 +577,7 @@ class WorkVerificationFact(Base):
 
 
 class DailyHealingStats(Base):
-    """按北京时间自然日原子累加的缺口净消化计数表（D5：消除 SystemSetting JSON 并发读改写竞争）"""
+    """按北京时间自然日原子累加的缺口净消化与作品状态守恒计数表（D5 + v1.2.14 P1-1）"""
 
     __tablename__ = "daily_healing_stats"
 
@@ -584,6 +585,9 @@ class DailyHealingStats(Base):
     opened_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     resolved_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     recovered_works_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    first_entered_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    reopened_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    scope_delta_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
 
 
@@ -653,3 +657,69 @@ class EmbyStagedCandidate(Base):
     first_staged_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
     released_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class WorkStateEvent(Base):
+    """
+    作品复核生命周期最小事件审计表（v1.2.14 P1-1）：
+    - 同一事务内记录作品首次进入复核、重开、恢复、范围调入/调出、删除与重分类；
+    - 通过唯一幂等键 event_uid 防重，支撑按日作品守恒：期初 + 首次进入 + 重开 - 恢复 ± 范围变动 = 期末；
+    - 脱离 works 外键级联删除，保留完整删除与历史轨迹供回放对账。
+    """
+
+    __tablename__ = "work_state_events"
+    __table_args__ = (
+        Index("idx_work_state_events_day_type", "day_cst", "event_type"),
+        Index("idx_work_state_events_work", "work_id", "created_at"),
+        Index("idx_work_state_events_target", "media_type", "tmdb_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    event_uid: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    day_cst: Mapped[str] = mapped_column(String(16), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(24), nullable=False)  # first_enter|reopen|recover|scope_in|scope_out|delete|recategorize
+    work_id: Mapped[int | None] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), nullable=True)
+    media_type: Mapped[str] = mapped_column(String(10), nullable=False, default="tv")
+    tmdb_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    category_group: Mapped[str] = mapped_column(String(16), nullable=False, default="tv")
+    before_category: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    before_sync_status: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    after_sync_status: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    before_needs_recheck: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    after_needs_recheck: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trigger_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    job_id: Mapped[int | None] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), nullable=True)
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    season_number: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=-1)
+    fields_csv: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    evidence_version: Mapped[str] = mapped_column(String(24), nullable=False, default="v1")
+    app_version: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
+
+
+class EmbyGateDecisionReceipt(Base):
+    """
+    Emby 自动放行门槛一次性消费回执表（v1.2.14 P0-5）：
+    - 每个 decision_id 仅允许在有效期内原子消费一次；重复提交直接返回既有回执，绝不二次放行；
+    - 完整持久化采样时刻、失效时刻、阻断原因、扫描轮次、执行 ID、实际入队数与剩余待发数。
+    """
+
+    __tablename__ = "emby_gate_decision_receipts"
+    __table_args__ = (
+        Index("idx_emby_gate_receipts_consumed", "consumed_at"),
+    )
+
+    decision_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_uid: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    scan_run_uid: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    gate: Mapped[str] = mapped_column(String(24), nullable=False, default="hold")
+    allowed_batch: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    enqueued_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    staged_remaining_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    job_id: Mapped[int | None] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), nullable=True)
+    reasons_json: Mapped[list[str]] = mapped_column(JSON_TYPE, nullable=False, default=list)
+    receipt_json: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    sampled_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    consumed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)

@@ -12,6 +12,9 @@ interface BacklogPoint {
   due_recheck_works: number
   planned_due_works?: number | null
   eligible_now_works?: number | null
+  runnable_now_works?: number | null
+  runnable_unassigned_works?: number | null
+  runnable_scan_exhaustive?: boolean | null
   db_pending_unique: number | null
   dispatched: number | null
   oldest_overdue_seconds: number | null
@@ -192,6 +195,7 @@ function buildLinePath(getter: (p: BacklogPoint) => number | null): string {
 
 const totalPath = computed(() => buildLinePath((p) => p.recheck_works_total))
 const duePath = computed(() => buildLinePath((p) => (p.eligible_now_works ?? p.due_recheck_works)))
+const runnablePath = computed(() => buildLinePath((p) => (typeof p.runnable_now_works === 'number' ? p.runnable_now_works : null)))
 const plannedDuePath = computed(() => buildLinePath((p) => (typeof p.planned_due_works === 'number' ? p.planned_due_works : null)))
 const queuePath = computed(() => buildLinePath((p) => p.db_pending_unique))
 
@@ -315,7 +319,8 @@ onBeforeUnmount(() => {
 
     <div class="bt-key">
       <span><i style="background: #1d4ed8"></i>待复核总量（部）</span>
-      <span><i style="background: #d97706"></i>按当前允许可执行（部）</span>
+      <span><i style="background: #d97706"></i>当前已到期（部）</span>
+      <span><i style="background: #0f766e"></i>真实可执行（扣除操作保护 · 旧帧标未知）</span>
       <span><i style="background: #7c3aed"></i>按原计划已到期（虚线 · 缺基线标未知）</span>
       <span><i style="background: #059669"></i>全队列等待去重（部）</span>
     </div>
@@ -323,7 +328,15 @@ onBeforeUnmount(() => {
     <div v-if="selectedPoint" class="bt-values" aria-live="polite">
       <strong>{{ formatDateTimeCST(selectedPoint.ts_cst) }}</strong>
       <span style="color: #1d4ed8;">待复核总量 <b>{{ fmtNum(selectedPoint.recheck_works_total) }}</b> 部</span>
-      <span style="color: #b45309;">当前可执行 <b>{{ fmtNum(selectedPoint.eligible_now_works ?? selectedPoint.due_recheck_works) }}</b> 部</span>
+      <span style="color: #b45309;">当前已到期 <b>{{ fmtNum(selectedPoint.eligible_now_works ?? selectedPoint.due_recheck_works) }}</b> 部</span>
+      <span style="color: #0f766e;">
+        真实可执行
+        <b>{{ typeof selectedPoint.runnable_now_works === 'number' ? fmtNum(selectedPoint.runnable_now_works) + ' 部' : '未知' }}</b>
+        <template v-if="selectedPoint.runnable_scan_exhaustive === false">（已扫描范围）</template>
+      </span>
+      <span v-if="typeof selectedPoint.runnable_unassigned_works === 'number'" class="bt-sub">
+        可派发未分配 <b>{{ fmtNum(selectedPoint.runnable_unassigned_works) }}</b> 部
+      </span>
       <span style="color: #6d28d9;">
         原计划已到期 <b>{{ typeof selectedPoint.planned_due_works === 'number' ? fmtNum(selectedPoint.planned_due_works) + ' 部' : '未知' }}</b>
       </span>
@@ -358,6 +371,7 @@ onBeforeUnmount(() => {
         <path v-if="totalPath" :d="totalPath" stroke="#1d4ed8" fill="none" stroke-width="2.2" stroke-linejoin="round" />
         <path v-if="plannedDuePath" :d="plannedDuePath" stroke="#7c3aed" fill="none" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" />
         <path v-if="duePath" :d="duePath" stroke="#d97706" fill="none" stroke-width="2" stroke-linejoin="round" />
+        <path v-if="runnablePath" :d="runnablePath" stroke="#0f766e" fill="none" stroke-width="1.9" stroke-dasharray="3,2" stroke-linejoin="round" />
         <path v-if="queuePath" :d="queuePath" stroke="#059669" fill="none" stroke-width="1.8" stroke-linejoin="round" />
 
         <text

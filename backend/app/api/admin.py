@@ -57,6 +57,7 @@ from app.db.init_db import (
 from app.db.models import (
     AdminUser,
     ApiKey,
+    EmbyStagedCandidate,
     Episode,
     ExternalLink,
     IngestJob,
@@ -99,6 +100,8 @@ from app.services.gaps import (
     GAP_STATUS_PAUSED,
     GAP_STATUS_RESOLVED,
     compute_effective_next_check_at,
+    reconcile_daily_work_conservation,
+    record_work_state_event,
     resolve_work_gap,
     upsert_work_gap,
 )
@@ -521,7 +524,10 @@ async def get_dashboard(
         "mediaflow_enabled": mediaflow_enabled,
         "emby_configured": emby_configured,
         "emby_auto_sync": emby_auto_sync,
-        "emby_last_auto_sync": emby_auto_state if isinstance(emby_auto_state, dict) else {},
+        "emby_paused": bool(emby_cfg.get("pause_new_batches", False)),
+        "emby_staged_reeval_mode": str(emby_cfg.get("staged_reeval_mode") or "suggest_only"),
+        "emby_last_auto_sync": emby_auto_state if isinstance(emby_auto_state, dict) else (telemetry.get("emby_last_auto_sync") or {}),
+        "emby_staged_reeval": telemetry.get("emby_staged_reeval") or {},
         "snapshot_generated_at": telemetry["snapshot_generated_at"],
         "roles_freshness": telemetry["roles_freshness"],
         "missing_roles": telemetry["missing_roles"],
@@ -559,6 +565,7 @@ async def dashboard_items(
     if kind == "failed":
         item = IngestJobItem
         active = item.__table__.alias("other_task")
+        later_ok_tbl = item.__table__.alias("later_ok_task")
         in_progress = (
             select(1).select_from(active)
             .where(
@@ -567,17 +574,82 @@ async def dashboard_items(
                 active.c.status.in_(("pending", "claimed")),
             ).exists()
         )
+        later_succeeded = (
+            select(1).select_from(later_ok_tbl)
+            .where(
+                later_ok_tbl.c.media_type == item.media_type,
+                later_ok_tbl.c.tmdb_id == item.tmdb_id,
+                later_ok_tbl.c.id > item.id,
+                later_ok_tbl.c.status.in_(("succeeded", "partial")),
+            ).exists()
+        )
+        quarantined_cand = (
+            select(1).select_from(EmbyStagedCandidate)
+            .where(
+                EmbyStagedCandidate.media_type == item.media_type,
+                EmbyStagedCandidate.tmdb_id == item.tmdb_id,
+                EmbyStagedCandidate.status == "quarantined",
+            ).exists()
+        )
         stmt = (
             select(
-                item.job_id, item.media_type, item.tmdb_id, item.error_category, item.attempt_count,
-                item.finished_at, item.result_summary["error_source"].as_string().label("source"),
-                Work.title, Work.sync_status, Work.needs_recheck, in_progress.label("active"),
+                item.id.label("item_id"),
+                item.job_id,
+                item.media_type,
+                item.tmdb_id,
+                item.error_category,
+                item.attempt_count,
+                item.finished_at,
+                item.result_summary["error_source"].as_string().label("source"),
+                item.result_summary["http_status"].as_string().label("http_status"),
+                item.result_summary["stage"].as_string().label("stage"),
+                item.result_summary["app_version"].as_string().label("app_version"),
+                Work.title,
+                Work.sync_status,
+                Work.needs_recheck,
+                in_progress.label("active"),
+                later_succeeded.label("later_succeeded"),
+                quarantined_cand.label("quarantined"),
             )
             .select_from(item)
             .outerjoin(Work, and_(Work.media_type == item.media_type, Work.tmdb_id == item.tmdb_id))
             .where(item.status == "failed")
             .order_by(item.id.desc())
         )
+        rows = (await session.execute(stmt.offset(offset).limit(page_size + 1))).mappings().all()
+        out_items: list[dict[str, Any]] = []
+        for r in rows[:page_size]:
+            d = dict(r)
+            ecat = str(d.get("error_category") or "failed")
+            esrc = redact_sensitive_text(str(d.get("source") or "system"))[:32]
+            hst = redact_sensitive_text(str(d.get("http_status") or "-"))[:16]
+            stg = redact_sensitive_text(str(d.get("stage") or ""))[:48]
+            has_work = d.get("sync_status") is not None
+            is_ready_complete = bool(d.get("sync_status") == "ready" and d.get("needs_recheck") is False)
+            is_later_ok = bool(d.get("later_succeeded"))
+            is_active = bool(d.get("active"))
+            is_quar = bool(d.get("quarantined"))
+            if is_ready_complete or (has_work and is_later_ok):
+                rec_state = "recovered_historical"
+                rec_label = "已恢复（仅保留历史记录）"
+            elif has_work:
+                rec_state = "in_db_rechecking"
+                rec_label = "已在库待复核"
+            elif is_active:
+                rec_state = "active_in_flight"
+                rec_label = "在途处理中"
+            elif is_quar or ecat == "not_found":
+                rec_state = "quarantined_waiting_evidence"
+                rec_label = "已隔离等待新证据"
+            else:
+                rec_state = "isolated_pending_diagnose"
+                rec_label = "待按指纹复现单点重放"
+            d["error_stage"] = stg
+            d["error_fingerprint"] = f"{ecat}:{esrc}:{hst}" + (f":{stg}" if stg else "")
+            d["reconcile_state"] = rec_state
+            d["reconcile_label"] = rec_label
+            out_items.append(d)
+        return {"items": out_items, "has_more": len(rows) > page_size, "bulk_retry_allowed": False}
     else:
         sources = ("mediaflow_pt_verified",) if kind == "verified" else (
             "auto_priority_recheck", "mediaflow_pt_tentative_lower_bound",
@@ -640,6 +712,210 @@ async def dashboard_backlog_history(
         logs_root,
         range_key=range,
     )
+
+
+@router.get("/dashboard/gap-breakdown")
+async def dashboard_gap_breakdown(
+    limit_samples: int = Query(default=20, ge=0, le=100),
+    _admin: AdminUser = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """
+    v1.2.14 P1-1 / P1-4 按需钻取（零主总览轮询开销）：
+    - 输出“来源 × 缺口种类 × 年龄分桶（0-6h / 6-24h / 24-48h / 48-72h / >72h）”，分开普通补资料与长期集数争议并计算 P50/P95；
+    - 输出“首次计划 × 当前排期”延迟样本与下次允许时间/退避原因；
+    - 输出今日作品级守恒对账（期初 + 首次进入 + 重开 - 恢复 ± 范围变动 = 期末）。
+    """
+    from math import ceil
+
+    now = utcnow()
+    rows = (
+        await session.execute(
+            select(
+                WorkRecheckGap.source,
+                WorkRecheckGap.resource_kind,
+                WorkRecheckGap.status,
+                WorkRecheckGap.reason,
+                WorkRecheckGap.work_id,
+                WorkRecheckGap.opened_at,
+                WorkRecheckGap.created_at,
+                WorkRecheckGap.next_allowed_at,
+            )
+            .join(Work, Work.id == WorkRecheckGap.work_id)
+            .where(
+                Work.is_demo.is_(False),
+                Work.needs_recheck.is_(True),
+                WorkRecheckGap.status.in_(("open", "paused")),
+            )
+        )
+    ).all()
+
+    def _age_bucket(hours_f: float) -> str:
+        if hours_f < 6.0:
+            return "0_6h"
+        if hours_f < 24.0:
+            return "6_24h"
+        if hours_f < 48.0:
+            return "24_48h"
+        if hours_f < 72.0:
+            return "48_72h"
+        return "gt_72h"
+
+    def _pct(vals: list[float], p: float) -> float | None:
+        if not vals:
+            return None
+        sv = sorted(vals)
+        idx = min(len(sv) - 1, max(0, ceil(len(sv) * p) - 1))
+        return round(sv[idx], 1)
+
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    regular_ages_h: list[float] = []
+    dispute_ages_h: list[float] = []
+    regular_buckets = {"0_6h": 0, "6_24h": 0, "24_48h": 0, "48_72h": 0, "gt_72h": 0}
+    dispute_buckets = {"0_6h": 0, "6_24h": 0, "24_48h": 0, "48_72h": 0, "gt_72h": 0}
+
+    for g_src, g_rk, g_st, g_rsn, g_wid, g_open, g_creat, g_next in rows:
+        src_s = str(g_src or "unknown")
+        rk_s = str(g_rk or "unknown")
+        st_s = str(g_st or "open")
+        is_disp = rk_s == "episode_dispute"
+        ref_open = g_open or g_creat
+        if ref_open is not None:
+            ro_utc = ref_open.replace(tzinfo=now.tzinfo) if ref_open.tzinfo is None else ref_open.astimezone(now.tzinfo)
+            age_h = max(0.0, (now - ro_utc).total_seconds() / 3600.0)
+        else:
+            age_h = 0.0
+        b_key = _age_bucket(age_h)
+        if is_disp:
+            dispute_ages_h.append(age_h)
+            dispute_buckets[b_key] += 1
+        else:
+            regular_ages_h.append(age_h)
+            regular_buckets[b_key] += 1
+
+        gk = (src_s, rk_s, st_s)
+        entry = grouped.get(gk)
+        if entry is None:
+            entry = {
+                "source": src_s,
+                "resource_kind": rk_s,
+                "status": st_s,
+                "is_dispute": is_disp,
+                "gap_items": 0,
+                "_works": set(),
+                "gated_items": 0,
+                "age_buckets": {"0_6h": 0, "6_24h": 0, "24_48h": 0, "48_72h": 0, "gt_72h": 0},
+                "_reasons": {},
+                "earliest_next_allowed_at": None,
+            }
+            grouped[gk] = entry
+        entry["gap_items"] += 1
+        entry["_works"].add(int(g_wid))
+        entry["age_buckets"][b_key] += 1
+        rsn_s = str(g_rsn or "")
+        if rsn_s:
+            entry["_reasons"][rsn_s] = int(entry["_reasons"].get(rsn_s, 0)) + 1
+        if g_next is not None:
+            gn_utc = g_next if g_next.tzinfo is not None else g_next.replace(tzinfo=now.tzinfo)
+            if gn_utc > now:
+                entry["gated_items"] += 1
+                gn_iso = gn_utc.isoformat()
+                if entry["earliest_next_allowed_at"] is None or gn_iso < entry["earliest_next_allowed_at"]:
+                    entry["earliest_next_allowed_at"] = gn_iso
+
+    matrix_out: list[dict[str, Any]] = []
+    for entry in sorted(grouped.values(), key=lambda x: (-int(x["gap_items"]), x["source"], x["resource_kind"])):
+        reasons_map: dict[str, int] = entry.pop("_reasons")
+        works_set: set[int] = entry.pop("_works")
+        top_reason = max(reasons_map.items(), key=lambda kv: kv[1])[0] if reasons_map else ""
+        matrix_out.append(
+            {
+                **entry,
+                "works_count": len(works_set),
+                "top_reason": top_reason,
+            }
+        )
+
+    plan_samples: list[dict[str, Any]] = []
+    if limit_samples > 0:
+        sample_works = (
+            await session.execute(
+                select(
+                    Work.id,
+                    Work.media_type,
+                    Work.tmdb_id,
+                    Work.title,
+                    Work.category_group,
+                    Work.first_due_at,
+                    Work.next_check_at,
+                )
+                .where(
+                    Work.is_demo.is_(False),
+                    Work.needs_recheck.is_(True),
+                    Work.first_due_at.is_not(None),
+                    Work.first_due_at <= now,
+                    Work.next_check_at.is_not(None),
+                    Work.next_check_at > now,
+                )
+                .order_by(Work.first_due_at.asc(), Work.id.asc())
+                .limit(limit_samples)
+            )
+        ).all()
+        sw_ids = [int(r[0]) for r in sample_works]
+        sw_gaps: dict[int, list[tuple[str, str, str, Any]]] = {}
+        if sw_ids:
+            sw_g_rows = (
+                await session.execute(
+                    select(
+                        WorkRecheckGap.work_id,
+                        WorkRecheckGap.source,
+                        WorkRecheckGap.resource_kind,
+                        WorkRecheckGap.reason,
+                        WorkRecheckGap.next_allowed_at,
+                    ).where(
+                        WorkRecheckGap.work_id.in_(sw_ids),
+                        WorkRecheckGap.status.in_(("open", "paused")),
+                    )
+                )
+            ).all()
+            for wid_i, gs, grk, grsn, gna in sw_g_rows:
+                sw_gaps.setdefault(int(wid_i), []).append((str(gs), str(grk), str(grsn or ""), gna))
+        for wid_i, w_mt, w_tid, w_title, w_cat, w_fd, w_nc in sample_works:
+            g_list = sw_gaps.get(int(wid_i)) or []
+            reasons_short = [f"{gs}.{grk}({grsn})" for gs, grk, grsn, _ in g_list[:3]]
+            plan_samples.append(
+                {
+                    "media_type": str(w_mt),
+                    "tmdb_id": int(w_tid),
+                    "title": str(w_title or ""),
+                    "category_group": str(w_cat or "tv"),
+                    "first_due_at": w_fd.isoformat() if w_fd else None,
+                    "next_check_at": w_nc.isoformat() if w_nc else None,
+                    "blocking_gaps": reasons_short,
+                }
+            )
+
+    conservation = await reconcile_daily_work_conservation(session, now=now)
+    return {
+        "as_of": now.isoformat(),
+        "matrix": matrix_out,
+        "age_summary": {
+            "regular": {
+                "total_gaps": len(regular_ages_h),
+                "buckets": regular_buckets,
+                "p50_hours": _pct(regular_ages_h, 0.50),
+                "p95_hours": _pct(regular_ages_h, 0.95),
+            },
+            "dispute": {
+                "total_gaps": len(dispute_ages_h),
+                "buckets": dispute_buckets,
+                "p50_hours": _pct(dispute_ages_h, 0.50),
+                "p95_hours": _pct(dispute_ages_h, 0.95),
+            },
+        },
+        "planned_due_deferred_samples": plan_samples,
+        "conservation_today": conservation,
+    }
 
 
 @router.get("/dashboard/mediaflow-mapping-stats")
@@ -1130,6 +1406,8 @@ async def admin_patch_work(
     if unknown_fields:
         raise HTTPException(status_code=422, detail=f"包含不支持编辑的字段: {', '.join(sorted(unknown_fields))}")
 
+    prev_category_for_event = str(work.category_group or "tv")
+    prev_recheck_for_event = bool(work.needs_recheck)
     locks = dict(work.field_locks or {})
     effective_locks = {k: v for k, v in locks.items() if k not in body.unlock_fields}
 
@@ -1329,6 +1607,23 @@ async def admin_patch_work(
         work.next_check_at = compute_next_check_at(work, all_seasons, runtime_cfg.get("scheduler") or {})
 
     if changed_fields:
+        cur_category_after_edit = str(work.category_group or "tv")
+        if not work.is_demo and cur_category_after_edit != prev_category_for_event:
+            await record_work_state_event(
+                session,
+                event_type="recategorize",
+                work_id=int(work.id),
+                media_type=work.media_type,
+                tmdb_id=int(work.tmdb_id),
+                category_group=cur_category_after_edit,
+                before_category=prev_category_for_event,
+                before_sync_status=str(work.sync_status or ""),
+                after_sync_status=str(work.sync_status or ""),
+                before_needs_recheck=prev_recheck_for_event,
+                after_needs_recheck=bool(work.needs_recheck),
+                trigger_type="admin_patch_work",
+                reason=f"{prev_category_for_event}->{cur_category_after_edit}",
+            )
         await sync_search_document(session, work)
         await record_work_change(session, work, "manual_edit", f"更新作品资料: {changed_fields}")
         await session.commit()
@@ -1356,6 +1651,22 @@ async def admin_delete_work(
         raise HTTPException(status_code=404, detail="作品不存在")
     mt, tid = work.media_type, work.tmdb_id
     poster_rel = work.poster_local_path
+    if not work.is_demo:
+        await record_work_state_event(
+            session,
+            event_type="delete",
+            work_id=int(work.id),
+            media_type=work.media_type,
+            tmdb_id=int(work.tmdb_id),
+            category_group=str(work.category_group or "tv"),
+            before_category=str(work.category_group or "tv"),
+            before_sync_status=str(work.sync_status or ""),
+            after_sync_status="deleted",
+            before_needs_recheck=bool(work.needs_recheck),
+            after_needs_recheck=False,
+            trigger_type="admin_delete_work",
+            reason="manual_delete",
+        )
     seq = await record_work_deleted(session, work)
     await session.delete(work)
     await session.commit()
@@ -2636,6 +2947,22 @@ async def admin_update_runtime_settings(
             if ffm < 60 or ffm > 86400 or isinstance(sched["freshness_floor_min_age_seconds"], bool):
                 raise HTTPException(status_code=422, detail="freshness_floor_min_age_seconds 必须在 60~86400 秒之间")
             sched["freshness_floor_min_age_seconds"] = ffm
+        if "douban_subject_reuse_hours" in sched:
+            try:
+                srh = int(sched["douban_subject_reuse_hours"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="douban_subject_reuse_hours 必须为整数")
+            if srh < 1 or srh > 168 or isinstance(sched["douban_subject_reuse_hours"], bool):
+                raise HTTPException(status_code=422, detail="douban_subject_reuse_hours 必须在 1~168 小时之间")
+            sched["douban_subject_reuse_hours"] = srh
+        if "unbound_max_wait_cap_seconds" in sched:
+            try:
+                uwc = int(sched["unbound_max_wait_cap_seconds"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="unbound_max_wait_cap_seconds 必须为整数")
+            if uwc < 600 or uwc > 86400 or isinstance(sched["unbound_max_wait_cap_seconds"], bool):
+                raise HTTPException(status_code=422, detail="unbound_max_wait_cap_seconds 必须在 600~86400 秒之间")
+            sched["unbound_max_wait_cap_seconds"] = uwc
         rate_circuit_manager.configure_search_ramp(
             "douban",
             duration_seconds=int(sched.get("douban_search_ramp_duration_seconds", 600)),
@@ -2682,6 +3009,43 @@ async def admin_update_runtime_settings(
             if bl < 0 or bl > 5000 or isinstance(emby_sec["batch_release_limit"], bool):
                 raise HTTPException(status_code=422, detail="batch_release_limit 必须在 0~5000 之间")
             emby_sec["batch_release_limit"] = bl
+        if "staged_reeval_mode" in emby_sec:
+            srm = str(emby_sec["staged_reeval_mode"] or "suggest_only").strip().lower()
+            if srm not in ("off", "suggest_only", "authorized_pilot"):
+                raise HTTPException(status_code=422, detail="emby.staged_reeval_mode 必须为 off、suggest_only 或 authorized_pilot")
+            emby_sec["staged_reeval_mode"] = srm
+        if "staged_reeval_interval_minutes" in emby_sec:
+            try:
+                sri = int(emby_sec["staged_reeval_interval_minutes"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="emby.staged_reeval_interval_minutes 必须为整数")
+            if sri < 5 or sri > 360 or isinstance(emby_sec["staged_reeval_interval_minutes"], bool):
+                raise HTTPException(status_code=422, detail="emby.staged_reeval_interval_minutes 必须在 5~360 分钟之间")
+            emby_sec["staged_reeval_interval_minutes"] = sri
+        if "approved_pilot_stage_cap" in emby_sec:
+            try:
+                apc = int(emby_sec["approved_pilot_stage_cap"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="emby.approved_pilot_stage_cap 必须为整数")
+            if apc < 1 or apc > 100 or isinstance(emby_sec["approved_pilot_stage_cap"], bool):
+                raise HTTPException(status_code=422, detail="emby.approved_pilot_stage_cap 必须在 1~100 之间")
+            emby_sec["approved_pilot_stage_cap"] = apc
+        if "post_release_observe_hours" in emby_sec:
+            try:
+                pro = int(emby_sec["post_release_observe_hours"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="emby.post_release_observe_hours 必须为整数")
+            if pro < 0 or pro > 168 or isinstance(emby_sec["post_release_observe_hours"], bool):
+                raise HTTPException(status_code=422, detail="emby.post_release_observe_hours 必须在 0~168 小时之间")
+            emby_sec["post_release_observe_hours"] = pro
+        if "daily_release_cap" in emby_sec:
+            try:
+                drc = int(emby_sec["daily_release_cap"])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=422, detail="emby.daily_release_cap 必须为整数")
+            if drc < 1 or drc > 500 or isinstance(emby_sec["daily_release_cap"], bool):
+                raise HTTPException(status_code=422, detail="emby.daily_release_cap 必须在 1~500 之间")
+            emby_sec["daily_release_cap"] = drc
     await set_setting_value(session, "runtime_config", merged)
     await session.commit()
     await cache.clear()

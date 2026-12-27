@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 import json
 from math import ceil
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
@@ -124,7 +125,7 @@ def _patrol_points(root: Path, now: datetime) -> dict[datetime, dict[str, int]]:
 
 
 def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str, Any]:
-    """用 6h、12h 两个实际窗口估算存量消化时间，剔除中断期和不再下降的样本。"""
+    """用 6h、12h 两个实际窗口估算存量消化时间，并联合 1h/3h/6h/12h 检测波动与短窗反增。"""
     now_ref = now.astimezone(CST_TZ) if now.tzinfo is not None else now.replace(tzinfo=CST_TZ)
     points = _patrol_points(root, now_ref)
     stamps = sorted(points)
@@ -132,43 +133,90 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
     trend: dict[str, Any] = {"as_of": now.isoformat(), "baseline": total, "status": "insufficient", "windows": []}
     if not total:
         trend["status"] = "empty"
+        trend["eta_guard"] = {
+            "hide_primary_eta": False,
+            "reason": "empty",
+            "display_text": "当前无待复核存量",
+            "denominator_works": 0,
+            "rate_divergence_ratio": None,
+            "window_1h": None,
+            "scenarios": [],
+        }
         return trend
-    stalled_any = False
-    for hours in (3, 6, 12):
-        target = now_ref - timedelta(hours=hours)
+
+    def _measure_window(hours: int) -> dict[str, Any] | None:
         if not stamps:
-            break
+            return None
+        target = now_ref - timedelta(hours=hours)
         first = min(stamps, key=lambda t: abs(t - target))
         if abs(first - target) > timedelta(minutes=12):
-            break
+            return None
         times = [t for t in stamps if t >= first] + [now_ref]
         if len(times) < hours * 4 or any(b - a > timedelta(minutes=20) for a, b in zip(times, times[1:])):
-            break
+            return None
         old = points[first]
         removed = old["recheck_works_total"] - total
         rate = removed * 3600 / (now_ref - first).total_seconds()
-        sample = {
+        sample: dict[str, Any] = {
             "hours": hours,
             "net_removed": removed,
             "net_per_hour": round(rate, 1),
             "due_change": current["due_recheck_works"] - old["due_recheck_works"],
         }
         previous = old.get("pending_recheck_seasons")
-        if type(previous) is int and previous >= 0:
+        if type(previous) is int and previous >= 0 and type(current.get("pending_recheck_seasons")) is int:
             sample["pending_seasons_change"] = current["pending_recheck_seasons"] - previous
+        return sample
+
+    window_1h = _measure_window(1)
+    stalled_any = False
+    for hours in (3, 6, 12):
+        sample = _measure_window(hours)
+        if sample is None:
+            break
+        removed = int(sample["net_removed"])
+        rate = float(sample["net_per_hour"])
         trend["windows"].append(sample)
-        if removed <= 0:
+        if removed <= 0 or rate <= 0:
             stalled_any = True
             continue
         if hours == 3:
             continue
         if not stalled_any:
-            sample["projected_hours"] = ceil(total / rate)
+            exact_rate = removed * 3600 / (now_ref - min(stamps, key=lambda t: abs(t - (now_ref - timedelta(hours=hours))))).total_seconds()
+            sample["projected_hours"] = ceil(total / exact_rate)
             trend["status"] = "estimated"
     if stalled_any:
         trend["status"] = "stalled"
         for s in trend["windows"]:
             s.pop("projected_hours", None)
+
+    # v1.2.14 P1-4：联合检查 1h、3h、6h、12h 短窗反增、样本断档与速率两倍以上分叉
+    all_checked_windows = ([window_1h] if window_1h is not None else []) + list(trend["windows"])
+    short_1h_rebound = bool(window_1h is not None and int(window_1h["net_removed"]) <= 0)
+    sample_gap_detected = bool(window_1h is None or len(trend["windows"]) < 2)
+    positive_rates = [float(w["net_per_hour"]) for w in all_checked_windows if float(w["net_per_hour"]) > 0]
+    rate_divergence_ratio: float | None = None
+    if len(positive_rates) >= 2 and min(positive_rates) > 0:
+        rate_divergence_ratio = round(max(positive_rates) / min(positive_rates), 2)
+    has_non_positive_checked = any(int(w["net_removed"]) <= 0 for w in all_checked_windows)
+    eta_volatile = bool(
+        short_1h_rebound
+        or has_non_positive_checked
+        or (rate_divergence_ratio is not None and rate_divergence_ratio > 2.0)
+    )
+    scenarios: list[dict[str, Any]] = []
+    for w_s in all_checked_windows:
+        r_hr = float(w_s["net_per_hour"])
+        scenarios.append(
+            {
+                "hours": int(w_s["hours"]),
+                "net_removed": int(w_s["net_removed"]),
+                "net_per_hour": r_hr,
+                "denominator_works": total,
+                "scenario_hours": ceil(total / r_hr) if r_hr > 0 else None,
+            }
+        )
 
     # 原方案 2.2 节 & 复审 5.2–5.3 节：计算到期净消化速度、双 30 分钟窗趋势与防假达标指标（零破坏原有 status 契约）
     cur_due = int(current.get("due_recheck_works") or 0)
@@ -207,6 +255,33 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
         cur_recheck_oldest > 3600
         or (cur_due > 300 and (recent_two_30m_due_rising or (w3 is not None and int(w3.get("due_change") or 0) > 0)))
     )
+    hide_eta = bool(stalled_any or due_congested or oldest_overdue_rising or eta_volatile or sample_gap_detected)
+    eta_reason = (
+        "short_window_rebound"
+        if short_1h_rebound
+        else (
+            "speed_volatile"
+            if eta_volatile
+            else (
+                "stalled"
+                if stalled_any
+                else ("sample_gap" if sample_gap_detected else ("due_congested" if due_congested else "ok"))
+            )
+        )
+    )
+    trend["window_1h"] = window_1h
+    trend["eta_guard"] = {
+        "hide_primary_eta": hide_eta,
+        "volatility_detected": eta_volatile,
+        "short_1h_rebound": short_1h_rebound,
+        "sample_gap_detected": sample_gap_detected,
+        "rate_divergence_ratio": rate_divergence_ratio,
+        "denominator_works": total,
+        "reason": eta_reason,
+        "display_text": "速度波动，暂不估算" if (eta_volatile or short_1h_rebound) else ("样本不足，暂不估算" if sample_gap_detected else ""),
+        "window_1h": window_1h,
+        "scenarios": scenarios,
+    }
     trend["due_pressure"] = {
         "due_recheck_works": cur_due,
         "due_drain_rate_per_hour": due_drain_rate_3h,
@@ -214,7 +289,8 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
         "oldest_overdue_rising": oldest_overdue_rising,
         "queue_sudden_drop_cooling": queue_sudden_drop_cooling,
         "due_congested": due_congested,
-        "recommended_hide_eta": bool(stalled_any or due_congested or oldest_overdue_rising),
+        "volatility_hide_eta": eta_volatile,
+        "recommended_hide_eta": hide_eta,
     }
     return trend
 
@@ -443,6 +519,9 @@ def query_backlog_patrol_history(
         eligible_now_val = _opt_nonneg_int(rec.get("eligible_now_works"))
         if eligible_now_val is None:
             eligible_now_val = due_w
+        runnable_now_val = _opt_nonneg_int(rec.get("runnable_now_works"))
+        runnable_unassigned_val = _opt_nonneg_int(rec.get("runnable_unassigned_works"))
+        scan_exh = rec.get("runnable_scan_exhaustive") if isinstance(rec.get("runnable_scan_exhaustive"), bool) else None
         db_st_hist = str(((rec.get("sources_5m") or {}).get("douban") or {}).get("status") or "")
         points.append(
             {
@@ -453,6 +532,9 @@ def query_backlog_patrol_history(
                 "due_recheck_works": due_w,
                 "planned_due_works": planned_due_val,
                 "eligible_now_works": eligible_now_val,
+                "runnable_now_works": runnable_now_val,
+                "runnable_unassigned_works": runnable_unassigned_val,
+                "runnable_scan_exhaustive": scan_exh,
                 "db_pending_unique": _opt_nonneg_int(rec.get("db_pending_unique")),
                 "dispatched": _opt_nonneg_int(rec.get("dispatched")),
                 "oldest_overdue_seconds": _opt_nonneg_int(rec.get("oldest_overdue_seconds")),

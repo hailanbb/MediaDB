@@ -238,4 +238,18 @@ assert.ok(
   'v1.2.11 前端总览、积压趋势、四源详情、Emby 门槛与设置页必须完整接线'
 )
 
+// 16. 验证 v1.2.14 P1-4 四卡运行总览（完成情况 / 复核进度 / 还缺什么 / 能否扩库）、真实可执行线与四源耗时/恢复详情
+assert.ok(
+  progressVue.includes('work_readiness_dual') &&
+    progressVue.includes('first_due_plan_matrix') &&
+    progressVue.includes('/api/admin/dashboard/gap-breakdown') &&
+    progressVue.includes('openGapBreakdown') &&
+    progressVue.includes('速度波动，暂不估算') &&
+    progressVue.includes('能否扩库') &&
+    backlogTrendVue.includes('runnable_now_works') &&
+    sourceHealthVue.includes('token_wait_ms_per_sent') &&
+    sourceHealthVue.includes('connectivity_recoveries'),
+  'v1.2.14 四卡运行总览、缺口年龄钻取、真实可执行趋势与四源令牌等待/恢复计数必须完整接线'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

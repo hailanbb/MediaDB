@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import os
@@ -108,6 +109,343 @@ _BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNOREC
 
 _HANDLER_LOCK = threading.Lock()
 _ACTIVE_WEEKLY_HANDLER: WeeklyRoleFileHandler | None = None
+_SHARD_LOCK = threading.Lock()
+
+
+class AppendOnlyShardArchiver:
+    """
+    v1.2.14 P1-1：按日期、角色、实例、连续序号追加写分片归档器：
+    - 路径：<logs_root>/<YYYY-Www>/shards/<YYYY-MM-DD>/<role>_<instance>_<seq:04d>.jsonl；
+    - 封片后生成同名 .manifest.json（包含 size_bytes、line_count、sha256、first_ts、last_ts）；
+    - 每条事件具备唯一 event_id 且严格脱敏，决不落盘原始令牌、Cookie 或完整上游响应。
+    """
+
+    def __init__(self, *, max_shard_bytes: int = 4 * 1024 * 1024) -> None:
+        self.max_shard_bytes = max(4096, int(max_shard_bytes))
+        self._lock = threading.Lock()
+        self._state_by_stream: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.write_errors = 0
+        self.dropped_records = 0
+        self.unflushed_records = 0
+        self.flushed_records = 0
+        self.sealed_shards_count = 0
+        self.last_write_error = ""
+        self.last_checkpoint_seq = 0
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            active_files = [
+                str(st.get("active_name") or "")
+                for st in self._state_by_stream.values()
+                if st.get("active_path") is not None and not st.get("sealed")
+            ]
+            return {
+                "write_errors": self.write_errors,
+                "dropped_records": self.dropped_records,
+                "unflushed_records": self.unflushed_records,
+                "flushed_records": self.flushed_records,
+                "sealed_shards_count": self.sealed_shards_count,
+                "last_write_error": self.last_write_error,
+                "last_checkpoint_seq": self.last_checkpoint_seq,
+                "active_shards": active_files,
+            }
+
+    def _seal_stream_locked(self, st: dict[str, Any], now_cst: datetime) -> Path | None:
+        active_path: Path | None = st.get("active_path")
+        if active_path is None or st.get("sealed") or not active_path.exists():
+            st["sealed"] = True
+            return None
+        try:
+            raw_bytes = active_path.read_bytes()
+            lines = [ln for ln in raw_bytes.splitlines() if ln.strip()]
+            sha_hex = hashlib.sha256(raw_bytes).hexdigest()
+            manifest_path = active_path.with_suffix(".manifest.json")
+            manifest = {
+                "shard_file": active_path.name,
+                "week": st.get("week_key"),
+                "day_cst": st.get("day_cst"),
+                "role": st.get("role"),
+                "instance_id": st.get("inst_tag"),
+                "seq": int(st.get("seq") or 1),
+                "size_bytes": len(raw_bytes),
+                "line_count": len(lines),
+                "sha256": sha_hex,
+                "first_ts": st.get("first_ts"),
+                "last_ts": st.get("last_ts"),
+                "sealed_at_cst": now_cst.strftime("%Y-%m-%d %H:%M:%S+08:00"),
+            }
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            st["sealed"] = True
+            self.sealed_shards_count += 1
+            return manifest_path
+        except OSError as exc:
+            self.write_errors += 1
+            self.last_write_error = sanitize_exception_message(exc, max_len=200)
+            return None
+
+    def append_event(
+        self,
+        logs_root: Path,
+        *,
+        role: str,
+        instance_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        dt: datetime | None = None,
+        event_id: str | None = None,
+        max_shard_bytes: int | None = None,
+    ) -> Path | None:
+        now_cst = dt.astimezone(CST_TZ) if dt is not None else datetime.now(CST_TZ)
+        week_key = current_cst_week_key(now_cst)
+        day_cst = now_cst.strftime("%Y-%m-%d")
+        ts_cst = now_cst.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + "+08:00"
+        clean_role = re.sub(r"[^a-zA-Z0-9_-]+", "_", (role or "app").strip().lower())[:24] or "app"
+        inst_tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", (instance_id or f"p{os.getpid()}").strip())[:24] or "inst"
+        eff_max_bytes = max(512, int(max_shard_bytes or self.max_shard_bytes))
+
+        safe_payload = redact_sensitive_mapping(payload, hide_proxy_values=True)
+        ev_id = str(event_id or safe_payload.get("event_id") or "").strip()
+        if not ev_id:
+            digest_seed = json.dumps(safe_payload, ensure_ascii=False, sort_keys=True, default=str)
+            ev_id = f"{kind}_{clean_role}_{inst_tag}_{now_cst.strftime('%Y%m%d%H%M%S%f')}_{hashlib.sha256(digest_seed.encode('utf-8')).hexdigest()[:8]}"
+
+        with self._lock:
+            stream_key = (str(logs_root), clean_role, inst_tag)
+            st = self._state_by_stream.get(stream_key)
+            shard_dir = logs_root / week_key / "shards" / day_cst
+            try:
+                shard_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.write_errors += 1
+                self.unflushed_records += 1
+                self.last_write_error = sanitize_exception_message(exc, max_len=200)
+                return None
+
+            need_new = False
+            next_seq = 1
+            if st is None:
+                existing_seqs: list[int] = []
+                prefix = f"{clean_role}_{inst_tag}_"
+                try:
+                    for f in shard_dir.iterdir():
+                        if f.name.startswith(prefix) and f.name.endswith(".jsonl"):
+                            tail = f.name[len(prefix) : -len(".jsonl")]
+                            if tail.isdigit():
+                                existing_seqs.append(int(tail))
+                except OSError:
+                    pass
+                next_seq = (max(existing_seqs) + 1) if existing_seqs else 1
+                need_new = True
+            else:
+                if st.get("day_cst") != day_cst or st.get("week_key") != week_key:
+                    self._seal_stream_locked(st, now_cst)
+                    next_seq = 1
+                    need_new = True
+                else:
+                    ap: Path | None = st.get("active_path")
+                    cur_sz = int(st.get("size_bytes") or 0)
+                    if ap is None or st.get("sealed") or cur_sz >= eff_max_bytes:
+                        self._seal_stream_locked(st, now_cst)
+                        next_seq = int(st.get("seq") or 0) + 1
+                        need_new = True
+
+            if need_new:
+                active_name = f"{clean_role}_{inst_tag}_{next_seq:04d}.jsonl"
+                st = {
+                    "week_key": week_key,
+                    "day_cst": day_cst,
+                    "role": clean_role,
+                    "inst_tag": inst_tag,
+                    "seq": next_seq,
+                    "active_name": active_name,
+                    "active_path": shard_dir / active_name,
+                    "size_bytes": 0,
+                    "line_count": 0,
+                    "first_ts": None,
+                    "last_ts": None,
+                    "sealed": False,
+                }
+                self._state_by_stream[stream_key] = st
+
+            assert st is not None
+            rec_seq = int(st.get("line_count") or 0) + 1
+            envelope = {
+                "event_id": ev_id,
+                "ts_cst": ts_cst,
+                "day_cst": day_cst,
+                "week": week_key,
+                "role": clean_role,
+                "instance_id": inst_tag,
+                "shard_seq": int(st["seq"]),
+                "record_seq": rec_seq,
+                "kind": kind,
+                "data": safe_payload,
+            }
+            line_str = json.dumps(redact_sensitive_mapping(envelope, hide_proxy_values=True), ensure_ascii=False) + "\n"
+            line_bytes = line_str.encode("utf-8")
+
+            # 若写入本行后超出封片阈值且当前分片非空，先封旧片再开新序号分片
+            if int(st.get("line_count") or 0) > 0 and (int(st.get("size_bytes") or 0) + len(line_bytes)) > eff_max_bytes:
+                self._seal_stream_locked(st, now_cst)
+                next_seq = int(st["seq"]) + 1
+                active_name = f"{clean_role}_{inst_tag}_{next_seq:04d}.jsonl"
+                st = {
+                    "week_key": week_key,
+                    "day_cst": day_cst,
+                    "role": clean_role,
+                    "inst_tag": inst_tag,
+                    "seq": next_seq,
+                    "active_name": active_name,
+                    "active_path": shard_dir / active_name,
+                    "size_bytes": 0,
+                    "line_count": 0,
+                    "first_ts": None,
+                    "last_ts": None,
+                    "sealed": False,
+                }
+                self._state_by_stream[stream_key] = st
+                envelope["shard_seq"] = next_seq
+                envelope["record_seq"] = 1
+                line_str = json.dumps(redact_sensitive_mapping(envelope, hide_proxy_values=True), ensure_ascii=False) + "\n"
+                line_bytes = line_str.encode("utf-8")
+
+            target_path: Path = st["active_path"]
+            try:
+                with target_path.open("ab") as fp:
+                    fp.write(line_bytes)
+                st["size_bytes"] = int(st.get("size_bytes") or 0) + len(line_bytes)
+                st["line_count"] = int(st.get("line_count") or 0) + 1
+                if st["first_ts"] is None:
+                    st["first_ts"] = ts_cst
+                st["last_ts"] = ts_cst
+                self.flushed_records += 1
+                self.last_checkpoint_seq = int(st["seq"]) * 100000 + int(st["line_count"])
+                return target_path
+            except OSError as exc:
+                self.write_errors += 1
+                self.unflushed_records += 1
+                self.last_write_error = sanitize_exception_message(exc, max_len=200)
+                return None
+
+    def seal_all(self, *, logs_root: Path | None = None, dt: datetime | None = None) -> list[Path]:
+        now_cst = dt.astimezone(CST_TZ) if dt is not None else datetime.now(CST_TZ)
+        sealed_manifests: list[Path] = []
+        with self._lock:
+            for (r_str, _role, _inst), st in list(self._state_by_stream.items()):
+                if logs_root is not None and r_str != str(logs_root):
+                    continue
+                mp = self._seal_stream_locked(st, now_cst)
+                if mp is not None:
+                    sealed_manifests.append(mp)
+        return sealed_manifests
+
+
+_SHARD_ARCHIVER = AppendOnlyShardArchiver()
+
+
+def get_shard_archiver() -> AppendOnlyShardArchiver:
+    return _SHARD_ARCHIVER
+
+
+def read_merged_log_shards(
+    logs_root: Path,
+    *,
+    kind: str | None = None,
+    prefer_sealed_only: bool = False,
+) -> dict[str, Any]:
+    """
+    读取追加分片并按 event_id 幂等合并（支持同步冲突副本合并、封片校验与活动文件尾行半行待补读跳过）。
+    """
+    events_by_id: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+    sealed_verified = 0
+    sealed_corrupted = 0
+    active_files_read = 0
+    partial_lines_skipped = 0
+    duplicate_events_merged = 0
+
+    if not logs_root.exists():
+        return {
+            "events": [],
+            "sealed_verified": 0,
+            "sealed_corrupted": 0,
+            "active_files_read": 0,
+            "partial_lines_skipped": 0,
+            "duplicate_events_merged": 0,
+        }
+
+    shard_files = sorted(
+        {
+            sf.resolve()
+            for sf in logs_root.rglob("*.jsonl")
+            if sf.is_file() and "shards" in sf.parts
+        }
+    )
+    for sf in shard_files:
+        manifest_file = sf.with_suffix(".manifest.json")
+        # 兼容 NAS 同步冲突副本（如 *_RemoveLocalConflict.jsonl），无 manifest 但仍按行合并去重
+        is_sealed = manifest_file.is_file()
+        if prefer_sealed_only and not is_sealed:
+            continue
+        try:
+            raw_bytes = sf.read_bytes()
+        except OSError:
+            continue
+
+        if is_sealed:
+            try:
+                m_obj = json.loads(manifest_file.read_text(encoding="utf-8"))
+                exp_sha = str(m_obj.get("sha256") or "")
+                act_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if exp_sha and exp_sha == act_sha:
+                    sealed_verified += 1
+                else:
+                    sealed_corrupted += 1
+            except (OSError, ValueError):
+                sealed_corrupted += 1
+        else:
+            active_files_read += 1
+
+        if not raw_bytes:
+            continue
+        ends_with_nl = raw_bytes.endswith(b"\n")
+        raw_lines = raw_bytes.splitlines()
+        if not is_sealed and not ends_with_nl and raw_lines:
+            # 活动分片最末未换行半行：留待下次补读，绝不解析报错或丢弃前序已完整落盘行
+            raw_lines = raw_lines[:-1]
+            partial_lines_skipped += 1
+
+        for raw_ln in raw_lines:
+            if not raw_ln.strip():
+                continue
+            try:
+                ev = json.loads(raw_ln.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                partial_lines_skipped += 1
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if kind and ev.get("kind") != kind:
+                continue
+            ev_id = str(ev.get("event_id") or "").strip()
+            if not ev_id:
+                ev_id = hashlib.sha256(raw_ln).hexdigest()
+            if ev_id in events_by_id:
+                duplicate_events_merged += 1
+                continue
+            events_by_id[ev_id] = ev
+            ordered_ids.append(ev_id)
+
+    events = [events_by_id[eid] for eid in ordered_ids]
+    events.sort(key=lambda x: (str(x.get("ts_cst") or ""), int(x.get("shard_seq") or 0), int(x.get("record_seq") or 0)))
+    return {
+        "events": events,
+        "sealed_verified": sealed_verified,
+        "sealed_corrupted": sealed_corrupted,
+        "active_files_read": active_files_read,
+        "partial_lines_skipped": partial_lines_skipped,
+        "duplicate_events_merged": duplicate_events_merged,
+    }
 
 
 def _mask_cookie_match(m: re.Match[str]) -> str:
@@ -255,8 +593,14 @@ def _week_key_monday_date(week_key: str) -> datetime | None:
         return None
 
 
-def prune_expired_week_dirs(logs_root: Path, retention_weeks: int = 12, *, ref_dt: datetime | None = None) -> list[str]:
-    """按保留周数自动清理过期周志目录（默认保留最近 12 周 ≈ 3 个月）"""
+def prune_expired_week_dirs(
+    logs_root: Path,
+    retention_weeks: int = 12,
+    *,
+    ref_dt: datetime | None = None,
+    shard_retention_days: int = 14,
+) -> list[str]:
+    """按保留周数自动清理过期周志目录（默认保留最近 12 周），并限制高基数 shards 明细保留期（默认 14 天）"""
     keep_weeks = max(1, int(retention_weeks or 12))
     if not logs_root.exists():
         return []
@@ -264,6 +608,7 @@ def prune_expired_week_dirs(logs_root: Path, retention_weeks: int = 12, *, ref_d
     cur_iso = now_cst.isocalendar()
     cur_monday = datetime.fromisocalendar(cur_iso.year, cur_iso.week, 1).replace(tzinfo=CST_TZ)
     cutoff_monday = cur_monday - timedelta(weeks=keep_weeks - 1)
+    shard_cutoff_day = (now_cst - timedelta(days=max(1, int(shard_retention_days or 14)))).strftime("%Y-%m-%d")
 
     removed: list[str] = []
     try:
@@ -274,6 +619,12 @@ def prune_expired_week_dirs(logs_root: Path, retention_weeks: int = 12, *, ref_d
             if monday is not None and monday < cutoff_monday:
                 shutil.rmtree(child, ignore_errors=True)
                 removed.append(child.name)
+                continue
+            shards_dir = child / "shards"
+            if shards_dir.is_dir():
+                for day_dir in sorted(shards_dir.iterdir()):
+                    if day_dir.is_dir() and re.match(r"^\d{4}-\d{2}-\d{2}$", day_dir.name) and day_dir.name < shard_cutoff_day:
+                        shutil.rmtree(day_dir, ignore_errors=True)
     except OSError:
         pass
     return removed
@@ -514,7 +865,11 @@ def _attach_redaction_filter(handler: logging.Handler) -> None:
 
 def get_weekly_log_writer_stats() -> dict[str, Any]:
     h = _ACTIVE_WEEKLY_HANDLER
-    return h.stats() if h is not None else {}
+    base = h.stats() if h is not None else {}
+    return {
+        **base,
+        "shards": _SHARD_ARCHIVER.stats(),
+    }
 
 
 def flush_weekly_logs() -> None:
@@ -647,12 +1002,44 @@ def write_weekly_diagnostic_summary(
             q_info = safe_summary.get("queue") or {}
             sh = safe_summary.get("sources_health") or {}
             proc_id = safe_summary.get("process_identity") or {}
+            lane_stats = lpr.get("patrol_lane_stats") if isinstance(lpr.get("patrol_lane_stats"), dict) else {}
+            rec_lane = lane_stats.get("recheck") if isinstance(lane_stats.get("recheck"), dict) else {}
+            due_inter = adj.get("recheck_due_intersection") if isinstance(adj.get("recheck_due_intersection"), dict) else {}
+            runnable_unassigned_val = (
+                int(rec_lane["runnable_unassigned"])
+                if isinstance(rec_lane.get("runnable_unassigned"), int)
+                else (
+                    int(adj["runnable_unassigned_works"])
+                    if isinstance(adj.get("runnable_unassigned_works"), int)
+                    else None
+                )
+            )
+            runnable_now_val: int | None = None
+            if runnable_unassigned_val is not None:
+                runnable_now_val = (
+                    int(due_inter.get("running") or 0)
+                    + int(due_inter.get("queued") or 0)
+                    + runnable_unassigned_val
+                )
+            elif isinstance(adj.get("runnable_now_works"), int):
+                runnable_now_val = int(adj["runnable_now_works"])
+
+            raw_op_deltas = safe_summary.get("operation_deltas")
+            op_deltas_out = raw_op_deltas if isinstance(raw_op_deltas, dict) else None
+            emby_gate_info = safe_summary.get("emby_expansion_gate") if isinstance(safe_summary.get("emby_expansion_gate"), dict) else {}
+            emby_rcpt_info = safe_summary.get("last_emby_receipt") if isinstance(safe_summary.get("last_emby_receipt"), dict) else {}
+            frame_event_id = f"patrol_{proc_id.get('instance_id') or inst_tag}_{now_cst.strftime('%Y%m%d%H%M%S%f')}"
+
             hist_entry = {
+                "event_id": frame_event_id,
                 "ts_cst": payload["generated_at_cst"],
                 "app_version": proc_id.get("app_version"),
                 "instance_id": proc_id.get("instance_id") or inst_tag,
+                "sampled_instance_sig": proc_id.get("sampled_instance_sig"),
                 "dispatched": int(lpr.get("dispatched") or 0),
                 "skipped_cooling": int(lpr.get("skipped_cooling") or 0),
+                "skipped_paused": int(lpr.get("skipped_paused") or 0),
+                "skipped_inflight": int(lpr.get("skipped_inflight") or 0),
                 "oldest_overdue_seconds": int(lpr.get("oldest_overdue_seconds") or 0),
                 "oldest_overdue_kind": lpr.get("oldest_overdue_kind") or "",
                 "recheck_oldest_overdue_seconds": int(
@@ -663,8 +1050,12 @@ def write_weekly_diagnostic_summary(
                 "recheck_works_total": int(adj.get("recheck_works_total") or 0),
                 "due_recheck_works": int(adj.get("due_recheck_works") or 0),
                 "eligible_now_works": int(adj.get("eligible_now_works") if adj.get("eligible_now_works") is not None else (adj.get("due_recheck_works") or 0)),
+                "runnable_now_works": runnable_now_val,
+                "runnable_unassigned_works": runnable_unassigned_val,
+                "runnable_scan_exhaustive": rec_lane.get("scan_exhaustive") if isinstance(rec_lane.get("scan_exhaustive"), bool) else None,
                 "planned_due_works": int(adj["planned_due_works"]) if adj.get("has_first_due_baseline") else None,
-                "recheck_due_intersection": adj.get("recheck_due_intersection") or {},
+                "recheck_due_intersection": due_inter,
+                "first_due_plan_matrix": adj.get("first_due_plan_matrix") or {},
                 "tv_progress": adj.get("tv_progress"),
                 "pending_recheck_seasons": adj.get("pending_recheck_seasons"),
                 "pt_verified_seasons": adj.get("pt_verified_seasons"),
@@ -672,7 +1063,16 @@ def write_weekly_diagnostic_summary(
                 "recheck_stages": adj.get("recheck_stages") or {},
                 "db_pending_unique": int(q_info.get("db_pending_unique_works") or 0),
                 "db_claimed": int(q_info.get("db_claimed_items") or 0),
-                "operation_deltas": safe_summary.get("operation_deltas") or {},
+                "patrol_lane_stats": lane_stats,
+                "budget_exhausted_sources": lpr.get("budget_exhausted_sources") or [],
+                "timings_ms": lpr.get("timings_ms") or {},
+                "emby_gate": emby_gate_info.get("gate"),
+                "emby_gate_decision_id": emby_gate_info.get("decision_id"),
+                "emby_receipt_run_id": emby_rcpt_info.get("run_id"),
+                "emby_receipt_decision_id": emby_rcpt_info.get("decision_id"),
+                "net_healing_today": adj.get("net_healing_today") or {},
+                "operation_deltas": op_deltas_out,
+                "operation_deltas_reset_reason": safe_summary.get("operation_deltas_reset_reason"),
                 "sources_5m": {
                     k: {
                         "status": v.get("status"),
@@ -691,10 +1091,19 @@ def write_weekly_diagnostic_summary(
             }
             try:
                 with hist_file.open("a", encoding="utf-8") as hfp:
-                    hfp.write(redact_sensitive_text(json.dumps(hist_entry, ensure_ascii=False)) + "\n")
+                    hfp.write(json.dumps(redact_sensitive_mapping(hist_entry, hide_proxy_values=True), ensure_ascii=False) + "\n")
                 _trim_jsonl_tail(hist_file, max(100, int(max_history_lines)))
             except OSError:
                 pass
+            _SHARD_ARCHIVER.append_event(
+                root,
+                role="scheduler",
+                instance_id=str(proc_id.get("instance_id") or inst_tag),
+                kind="patrol_frame",
+                payload=hist_entry,
+                dt=now_cst,
+                event_id=frame_event_id,
+            )
         return target
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -735,4 +1144,172 @@ def list_weekly_log_archives(logs_root: Path | None = None) -> dict[str, Any]:
         "retention_weeks": get_settings().log_retention_weeks,
         "writer_stats": get_weekly_log_writer_stats(),
         "weeks": weeks,
+    }
+
+
+_TEXT_LOG_LINE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2})\s+"
+    r"(?P<level>[A-Z]+)\s+\[(?P<role>[^:\]]+):(?P<logger>[^\]]+)\]\s+(?P<msg>.*)$"
+)
+
+
+def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path] | None = None) -> dict[str, Any]:
+    """
+    v1.2.14 P1-1 日志目录复播与幂等去重对账：
+    - 兼容单目录平铺归档（如 8 份导出的日志快照）与 YYYY-Www 周目录/shards 分片；
+    - 还原唯一巡检历史帧、调度日志与历史帧 <=2s 配对及单侧缺行点、独立 Worker 记录（合并冲突副本并幂等去重）；
+    - 支持重复导入（extra_import_paths）验证零翻倍。
+    """
+    candidate_files: list[Path] = []
+    if logs_dir.exists():
+        for p in sorted(logs_dir.rglob("*")):
+            if p.is_file() and not p.name.startswith("."):
+                candidate_files.append(p)
+    for ep in extra_import_paths or []:
+        if ep.is_file():
+            candidate_files.append(ep)
+        elif ep.is_dir():
+            for p in sorted(ep.rglob("*")):
+                if p.is_file() and not p.name.startswith("."):
+                    candidate_files.append(p)
+
+    patrol_frames_by_ts: dict[str, dict[str, Any]] = {}
+    scheduler_patrol_dts: list[tuple[str, datetime]] = []
+    seen_sched_lines: set[str] = set()
+    worker_unique_records: dict[tuple[str, str, str, str, str], dict[str, str]] = {}
+    worker_raw_entries = 0
+    worker_duplicates_removed = 0
+    files_scanned = 0
+
+    for fp in candidate_files:
+        fname = fp.name
+        if fname.endswith(".manifest.json"):
+            continue
+        files_scanned += 1
+        try:
+            text_content = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        if "weekly-patrol-history" in fname and fname.endswith(".jsonl"):
+            for ln in text_content.splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("ts_cst"), str):
+                    patrol_frames_by_ts[obj["ts_cst"]] = obj
+        elif fname.startswith("scheduler") and ".log" in fname:
+            for ln in text_content.splitlines():
+                s_ln = ln.strip()
+                if not s_ln or s_ln in seen_sched_lines:
+                    continue
+                seen_sched_lines.add(s_ln)
+                m = _TEXT_LOG_LINE_RE.match(s_ln)
+                if m and "Patrol cycle finished:" in m.group("msg"):
+                    ts_s = m.group("ts")
+                    try:
+                        scheduler_patrol_dts.append((ts_s, datetime.fromisoformat(ts_s)))
+                    except ValueError:
+                        pass
+        elif fname.startswith("warnings-errors-worker") and fname.endswith(".jsonl"):
+            for ln in text_content.splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                worker_raw_entries += 1
+                w_key = (
+                    str(obj.get("ts") or ""),
+                    str(obj.get("role") or "worker"),
+                    str(obj.get("level") or ""),
+                    str(obj.get("logger") or ""),
+                    str(obj.get("message") or ""),
+                )
+                if w_key in worker_unique_records:
+                    worker_duplicates_removed += 1
+                else:
+                    worker_unique_records[w_key] = {
+                        "ts": w_key[0],
+                        "role": w_key[1],
+                        "level": w_key[2],
+                        "logger": w_key[3],
+                        "message": w_key[4],
+                    }
+        elif fname.startswith("worker") and ".log" in fname:
+            for ln in text_content.splitlines():
+                m = _TEXT_LOG_LINE_RE.match(ln.strip())
+                if not m:
+                    continue
+                worker_raw_entries += 1
+                w_key = (
+                    m.group("ts"),
+                    m.group("role"),
+                    m.group("level"),
+                    m.group("logger"),
+                    m.group("msg"),
+                )
+                if w_key in worker_unique_records:
+                    worker_duplicates_removed += 1
+                else:
+                    worker_unique_records[w_key] = {
+                        "ts": w_key[0],
+                        "role": w_key[1],
+                        "level": w_key[2],
+                        "logger": w_key[3],
+                        "message": w_key[4],
+                    }
+
+    hist_dts: list[tuple[str, datetime]] = []
+    for ts_k in sorted(patrol_frames_by_ts.keys()):
+        try:
+            hist_dts.append((ts_k, datetime.fromisoformat(ts_k)))
+        except ValueError:
+            pass
+    scheduler_patrol_dts.sort(key=lambda x: x[1])
+
+    # 双指针按 <= 2.0s 配对 scheduler.log 与 weekly-patrol-history.jsonl，统计单侧缺行点
+    matched_pairs = 0
+    only_in_scheduler: list[str] = []
+    only_in_history: list[str] = []
+    i_s = 0
+    i_h = 0
+    while i_s < len(scheduler_patrol_dts) and i_h < len(hist_dts):
+        s_str, s_dt = scheduler_patrol_dts[i_s]
+        h_str, h_dt = hist_dts[i_h]
+        diff = (s_dt - h_dt).total_seconds()
+        if abs(diff) <= 2.0:
+            matched_pairs += 1
+            i_s += 1
+            i_h += 1
+        elif s_dt < h_dt:
+            only_in_scheduler.append(s_str)
+            i_s += 1
+        else:
+            only_in_history.append(h_str)
+            i_h += 1
+    while i_s < len(scheduler_patrol_dts):
+        only_in_scheduler.append(scheduler_patrol_dts[i_s][0])
+        i_s += 1
+    while i_h < len(hist_dts):
+        only_in_history.append(hist_dts[i_h][0])
+        i_h += 1
+
+    return {
+        "files_scanned": files_scanned,
+        "patrol_frames_count": len(patrol_frames_by_ts),
+        "scheduler_patrol_lines_count": len(scheduler_patrol_dts),
+        "matched_patrol_pairs": matched_pairs,
+        "one_sided_missing_points_count": len(only_in_scheduler) + len(only_in_history),
+        "only_in_scheduler": only_in_scheduler,
+        "only_in_history": only_in_history,
+        "unique_worker_records_count": len(worker_unique_records),
+        "worker_raw_entries": worker_raw_entries,
+        "worker_duplicates_removed": worker_duplicates_removed,
     }

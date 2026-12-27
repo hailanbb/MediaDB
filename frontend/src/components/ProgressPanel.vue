@@ -10,13 +10,48 @@ const emit = defineEmits<{
 }>()
 const a = computed(() => props.dashboard.adjudication_healing)
 const tv = computed(() => a.value.tv_progress)
+const dual = computed(() => a.value.work_readiness_dual || {})
+const categoryRows = computed(() => {
+  const defs: Array<[string, string]> = [
+    ['tv', '电视剧'],
+    ['movie', '电影'],
+    ['anime', '动漫'],
+  ]
+  return defs.map(([key, label]) => {
+    const row = dual.value[key] || (key === 'tv' ? tv.value : null) || {}
+    return {
+      key,
+      label,
+      total: Number(row.total || 0),
+      complete: Number(row.complete || 0),
+      core_ready: typeof row.core_ready === 'number' ? row.core_ready : Number(row.complete || 0),
+      optional_only: typeof row.optional_only === 'number' ? row.optional_only : 0,
+      recheck: Number(row.recheck || 0),
+    }
+  })
+})
+const allReadiness = computed(() => {
+  const allRow = dual.value.all
+  if (allRow && typeof allRow.total === 'number' && allRow.total > 0) return allRow
+  const tot = categoryRows.value.reduce((s, r) => s + r.total, 0)
+  const comp = categoryRows.value.reduce((s, r) => s + r.complete, 0)
+  const core = categoryRows.value.reduce((s, r) => s + r.core_ready, 0)
+  const opt = categoryRows.value.reduce((s, r) => s + r.optional_only, 0)
+  const rec = categoryRows.value.reduce((s, r) => s + r.recheck, 0)
+  return { total: tot || Number(tv.value?.total || 0), complete: comp || Number(tv.value?.complete || 0), core_ready: core, optional_only: opt, recheck: rec }
+})
 const stages = computed(() => a.value.recheck_stages || {})
+const dueInter = computed(() => a.value.recheck_due_intersection || {})
+const planMatrix = computed(() => a.value.first_due_plan_matrix || {})
 const pt = computed(() => a.value.pending_season_progress)
 const q = computed(() => props.dashboard.queue)
 const scheduler = computed(() => props.dashboard.scheduler)
 const trend = computed(() => scheduler.value?.recheck_trend)
+const etaGuard = computed(() => trend.value?.eta_guard || {})
 const duePressure = computed(() => trend.value?.due_pressure || {})
 const embyGate = computed(() => props.dashboard?.emby_expansion_gate || scheduler.value?.emby_expansion_gate || {})
+const embyAutoSync = computed(() => props.dashboard?.emby_last_auto_sync || {})
+const embyStagedReeval = computed(() => props.dashboard?.emby_staged_reeval || {})
 const windows = computed(() => trend.value?.windows || [])
 const three = computed(() => windows.value.find((w: any) => w.hours === 3))
 const six = computed(() => windows.value.find((w: any) => w.hours === 6))
@@ -28,9 +63,14 @@ const fresh = computed(() => {
   return age >= -60000 && age <= 20 * 60000 && Math.abs(base - a.value.recheck_works_total) <= Math.max(1, base * .1)
 })
 const hasPaused = computed(() => a.value.paused_gaps_total > 0 || stages.value.unscheduled > 0)
+const volatilityHideEta = computed(() => Boolean(etaGuard.value?.volatility_detected || etaGuard.value?.short_1h_rebound || duePressure.value?.volatility_hide_eta))
 const dueCongested = computed(() => Boolean(duePressure.value?.due_congested || duePressure.value?.recommended_hide_eta))
 const oldestAllSec = computed(() => Number(scheduler.value?.oldest_overdue_seconds || 0))
 const oldestRecheckSec = computed(() => Number(a.value?.oldest_overdue_recheck_seconds || 0))
+const plannedOldestSec = computed(() => {
+  const v = a.value?.planned_oldest_overdue_recheck_seconds
+  return typeof v === 'number' && v > 0 ? v : 0
+})
 const oldestKindLabel = computed(() => {
   const k = String(scheduler.value?.oldest_overdue_kind || '')
   if (k === 'patrol_airing') return '在播追更'
@@ -48,6 +88,7 @@ const eta = computed(() => {
   if (!online.value) return '服务离线'
   if (hasPaused.value) return '有暂停或未排期项'
   if (!fresh.value) return trend.value?.as_of ? '等待新巡检' : '等待采样'
+  if (volatilityHideEta.value) return '速度波动，暂不估算'
   if (trend.value.status === 'stalled') return '存量未持续下降'
   if (dueCongested.value) return '到期任务等待变长'
   if (trend.value.status !== 'estimated') return '样本不足'
@@ -57,7 +98,41 @@ const eta = computed(() => {
   const hi = Math.max(...hours)
   return '约 ' + (lo === hi ? lo : lo + '–' + hi) + ' 小时'
 })
-const pct = computed(() => tv.value?.total ? Math.floor(tv.value.complete * 1000 / tv.value.total) / 10 : 0)
+const pct = computed(() => allReadiness.value?.total ? Math.floor(allReadiness.value.complete * 1000 / allReadiness.value.total) / 10 : 0)
+const recheckNarrative = computed(() => {
+  const tot = Number(a.value?.recheck_works_total || 0)
+  if (!tot) return '当前 0 部待复核。'
+  const dueN = Number(a.value?.due_recheck_works || 0)
+  const dRun = Number(dueInter.value?.running || 0)
+  const dQue = Number(dueInter.value?.queued || 0)
+  const dUn = Number(dueInter.value?.unassigned || 0)
+  const backoffN = Number(stages.value?.backoff || 0)
+  const futureN = Number(stages.value?.future || 0)
+  let duePart = `${n(dueN)} 部到期`
+  if (dueN > 0 && dQue === dueN) duePart = `${n(dueN)} 部到期且均已排队`
+  else if (dueN > 0 && dRun + dQue === dueN) duePart = `${n(dueN)} 部到期且均在处理/排队`
+  else if (dueN > 0) duePart = `${n(dueN)} 部到期（在途 ${n(dRun + dQue)} / 未派 ${n(dUn)}）`
+  const firstTail = plannedOldestSec.value >= 60 ? `。最早原计划已过约 ${age(plannedOldestSec.value)}` : ''
+  return `${n(tot)} 部待复核，${duePart}，${n(backoffN)} 部任务退避，${n(futureN)} 部等待计划${firstTail}。`
+})
+const embyGateBadge = computed(() => {
+  if (props.dashboard?.emby_paused || embyAutoSync.value?.paused) {
+    return { label: '暂不放行（人工暂停）', tone: 'warn', allowText: '0 部（已开启暂停新批次）' }
+  }
+  const g = String(embyGate.value?.gate || 'hold')
+  const cap = Number(embyGate.value?.allowed_batch || 0)
+  if (g === 'pilot_ready' && cap > 0) {
+    const reevalMode = String(props.dashboard?.emby_staged_reeval_mode || 'suggest_only')
+    if (reevalMode === 'suggest_only') {
+      return { label: '健康达标（影子建议态）', tone: 'info', allowText: `建议试放 ≤ ${n(cap)} 部（默认暂不自动放行）` }
+    }
+    return { label: '允许小批试放', tone: 'ok', allowText: `单批上限 ${n(cap)} 部` }
+  }
+  if (g === 'caution') {
+    return { label: '暂不放行（观察态）', tone: 'warn', allowText: '0 部（观察态禁止自动放行）' }
+  }
+  return { label: '暂不放行（保护暂缓）', tone: 'stop', allowText: '0 部（未满足放行门槛）' }
+})
 const stageRows = computed(() => [
   ['running', '处理中', '#047857'], ['queued', '排队中', '#2563eb'], ['due', '到期未派发', '#d97706'],
   ['future', '未到计划时间', '#94a3b8'], ['backoff', '等待重试', '#7c3aed'], ['unscheduled', '尚未排期', '#b91c1c'],
@@ -154,6 +229,26 @@ function onDialogBackdropClick(ev: MouseEvent, dlg: HTMLDialogElement | undefine
   if (!inside) dlg.close()
 }
 
+// P1-4 按需钻取弹窗：来源 × 缺口 × 年龄 & 首次计划 × 当前排期顺延原因（零总览轮询开销）
+const gapDialog = ref<HTMLDialogElement>()
+const gapBusy = ref(false)
+const gapError = ref(false)
+const gapBreakdown = ref<any>(null)
+
+async function openGapBreakdown() {
+  gapBusy.value = true
+  gapError.value = false
+  if (!gapDialog.value?.open) gapDialog.value?.showModal()
+  gapDialog.value?.scrollTo(0, 0)
+  try {
+    gapBreakdown.value = await apiFetch('/api/admin/dashboard/gap-breakdown')
+  } catch {
+    gapError.value = true
+  } finally {
+    gapBusy.value = false
+  }
+}
+
 async function openPtAudit() {
   auditCategory.value = 'all'
   auditBusy.value = true
@@ -199,24 +294,33 @@ async function show(which: Kind, next = 1) {
     </header>
     <p v-if="!online" class="warning">{{ !q.worker_online ? '采集服务离线，任务暂时无法处理。' : '' }}{{ !scheduler.scheduler_online ? '巡检服务离线，新到期的作品暂时无法派发。' : '' }}</p>
     <div class="overview">
+      <!-- 卡片 1：完成情况（电视剧 / 电影 / 动漫 四维严格口径） -->
       <article>
-        <h4>电视剧已处理完成</h4>
-        <div class="figure"><b>{{ n(tv?.complete) }}</b><span>/ {{ n(tv?.total) }} 部</span></div>
-        <template v-if="tv">
-          <div class="rail" aria-hidden="true"><i :style="{ width: pct + '%', background: '#047857' }"></i></div>
-          <div class="line">
-            <button @click="emit('works', 'tv', '', 'complete')">已完成 {{ tv.total ? pct + '%' : '0 部' }}</button>
-            <button @click="emit('works', 'tv', '', 'needs_recheck')">待复核 {{ n(tv.recheck) }}</button>
-            <button @click="emit('works', 'tv', '', 'incomplete')">其他未完成 {{ n(tv.other) }}</button>
+        <h4>完成情况（全库严格口径）</h4>
+        <div class="figure">
+          <b>{{ n(allReadiness.complete) }}</b>
+          <span>/ {{ n(allReadiness.total) }} 部 ({{ pct }}%)</span>
+        </div>
+        <div class="rail" aria-hidden="true"><i :style="{ width: pct + '%', background: '#047857' }"></i></div>
+        <div class="cat-grid">
+          <div v-for="c in categoryRows" :key="c.key" class="cat-row">
+            <strong class="cat-name">{{ c.label }}</strong>
+            <span class="cat-metrics">
+              <button type="button" @click="emit('works', c.key, '', 'complete')">严格 {{ n(c.complete) }}</button>
+              <span>主体可用 <b>{{ n(c.core_ready) }}</b></span>
+              <span>仅欠可选 <b>{{ n(c.optional_only) }}</b></span>
+              <button type="button" @click="emit('works', c.key, '', 'needs_recheck')">待复核 {{ n(c.recheck) }}</button>
+            </span>
           </div>
-        </template>
-        <p v-else>本次记录未统计电视剧完成量。</p>
-        <p>已入库、状态就绪且无需复核。单独统计电视剧，不含动漫剧和演示样本。</p>
+        </div>
+        <p class="unit-note">单位：部（排除演示样本）· 仅剩余缺口全为可选且主体、季集与争议均通过时计入“仅欠可选”。</p>
       </article>
+
+      <!-- 卡片 2：复核进度（排期阶段、真实可执行与首次计划×当前排期交集） -->
       <article>
-        <h4>全库待复核</h4>
-        <div class="figure"><b>{{ n(a.recheck_works_total) }}</b><span>部</span>
-          <button @click="emit('works', '', '', 'needs_recheck')">查看作品 →</button>
+        <h4>复核进度</h4>
+        <div class="figure"><b>{{ n(a.recheck_works_total) }}</b><span>部待复核</span>
+          <button type="button" @click="emit('works', '', '', 'needs_recheck')">查看作品 →</button>
         </div>
         <div class="rail" aria-hidden="true">
           <i v-for="[key,, color] in stageRows" :key="key" :style="{ width: 100 * stages[key] / (a.recheck_works_total || 1) + '%', background: color }"></i>
@@ -224,38 +328,80 @@ async function show(which: Kind, next = 1) {
         <div class="line">
           <span v-for="[key, label, color] in stageRows" :key="key"><i class="dot" :style="{ background: color }"></i>{{ label }} <strong>{{ n(stages[key]) }}</strong></span>
         </div>
+        <p>{{ recheckNarrative }}</p>
         <p>
-          <button type="button" @click="emit('works', '', '', 'overdue')">按当前允许已到期 {{ n(a.due_recheck_works) }} 部</button>
-          <template v-if="a.has_first_due_baseline && a.planned_due_works != null && a.planned_due_works !== a.due_recheck_works">
-            （按原计划已到期 {{ n(a.planned_due_works) }} 部）
+          <button type="button" @click="emit('works', '', '', 'overdue')">当前已到期 {{ n(a.due_recheck_works) }} 部</button>
+          <template v-if="typeof a.runnable_now_works === 'number'">
+            · 真实可执行 <strong>{{ n(a.runnable_now_works) }}</strong> 部<template v-if="a.runnable_scan_exhaustive === false">（已扫描范围）</template>
           </template>
-          <template v-if="a.due_recheck_works">，复核最早已等 {{ age(oldestRecheckSec) }}</template>。
+          <template v-if="a.has_first_due_baseline && typeof planMatrix.planned_due_and_current_future === 'number'">
+            · <button type="button" @click="openGapBreakdown">原计划已到→顺延未来 {{ n(planMatrix.planned_due_and_current_future) }} 部 →</button>
+          </template>
         </p>
         <p v-if="oldestAllSec > oldestRecheckSec + 300" style="font-size: 12px; color: #64748b;">
           全库巡检最老逾期 {{ age(oldestAllSec) }}<template v-if="oldestKindLabel">（归属：{{ oldestKindLabel }}）</template>，与待复核口径分开统计。
         </p>
       </article>
+
+      <!-- 卡片 3：还缺什么（1/3/6/12h 波动识别、24h 状态进出与缺口年龄钻取） -->
       <article>
-        <h4>{{ dueCongested || embyGate?.gate === 'hold' ? '资料持续补齐，扩库建议暂缓' : '全库复核预计还需' }}</h4>
+        <h4>{{ dueCongested || volatilityHideEta || embyGate?.gate === 'hold' ? '资料持续补齐，扩库建议暂缓' : '还缺什么与复核预计' }}</h4>
         <div class="figure"><b class="eta">{{ eta }}</b></div>
         <template v-if="fresh && (three || six) && a.recheck_works_total">
-          <p v-if="(trend.status === 'stalled' || dueCongested) && three">
+          <p v-if="(trend.status === 'stalled' || dueCongested || volatilityHideEta) && three">
             近 3 小时总量{{ delta(-three.net_removed) }}{{ three.net_removed ? ' 部' : '' }}，到期量{{ delta(three.due_change) }}{{ three.due_change ? ' 部' : '' }}<template v-if="six">；近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}</template>。
           </p>
           <p v-else-if="six">
             近 6 小时总量{{ delta(-six.net_removed) }}{{ six.net_removed ? ' 部' : '' }}，到期量{{ delta(six.due_change) }}{{ six.due_change ? ' 部' : '' }}。
           </p>
           <p v-if="dueDrainText" style="font-size: 12px; color: #475569;">{{ dueDrainText }}。</p>
-          <p class="warning" v-if="embyGate?.gate === 'hold' || (six && six.due_change > 0) || dueCongested" role="status" aria-live="polite">
-            <template v-if="embyGate?.reasons?.length">{{ embyGate.reasons[0] }}，</template>待处理量稳定下降后再估算完成时间，建议暂缓大批量新导入。
-          </p>
         </template>
+        <p>
+          开放缺口 <strong>{{ n(a.open_gaps_total) }}</strong> 项（暂停 {{ n(a.paused_gaps_total) }} 项）·
+          今日首次进入 <strong>{{ n(a.net_healing_today?.first_entered_works) }}</strong> /
+          重开 <strong>{{ n(a.net_healing_today?.reopened_works) }}</strong> /
+          曾恢复 <strong>{{ n(a.net_healing_today?.recovered_works_count) }}</strong> 部。
+        </p>
+        <p>
+          <button type="button" @click="openGapBreakdown">来源 × 缺口 × 年龄与多窗情景钻取 →</button>
+        </p>
         <p v-if="!a.recheck_works_total">当前没有待复核作品。</p>
         <p v-else-if="hasPaused">部分资料源暂停或作品尚未排期，暂不估算全部完成时间。</p>
+        <p v-else-if="fresh && online && volatilityHideEta">近 1/3/6/12 小时短窗反增或净速率差超过 2 倍，主卡隐藏单点倒计时，点击上方钻取查看分窗情景与基数。</p>
         <p v-else-if="fresh && online && dueCongested">已到期任务等待时间偏长或积压未连续两窗下降，暂不输出参考完成时刻。</p>
-        <p v-else-if="fresh && online && trend.status === 'estimated'">按近 {{ windows.filter((w: any) => w.projected_hours).map((w: any) => w.hours).join('、') }} 小时净减少速度推算。新增、限流或长期分歧会延长时间。</p>
+        <p v-else-if="fresh && online && trend.status === 'estimated'">按近 {{ windows.filter((w: any) => w.projected_hours).map((w: any) => w.hours).join('、') }} 小时净减少速度推算（分母 {{ n(a.recheck_works_total) }} 部）。</p>
         <p v-else-if="fresh && online && trend.status === 'stalled'">近期存在新增或回流导致待复核总量未持续下降，恢复连续净减少后自动恢复估算。</p>
         <p v-else>至少需要连续 6 小时的巡检记录，且待复核量持续下降，才能估算。</p>
+      </article>
+
+      <!-- 卡片 4：能否扩库（上半健康门禁与有效期，下半最近扫描回执与待发剩余） -->
+      <article>
+        <h4>能否扩库（Emby 门禁）</h4>
+        <div class="figure">
+          <b class="eta" :class="`gate-${embyGateBadge.tone}`">{{ embyGateBadge.label }}</b>
+        </div>
+        <div class="gate-half">
+          <p><strong>允许上限：</strong>{{ embyGateBadge.allowText }}</p>
+          <p>
+            <strong>决策有效期：</strong>{{ formatDateTimeCST(embyGate?.expires_at) || '未知' }}
+          </p>
+          <p v-if="embyGate?.reasons?.length" class="gate-reason" role="status" aria-live="polite">
+            原因：{{ embyGate.reasons[0] }}
+          </p>
+        </div>
+        <div class="gate-half gate-lower">
+          <p>
+            <strong>最近自动扫描：</strong>{{ formatDateTimeCST(embyAutoSync?.last_sync_at) || '暂无记录' }}
+            <template v-if="embyAutoSync?.scan_status">（扫描 {{ embyAutoSync.scan_status }}）</template>
+          </p>
+          <p>
+            实际入队 <strong>{{ embyAutoSync?.enqueued != null ? n(embyAutoSync.enqueued) + ' 部' : '未知' }}</strong>
+            · 待发剩余 <strong>{{ (embyStagedReeval?.staged_remaining_count ?? embyAutoSync?.staged_remaining_count) != null ? n(embyStagedReeval?.staged_remaining_count ?? embyAutoSync?.staged_remaining_count) + ' 部' : '未知' }}</strong>
+          </p>
+          <p class="unit-note">
+            下次复评：{{ formatDateTimeCST(embyStagedReeval?.next_reeval_at || embyAutoSync?.next_reeval_at) || '按定时扫描周期' }}
+          </p>
+        </div>
       </article>
     </div>
     <details>
@@ -305,7 +451,11 @@ async function show(which: Kind, next = 1) {
         </div>
         <p>今天新增或重开 {{ n(a.net_healing_today?.opened_gaps) }} 项，解决 {{ n(a.net_healing_today?.resolved_gaps) }} 项。恢复数按当天记录，后续可能再次进入复核。</p>
         <p v-if="a.recheck_expired_lease_works" class="warning">有 {{ a.recheck_expired_lease_works }} 部任务中断，等待重新领取。</p>
-        <p>下一个计划时间 {{ formatDateTimeCST(a.next_future_recheck_at) || '暂无' }}，实际开始时间还取决于排队情况。 <button @click="emit('settings')">查看巡检设置 →</button></p>
+        <p>
+          下一个计划时间 {{ formatDateTimeCST(a.next_future_recheck_at) || '暂无' }}，实际开始时间还取决于排队情况。
+          <button type="button" @click="openGapBreakdown">查看来源 × 缺口 × 年龄分布 →</button>
+          · <button type="button" @click="emit('settings')">查看巡检设置 →</button>
+        </p>
       </div>
     </details>
 
@@ -316,7 +466,7 @@ async function show(which: Kind, next = 1) {
         <p v-else-if="error" role="alert">未能读取明细。<button @click="show(kind, page)">重试</button></p>
         <p v-else-if="!rows.length">本页没有可显示的明细。若总数仍大于零，请刷新数据后重试。</p>
         <template v-else>
-          <p v-if="kind === 'failed'">失败记录按任务保留。先看当前状态，需要处理时进入原批次再预览重试。</p>
+          <p v-if="kind === 'failed'">失败记录按任务保留（禁止一键重试全部）。已恢复项仅作历史留档，程序异常需按指纹核查修复后进入原批次单点预览重试。</p>
           <p v-else-if="kind === 'pending'">复核时间按所属作品安排。到期后还需排队，来源受限时可能延后。</p>
           <div v-for="r in rows" :key="[r.job_id, r.media_type, r.tmdb_id, r.season_number].join('/')" class="issue">
             <div>
@@ -325,12 +475,18 @@ async function show(which: Kind, next = 1) {
             </div>
             <div v-if="kind === 'failed'">
               <strong>{{ reason(r.error_category)[0] }}</strong> · {{ sourceNames[r.source] || '来源待查' }} · 已尝试 {{ r.attempt_count }} 次
-              <p>{{ formatDateTimeCST(r.finished_at) || '未记录结束时间' }}</p>
+              <p>
+                {{ formatDateTimeCST(r.finished_at) || '未记录结束时间' }}
+                <template v-if="r.reconcile_label"> · 对账结论：<strong>{{ r.reconcile_label }}</strong></template>
+              </p>
+              <p v-if="r.error_fingerprint" class="unit-note">
+                脱敏指纹：<code>{{ r.error_fingerprint }}</code><template v-if="r.app_version"> · 版本 {{ r.app_version }}</template>
+              </p>
               <p v-if="r.active">该作品已有任务在途，等待结果。</p>
-              <p v-else-if="r.sync_status === 'ready' && !r.needs_recheck">当前已完成，无需重复处理。</p>
-              <p v-else-if="r.needs_recheck">该作品已标记待复核，先查看复核进度。</p>
+              <p v-else-if="r.reconcile_state === 'recovered_historical' || (r.sync_status === 'ready' && !r.needs_recheck)">当前已完成或后续已恢复，仅保留历史记录，无需重复处理。</p>
+              <p v-else-if="r.needs_recheck">该作品已在库并标记待复核，按周期自愈跟进。</p>
               <p v-else>{{ reason(r.error_category)[1] }}</p>
-              <button @click="emit('job', r.job_id)">查看批次 #{{ r.job_id }} →</button>
+              <button type="button" @click="emit('job', r.job_id)">查看批次 #{{ r.job_id }} →</button>
             </div>
             <div v-else>
               <strong>{{ kind === 'verified' ? '已采用' : '暂用' }} {{ r.total_episodes ?? '—' }} 集</strong>
@@ -400,6 +556,89 @@ async function show(which: Kind, next = 1) {
         </template>
       </div>
     </dialog>
+
+    <dialog ref="gapDialog" v-bind="{ closedby: 'any' }" aria-labelledby="gap-breakdown-title" @click="onDialogBackdropClick($event, gapDialog)">
+      <div class="dialog-inner">
+        <header>
+          <h3 id="gap-breakdown-title">来源 × 缺口 × 年龄与排期钻取</h3>
+          <button type="button" @click="gapDialog?.close()">关闭 ×</button>
+        </header>
+        <p v-if="gapBusy" role="status">正在读取结构化缺口年龄与守恒对账…</p>
+        <p v-else-if="gapError" role="alert">读取缺口年龄分布失败。<button type="button" @click="openGapBreakdown">重试</button></p>
+        <template v-else-if="gapBreakdown">
+          <div v-if="etaGuard?.scenarios?.length" class="gap-sec">
+            <h4>多窗口净消化情景（分母：{{ n(etaGuard.denominator_works) }} 部待复核）</h4>
+            <div class="line">
+              <span v-for="sc in etaGuard.scenarios" :key="sc.hours">
+                近 {{ sc.hours }}h：净变 {{ sc.net_removed >= 0 ? '-' + n(sc.net_removed) : '+' + n(-sc.net_removed) }} 部
+                （{{ sc.net_per_hour }} 部/h → {{ sc.scenario_hours ? '情景约 ' + n(sc.scenario_hours) + 'h' : '不估算' }}）
+              </span>
+            </div>
+          </div>
+
+          <div v-if="gapBreakdown.age_summary" class="gap-sec">
+            <h4>缺口本轮打开年龄分桶（普通补资料 vs 长期集数争议分开统计）</h4>
+            <p>
+              <strong>普通补资料（{{ n(gapBreakdown.age_summary.regular?.total_gaps) }} 项）：</strong>
+              P50 {{ gapBreakdown.age_summary.regular?.p50_hours ?? '—' }}h · P95 {{ gapBreakdown.age_summary.regular?.p95_hours ?? '—' }}h ·
+              0–6h {{ n(gapBreakdown.age_summary.regular?.buckets?.['0_6h']) }} /
+              6–24h {{ n(gapBreakdown.age_summary.regular?.buckets?.['6_24h']) }} /
+              24–48h {{ n(gapBreakdown.age_summary.regular?.buckets?.['24_48h']) }} /
+              48–72h {{ n(gapBreakdown.age_summary.regular?.buckets?.['48_72h']) }} /
+              &gt;72h {{ n(gapBreakdown.age_summary.regular?.buckets?.gt_72h) }}
+            </p>
+            <p>
+              <strong>长期集数争议（{{ n(gapBreakdown.age_summary.dispute?.total_gaps) }} 项）：</strong>
+              P50 {{ gapBreakdown.age_summary.dispute?.p50_hours ?? '—' }}h · P95 {{ gapBreakdown.age_summary.dispute?.p95_hours ?? '—' }}h ·
+              0–6h {{ n(gapBreakdown.age_summary.dispute?.buckets?.['0_6h']) }} /
+              6–24h {{ n(gapBreakdown.age_summary.dispute?.buckets?.['6_24h']) }} /
+              24–48h {{ n(gapBreakdown.age_summary.dispute?.buckets?.['24_48h']) }} /
+              48–72h {{ n(gapBreakdown.age_summary.dispute?.buckets?.['48_72h']) }} /
+              &gt;72h {{ n(gapBreakdown.age_summary.dispute?.buckets?.gt_72h) }}
+            </p>
+          </div>
+
+          <div class="gap-sec">
+            <h4>来源 × 缺口种类明细（同一作品可跨组）</h4>
+            <div v-if="!gapBreakdown.matrix?.length" class="unit-note">当前无开放或暂停的结构化缺口。</div>
+            <div v-for="m in gapBreakdown.matrix" :key="`${m.source}:${m.resource_kind}:${m.status}`" class="issue">
+              <div>
+                <strong>{{ sourceNames[m.source] || m.source }} · {{ m.resource_kind }}</strong>
+                <p>{{ m.status === 'paused' ? '已暂停' : '开放' }} · {{ n(m.gap_items) }} 项（涉及 {{ n(m.works_count) }} 部）</p>
+              </div>
+              <div>
+                <p>
+                  0–6h <b>{{ n(m.age_buckets?.['0_6h']) }}</b> ·
+                  6–24h <b>{{ n(m.age_buckets?.['6_24h']) }}</b> ·
+                  24–48h <b>{{ n(m.age_buckets?.['24_48h']) }}</b> ·
+                  48–72h <b>{{ n(m.age_buckets?.['48_72h']) }}</b> ·
+                  &gt;72h <b>{{ n(m.age_buckets?.gt_72h) }}</b>
+                </p>
+                <p class="unit-note">
+                  受冷却/退避门控 {{ n(m.gated_items) }} 项
+                  <template v-if="m.earliest_next_allowed_at"> · 最早允许 {{ formatDateTimeCST(m.earliest_next_allowed_at) }}</template>
+                  <template v-if="m.top_reason"> · 主因 {{ m.top_reason }}</template>
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="gapBreakdown.planned_due_deferred_samples?.length" class="gap-sec">
+            <h4>原计划已到期但顺延至未来排期样本（前 {{ gapBreakdown.planned_due_deferred_samples.length }} 部）</h4>
+            <div v-for="sp in gapBreakdown.planned_due_deferred_samples" :key="`${sp.media_type}:${sp.tmdb_id}`" class="issue">
+              <div>
+                <strong>{{ sp.title || `TMDB ${sp.tmdb_id}` }}</strong>
+                <p>{{ sp.media_type }} / {{ sp.tmdb_id }}</p>
+              </div>
+              <div>
+                <p>首次到期 {{ formatDateTimeCST(sp.first_due_at) || '—' }} → 下次允许 {{ formatDateTimeCST(sp.next_check_at) || '—' }}</p>
+                <p v-if="sp.blocking_gaps?.length" class="unit-note">阻塞缺口：{{ sp.blocking_gaps.join(' · ') }}</p>
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+    </dialog>
   </section>
 </template>
 
@@ -412,13 +651,28 @@ h3, h4, p { margin: 0; }
 h4 { color: #334155; font-weight: 600; font-size: 14px; }
 header .stamp, p { color: #52647a; font-size: 13px; }
 p { margin-top: 6px; }
-.overview { display: grid; grid-template-columns: 1fr 1.15fr 1fr; gap: 0; margin: 20px 0; }
-article { padding: 0 20px; border-left: 1px solid var(--border); }
+.overview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; margin: 20px 0; }
+article { padding: 0 18px; border-left: 1px solid var(--border); min-width: 0; }
 article:first-child { padding-left: 0; border: none; }
 article:last-child { padding-right: 0; }
-.figure { gap: 8px; margin: 7px 0; min-height: 42px; font-size: 16px; color: #52647a; }
-.figure b { color: #112441; font-size: 32px; line-height: 1.25; font-variant-numeric: tabular-nums; }
-.figure b.eta { font-size: 24px; }
+.figure { gap: 8px; margin: 7px 0; min-height: 40px; font-size: 15px; color: #52647a; }
+.figure b { color: #112441; font-size: 30px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.figure b.eta { font-size: 21px; }
+.figure b.gate-ok { color: #047857; }
+.figure b.gate-info { color: #1d4ed8; }
+.figure b.gate-warn { color: #b45309; }
+.figure b.gate-stop { color: #b91c1c; }
+.cat-grid { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; font-size: 12.5px; }
+.cat-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 4px 0; border-bottom: 1px dashed #e2e8f0; }
+.cat-row:last-child { border-bottom: 0; }
+.cat-name { color: #1e293b; min-width: 44px; }
+.cat-metrics { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; color: #475569; font-variant-numeric: tabular-nums; }
+.cat-metrics button { font-size: 12.5px; }
+.unit-note { font-size: 12px; color: #64748b; }
+.gate-half { padding: 4px 0; }
+.gate-lower { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #dbe4ef; }
+.gate-reason { font-size: 12.5px; color: #92400e; background: #fff7e9; padding: 4px 8px; border-radius: 5px; }
+.gap-sec { margin: 12px 0; padding-top: 8px; border-top: 1px solid var(--border); }
 .figure button { margin-left: auto; }
 .rail { background: #edf1f7; display: flex; height: 7px; border-radius: 6px; overflow: hidden; margin: 12px 0; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
@@ -441,9 +695,10 @@ dialog::backdrop { background: #0f172a66; overflow: hidden; overscroll-behavior:
 .dialog-inner { padding: 0 22px 16px; overflow-wrap: anywhere; }
 .dialog-inner header { position: sticky; top: 0; padding: 16px 0 10px; background: white; }
 footer { justify-content: center; padding: 8px 0; }
-@media (max-width: 1130px) {
+@media (max-width: 1240px) {
   .overview { grid-template-columns: 1fr 1fr; gap: 16px 0; }
-  article:last-child { grid-column: 1 / -1; padding: 12px 0 0; border: none; border-top: 1px solid var(--border); }
+  article:nth-child(odd) { padding-left: 0; border-left: none; }
+  article:nth-child(n + 3) { padding-top: 14px; border-top: 1px solid var(--border); }
 }
 @media (max-width: 740px) {
   .progress { padding: 15px 15px 6px; }

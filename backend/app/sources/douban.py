@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 import weakref
@@ -23,10 +23,24 @@ _DOUBAN_INFLIGHT_SEARCHES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str, str, int, int], asyncio.Future[list[dict[str, Any]]]]
 ] = weakref.WeakKeyDictionary()
 
+# v1.2.14 P1-2：同一条目同一类型反复 404 计数（供诊断错类型与失效绑定，绝不自动解绑）
+_DOUBAN_ITEM_404_COUNTS: dict[str, int] = {}
+
+# v1.2.14 4.3(4)：保护暂缓与保留就绪按来源独立拆分计数，避免其他源混入豆瓣指标
+_PROTECTION_DEFERRED_BY_SOURCE: dict[str, int] = {"douban": 0, "neodb": 0, "bangumi": 0, "tmdb": 0}
+_PROTECTED_READY_BY_SOURCE: dict[str, int] = {"douban": 0, "neodb": 0, "bangumi": 0, "tmdb": 0}
+
 # 豆瓣请求减量与延期分列统计（严格区分“确认免抓”与“预算暂缓”，绝不混淆）
 _DOUBAN_REDUCTION_STATS: dict[str, int] = {
     "singleflight_merged": 0,
     "search_singleflight_merged": 0,
+    "subject_reused_saved": 0,
+    "subject_404_count": 0,
+    "subject_kind_fallback_404": 0,
+    "subject_id_mismatch_rejected": 0,
+    "subject_invalid_payload": 0,
+    "web_invalid_html_rejected": 0,
+    "search_all_bad_candidates_rejected": 0,
     "subresources_reused_saved": 0,
     "subresources_deferred": 0,
     "subresources_refetched": 0,
@@ -40,6 +54,7 @@ _DOUBAN_REDUCTION_STATS: dict[str, int] = {
     "valid_old_subresource_preserved": 0,
     "valid_old_subject_preserved": 0,
     "optional_subrequests_billed": 0,
+    "manual_optional_override_billed": 0,
     "optional_ramp_deferred": 0,
     "zero_req_cooling_rescheduled": 0,
     "db_prequeue_cooling_parked": 0,
@@ -56,6 +71,23 @@ _DOUBAN_SEARCH_REASON_STATS: dict[str, int] = {
     "other": 0,
 }
 
+_DOUBAN_SEARCH_SENT_BY_REASON: dict[str, int] = {
+    "no_binding": 0,
+    "binding_invalid": 0,
+    "manual_unbind": 0,
+    "low_confidence": 0,
+    "new_work": 0,
+    "other": 0,
+}
+
+_DOUBAN_SEARCH_OUTCOME_STATS: dict[str, int] = {
+    "matched": 0,
+    "low_confidence": 0,
+    "confirmed_empty": 0,
+    "cached_no_match": 0,
+    "error": 0,
+}
+
 _DOUBAN_SEARCH_ORIGIN_STATS: dict[str, int] = {
     "patrol_recheck": 0,
     "patrol_airing": 0,
@@ -67,27 +99,52 @@ _DOUBAN_SEARCH_ORIGIN_STATS: dict[str, int] = {
 }
 
 
-def bump_douban_reduction_counter(key: str, delta: int = 1) -> None:
+def bump_douban_reduction_counter(key: str, delta: int = 1, *, source: str = "douban") -> None:
+    if key == "protection_deferred_count":
+        src_k = str(source or "douban").strip().lower()
+        _PROTECTION_DEFERRED_BY_SOURCE[src_k] = int(_PROTECTION_DEFERRED_BY_SOURCE.get(src_k, 0)) + int(delta)
+    elif key == "protected_ready_preserved":
+        src_k = str(source or "douban").strip().lower()
+        _PROTECTED_READY_BY_SOURCE[src_k] = int(_PROTECTED_READY_BY_SOURCE.get(src_k, 0)) + int(delta)
     if key in _DOUBAN_REDUCTION_STATS:
         _DOUBAN_REDUCTION_STATS[key] = int(_DOUBAN_REDUCTION_STATS.get(key, 0)) + int(delta)
 
 
-def record_douban_search_telemetry(*, search_reason: str = "", task_origin: str = "") -> None:
-    r = str(search_reason or "").strip().lower()
-    if r not in _DOUBAN_SEARCH_REASON_STATS:
-        r = "other"
-    _DOUBAN_SEARCH_REASON_STATS[r] += 1
-    o = str(task_origin or "").strip().lower()
-    if o not in _DOUBAN_SEARCH_ORIGIN_STATS:
-        o = "other"
-    _DOUBAN_SEARCH_ORIGIN_STATS[o] += 1
+def record_douban_search_telemetry(
+    *,
+    search_reason: str = "",
+    task_origin: str = "",
+    actually_sent: bool = False,
+    outcome: str = "",
+) -> None:
+    if search_reason or task_origin:
+        r = str(search_reason or "").strip().lower()
+        if r not in _DOUBAN_SEARCH_REASON_STATS:
+            r = "other"
+        _DOUBAN_SEARCH_REASON_STATS[r] += 1
+        if actually_sent and r in _DOUBAN_SEARCH_SENT_BY_REASON:
+            _DOUBAN_SEARCH_SENT_BY_REASON[r] += 1
+        o = str(task_origin or "").strip().lower()
+        if o not in _DOUBAN_SEARCH_ORIGIN_STATS:
+            o = "other"
+        _DOUBAN_SEARCH_ORIGIN_STATS[o] += 1
+    if outcome:
+        oc = str(outcome).strip().lower()
+        if oc in _DOUBAN_SEARCH_OUTCOME_STATS:
+            _DOUBAN_SEARCH_OUTCOME_STATS[oc] += 1
 
 
 def get_douban_reduction_stats() -> dict[str, Any]:
+    top_404 = dict(sorted(_DOUBAN_ITEM_404_COUNTS.items(), key=lambda kv: kv[1], reverse=True)[:50])
     return {
         **dict(_DOUBAN_REDUCTION_STATS),
         "search_by_reason": dict(_DOUBAN_SEARCH_REASON_STATS),
+        "search_sent_by_reason": dict(_DOUBAN_SEARCH_SENT_BY_REASON),
+        "search_outcomes": dict(_DOUBAN_SEARCH_OUTCOME_STATS),
         "search_by_origin": dict(_DOUBAN_SEARCH_ORIGIN_STATS),
+        "protection_deferred_by_source": dict(_PROTECTION_DEFERRED_BY_SOURCE),
+        "protected_ready_by_source": dict(_PROTECTED_READY_BY_SOURCE),
+        "repeated_item_404_counts": top_404,
     }
 
 
@@ -96,8 +153,17 @@ def reset_douban_reduction_stats() -> None:
         _DOUBAN_REDUCTION_STATS[k] = 0
     for k in _DOUBAN_SEARCH_REASON_STATS:
         _DOUBAN_SEARCH_REASON_STATS[k] = 0
+    for k in _DOUBAN_SEARCH_SENT_BY_REASON:
+        _DOUBAN_SEARCH_SENT_BY_REASON[k] = 0
+    for k in _DOUBAN_SEARCH_OUTCOME_STATS:
+        _DOUBAN_SEARCH_OUTCOME_STATS[k] = 0
     for k in _DOUBAN_SEARCH_ORIGIN_STATS:
         _DOUBAN_SEARCH_ORIGIN_STATS[k] = 0
+    for k in list(_PROTECTION_DEFERRED_BY_SOURCE.keys()):
+        _PROTECTION_DEFERRED_BY_SOURCE[k] = 0
+    for k in list(_PROTECTED_READY_BY_SOURCE.keys()):
+        _PROTECTED_READY_BY_SOURCE[k] = 0
+    _DOUBAN_ITEM_404_COUNTS.clear()
 
 MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.48",
@@ -236,57 +302,174 @@ class DoubanClient(BaseSourceClient):
         bill_per_subrequest: bool = False,
     ) -> dict[str, Any]:
         last_err: Exception | None = None
-        tk = f"subject:{douban_id}"
+        expected_did = str(douban_id or "").strip()
+        if not expected_did:
+            raise SourceFetchError("douban", "请求的豆瓣条目 ID 为空", operation="douban_subject", retryable=False, error_kind="invalid_id")
+        tk = f"subject:{expected_did}"
+        frodo_404_kinds = 0
+        kinds_order = ("tv", "movie") if media_type == "tv" else ("movie", "tv")
         if self.cfg.get("enable_frodo_api", True):
-            for kind in (("tv", "movie") if media_type == "tv" else ("movie", "tv")):
+            for k_idx, kind in enumerate(kinds_order):
                 try:
                     data = await self.request_json(
                         "GET",
-                        f"https://m.douban.com/rexxar/api/v2/{kind}/{douban_id}",
+                        f"https://m.douban.com/rexxar/api/v2/{kind}/{expected_did}",
                         headers=self._mobile_headers(),
                         retries=1,
                         operation="douban_subject",
                         target_key=tk,
                     )
-                    if isinstance(data, dict) and data.get("id"):
-                        await self._enrich_frodo_subresources(
-                            kind,
-                            douban_id,
-                            data,
-                            reuse_from=reuse_subresources_from,
-                            reusable_targets=reusable_sub_targets,
-                            optional_budget_allowed=optional_budget_allowed,
-                            is_aged_optional=is_aged_optional,
-                            force_optional=force_optional,
-                            bill_per_subrequest=bill_per_subrequest,
+                    if not isinstance(data, dict) or not data.get("id"):
+                        _DOUBAN_REDUCTION_STATS["subject_invalid_payload"] += 1
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣详情返回结构异常或缺少条目 ID ({expected_did})",
+                            operation="douban_subject",
+                            retryable=False,
+                            error_kind="invalid_payload",
                         )
-                        rate_circuit_manager.record_channel_hit("douban", "frodo_ok")
-                        return {"channel": "frodo", "raw": data, "normalized": self.normalize_frodo(data)}
+                    returned_did = str(data.get("id") or "").strip()
+                    if returned_did != expected_did:
+                        _DOUBAN_REDUCTION_STATS["subject_id_mismatch_rejected"] += 1
+                        rate_circuit_manager.record_failure(
+                            "douban",
+                            f"豆瓣详情 ID 错配 expected={expected_did} got={returned_did}",
+                            operation="douban_subject",
+                            error_class="id_mismatch",
+                        )
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣详情返回 ID 错配 (请求={expected_did}, 返回={returned_did})",
+                            operation="douban_subject",
+                            retryable=False,
+                            error_kind="id_mismatch",
+                        )
+                    ret_type = str(data.get("type") or "").strip().lower()
+                    if ret_type in ("book", "music", "game", "drama", "event", "app"):
+                        _DOUBAN_REDUCTION_STATS["subject_invalid_payload"] += 1
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣条目类型非影视 ({expected_did}: type={ret_type})",
+                            operation="douban_subject",
+                            retryable=False,
+                            error_kind="media_type_mismatch",
+                        )
+                    ret_title = str(data.get("title") or "").strip()
+                    if not ret_title:
+                        _DOUBAN_REDUCTION_STATS["subject_invalid_payload"] += 1
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣详情缺少必需字段 title ({expected_did})",
+                            operation="douban_subject",
+                            retryable=False,
+                            error_kind="missing_required_fields",
+                        )
+                    await self._enrich_frodo_subresources(
+                        kind,
+                        expected_did,
+                        data,
+                        reuse_from=reuse_subresources_from,
+                        reusable_targets=reusable_sub_targets,
+                        optional_budget_allowed=optional_budget_allowed,
+                        is_aged_optional=is_aged_optional,
+                        force_optional=force_optional,
+                        bill_per_subrequest=bill_per_subrequest,
+                    )
+                    rate_circuit_manager.record_channel_hit("douban", "frodo_ok")
+                    return {"channel": "frodo", "raw": data, "normalized": self.normalize_frodo(data)}
                 except CircuitOpenError:
                     raise
                 except SourceFetchError as exc:
                     last_err = exc
                     if exc.is_blocked or exc.status_code in (403, 418, 429):
                         raise
+                    if exc.error_kind in ("id_mismatch", "media_type_mismatch", "missing_required_fields", "invalid_payload"):
+                        raise
                     if exc.status_code == 400 and exc.error_kind == "item_400_isolated":
-                        # 单条参数/ID 400 已隔离，避免继续撞网页端产生多余失败
                         raise
                     if exc.status_code == 404:
+                        frodo_404_kinds += 1
+                        if k_idx == 0:
+                            _DOUBAN_REDUCTION_STATS["subject_kind_fallback_404"] += 1
                         continue
                     break
+            if frodo_404_kinds >= len(kinds_order):
+                _DOUBAN_REDUCTION_STATS["subject_404_count"] += 1
+                item_404_key = f"{media_type}:{expected_did}"
+                _DOUBAN_ITEM_404_COUNTS[item_404_key] = int(_DOUBAN_ITEM_404_COUNTS.get(item_404_key, 0)) + 1
 
         if self.cfg.get("enable_web_fallback", True):
-            _, _, html = await self.request_text(
-                f"https://movie.douban.com/subject/{douban_id}/",
+            _, final_web_url, html = await self.request_text(
+                f"https://movie.douban.com/subject/{expected_did}/",
                 headers=self._web_headers(),
                 operation="douban_web_subject",
                 target_key=tk,
             )
-            norm = self.parse_web_html(douban_id, html)
+            html_str = str(html or "")
+            low_html = html_str.lower()
+            if "sec.douban.com" in low_html or "检测到有异常请求" in html_str or "<title>禁止访问</title>" in html_str:
+                rate_circuit_manager.record_failure(
+                    "douban",
+                    "豆瓣网页端返回风控拦截页",
+                    immediate_trip=True,
+                    status_code=403,
+                    is_risk_block=True,
+                    operation="douban_web_subject",
+                )
+                raise SourceFetchError(
+                    "douban",
+                    "触发豆瓣网页端风控拦截页",
+                    status_code=403,
+                    is_blocked=True,
+                    operation="douban_web_subject",
+                    retryable=True,
+                    error_kind="risk_blocked",
+                )
+            if final_web_url:
+                m_web_id = re.search(r"/subject/(\d+)", str(final_web_url))
+                if m_web_id and m_web_id.group(1) != expected_did:
+                    _DOUBAN_REDUCTION_STATS["subject_id_mismatch_rejected"] += 1
+                    raise SourceFetchError(
+                        "douban",
+                        f"豆瓣网页端跳转 ID 错配 (请求={expected_did}, 实际={m_web_id.group(1)})",
+                        operation="douban_web_subject",
+                        retryable=False,
+                        error_kind="id_mismatch",
+                    )
+            m_canon = re.search(r"movie\.douban\.com/subject/(\d+)/", html_str)
+            if m_canon and m_canon.group(1) != expected_did and f"/subject/{expected_did}" not in html_str:
+                _DOUBAN_REDUCTION_STATS["subject_id_mismatch_rejected"] += 1
+                raise SourceFetchError(
+                    "douban",
+                    f"豆瓣网页端正文条目身份错配 (请求={expected_did}, 页面={m_canon.group(1)})",
+                    operation="douban_web_subject",
+                    retryable=False,
+                    error_kind="id_mismatch",
+                )
+            norm = self.parse_web_html(expected_did, html_str)
+            has_meaningful_body = bool(
+                norm.get("overview")
+                or norm.get("rating")
+                or norm.get("genres")
+                or norm.get("credits")
+                or norm.get("first_air_date")
+                or norm.get("countries")
+            )
+            if not str(norm.get("title") or "").strip() or not has_meaningful_body:
+                _DOUBAN_REDUCTION_STATS["web_invalid_html_rejected"] += 1
+                raise SourceFetchError(
+                    "douban",
+                    f"豆瓣网页端缺少可核验条目身份或有效内容 ({expected_did})",
+                    operation="douban_web_subject",
+                    retryable=False,
+                    error_kind="invalid_web_html",
+                )
             rate_circuit_manager.record_channel_hit("douban", "web_fallback_ok")
-            return {"channel": "web", "raw": {"douban_id": douban_id, "parsed": norm}, "normalized": norm}
+            return {"channel": "web", "raw": {"id": expected_did, "douban_id": expected_did, "parsed": norm}, "normalized": norm}
 
-        raise SourceFetchError("douban", f"豆瓣条目 {douban_id} 获取失败: {last_err}", operation="douban_subject")
+        if last_err is not None and isinstance(last_err, SourceFetchError):
+            raise last_err
+        raise SourceFetchError("douban", f"豆瓣条目 {expected_did} 获取失败: {last_err}", operation="douban_subject")
 
     async def search_subject(
         self,
@@ -322,7 +505,7 @@ class DoubanClient(BaseSourceClient):
             return copy.deepcopy(shared)
 
         if search_reason or task_origin:
-            record_douban_search_telemetry(search_reason=search_reason, task_origin=task_origin)
+            record_douban_search_telemetry(search_reason=search_reason, task_origin=task_origin, actually_sent=True)
 
         fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
         inflight_map[sf_key] = fut
@@ -349,16 +532,31 @@ class DoubanClient(BaseSourceClient):
             for it in items:
                 if not isinstance(it, dict):
                     continue
-                target = it.get("target") or it
-                if isinstance(target, dict) and target.get("id"):
+                target = it.get("target") if isinstance(it.get("target"), dict) else it
+                if not isinstance(target, dict):
+                    continue
+                t_did = str(target.get("id") or "").strip()
+                t_title = to_simplified(str(target.get("title") or "")).strip()
+                if t_did and t_title:
                     out.append({
-                        "douban_id": str(target["id"]),
-                        "title": to_simplified(target.get("title") or ""),
+                        "douban_id": t_did,
+                        "title": t_title,
                         "year": target.get("year"),
                         "type": target.get("type") or it.get("target_type") or "tv",
                         "rating": (target.get("rating") or {}).get("value") if isinstance(target.get("rating"), dict) else None,
-                        "url": f"https://movie.douban.com/subject/{target['id']}/",
+                        "url": f"https://movie.douban.com/subject/{t_did}/",
                     })
+            if items and not out:
+                # v1.2.14 P0-2(1)：搜索返回非空但候选条目全坏时进入可诊断异常，严禁伪装为空列表写入无匹配负缓存
+                _DOUBAN_REDUCTION_STATS["search_all_bad_candidates_rejected"] += 1
+                err_msg = f"豆瓣搜索返回 {len(items)} 条结果但全部缺少有效 ID/标题"
+                rate_circuit_manager.record_failure(
+                    "douban",
+                    err_msg,
+                    operation="douban_search",
+                    error_class="invalid_search_candidates",
+                )
+                raise SourceFetchError("douban", err_msg, operation="douban_search", error_kind="invalid_search_candidates")
             if not fut.done():
                 fut.set_result(out)
             return copy.deepcopy(out)
@@ -444,19 +642,33 @@ class DoubanClient(BaseSourceClient):
             prev_raw = {}
             reusable_set = set()
 
-        prev_fetched_at = (
-            dict(prev_raw.get("_subresource_fetched_at") or {})
-            if isinstance(prev_raw.get("_subresource_fetched_at"), dict)
+        prev_last_success = (
+            dict(prev_raw.get("_subresource_last_success_at") or prev_raw.get("_subresource_fetched_at") or {})
+            if isinstance(prev_raw.get("_subresource_last_success_at") or prev_raw.get("_subresource_fetched_at"), dict)
             else {}
         )
-        if not prev_fetched_at and isinstance(data.get("_subresource_fetched_at"), dict):
+        if not prev_last_success and isinstance(data.get("_subresource_last_success_at") or data.get("_subresource_fetched_at"), dict):
             data_did = str(data.get("id") or data.get("douban_id") or "").strip()
             if not data_did or data_did == target_did:
-                prev_fetched_at = dict(data.get("_subresource_fetched_at") or {})
-        now_iso = datetime.now(timezone.utc).isoformat()
+                prev_last_success = dict(data.get("_subresource_last_success_at") or data.get("_subresource_fetched_at") or {})
+        prev_attempted_at = (
+            dict(prev_raw.get("_subresource_attempted_at") or {})
+            if isinstance(prev_raw.get("_subresource_attempted_at"), dict)
+            else {}
+        )
+        prev_negative_until = (
+            dict(prev_raw.get("_subresource_negative_until") or {})
+            if isinstance(prev_raw.get("_subresource_negative_until"), dict)
+            else {}
+        )
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        neg_404_until_iso = (now_dt + timedelta(hours=24)).isoformat()
 
         sub_status: dict[str, str] = {}
-        sub_fetched_at: dict[str, str] = dict(prev_fetched_at)
+        sub_last_success_at: dict[str, str] = dict(prev_last_success)
+        sub_attempted_at: dict[str, str] = dict(prev_attempted_at)
+        sub_negative_until: dict[str, str] = dict(prev_negative_until)
         sub_reused: list[str] = []
         sub_deferred: list[str] = []
         sub_missing: list[str] = []
@@ -508,8 +720,21 @@ class DoubanClient(BaseSourceClient):
                     _DOUBAN_REDUCTION_STATS["rating_saved"] += 1
                     continue
 
-            # 2) 可选配额不足（整作品开关或 v1.2.13 T4 按实发子请求独立计费）：暂缓并保留同一绑定的有效旧值
-            if not optional_budget_allowed and only_targets is None:
+            # 1.5) 404 短期负状态：该字段在有限期内已确认上游 404 不存在（不重打请求，也绝不延长旧正值寿命）
+            neg_iso = sub_negative_until.get(k)
+            if isinstance(neg_iso, str) and neg_iso and not force_optional:
+                try:
+                    neg_dt = datetime.fromisoformat(neg_iso.replace("Z", "+00:00"))
+                    if neg_dt.tzinfo is None:
+                        neg_dt = neg_dt.replace(tzinfo=timezone.utc)
+                    if neg_dt > now_dt:
+                        sub_status[k] = "not_found_cached"
+                        continue
+                except ValueError:
+                    sub_negative_until.pop(k, None)
+
+            # 2) 可选配额不足（v1.2.14 P1-2：统一全量与 only_targets 定向子请求预算预留，杜绝 only_targets 旁路预算）
+            if not optional_budget_allowed and not force_optional:
                 _preserve_same_binding_old_field(k)
                 sub_status[k] = "deferred_budget"
                 sub_deferred.append(k)
@@ -523,8 +748,8 @@ class DoubanClient(BaseSourceClient):
                 sub_missing.append(f"{k}:skipped_protected")
                 continue
 
-            billed_sub_quota = False
-            if bill_per_subrequest and not force_optional and only_targets is None:
+            reservation_id: str | None = None
+            if bill_per_subrequest:
                 op_name_k = f"douban_sub_{k}"
                 if rate_circuit_manager.is_source_blocked_or_cooling("douban") or rate_circuit_manager.is_source_blocked_or_cooling("douban", operation=op_name_k):
                     protection_hit = True
@@ -532,10 +757,10 @@ class DoubanClient(BaseSourceClient):
                     sub_status[k] = "circuit_open"
                     sub_missing.append(f"{k}:circuit_open")
                     continue
-                sub_allowed, _ = await rate_circuit_manager.check_optional_budget_async(
+                sub_allowed, reservation_id, _ = await rate_circuit_manager.reserve_optional_budget_async(
                     "douban",
                     is_aged_guaranteed=is_aged_optional,
-                    consume=True,
+                    manual_override=force_optional,
                 )
                 if not sub_allowed:
                     _preserve_same_binding_old_field(k)
@@ -547,11 +772,14 @@ class DoubanClient(BaseSourceClient):
                     sub_missing.append(f"{k}:deferred_budget")
                     _DOUBAN_REDUCTION_STATS["subresources_deferred"] += 1
                     continue
-                billed_sub_quota = True
-                _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] += 1
+                if force_optional:
+                    _DOUBAN_REDUCTION_STATS["manual_optional_override_billed"] += 1
+                else:
+                    _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] += 1
 
             try:
                 _DOUBAN_REDUCTION_STATS["subresources_refetched"] += 1
+                sub_attempted_at[k] = now_iso
                 if mode == "text":
                     _, _, txt = await self.request_text(
                         target_url,
@@ -559,13 +787,14 @@ class DoubanClient(BaseSourceClient):
                         operation=f"douban_sub_{k}",
                         target_key=tk,
                     )
+                    rate_circuit_manager.mark_optional_reservation_sent(reservation_id)
                     parsed_desc = self._parse_h5_desc_table(txt) if (isinstance(txt, str) and "<table" in txt) else {}
                     if parsed_desc:
                         data["_desc_map"] = parsed_desc
                         sub_status[k] = "ok"
-                        sub_fetched_at[k] = now_iso
+                        sub_last_success_at[k] = now_iso
+                        sub_negative_until.pop(k, None)
                     else:
-                        # v1.2.12 H3：无有效影片信息表格不得标 ok，保留同一绑定的旧值与缺口，不覆盖时间戳
                         _preserve_same_binding_old_field(k)
                         sub_status[k] = "empty_payload"
                         sub_missing.append(f"{k}:empty_payload")
@@ -578,6 +807,7 @@ class DoubanClient(BaseSourceClient):
                         operation=f"douban_sub_{k}",
                         target_key=tk,
                     )
+                    rate_circuit_manager.mark_optional_reservation_sent(reservation_id)
                     if isinstance(j, dict):
                         if k == "celebrities":
                             has_valid_payload = bool(j.get("actors") or j.get("directors") or j.get("writers"))
@@ -590,9 +820,9 @@ class DoubanClient(BaseSourceClient):
                         if has_valid_payload:
                             data[f"_{k}_detail"] = j
                             sub_status[k] = "ok"
-                            sub_fetched_at[k] = now_iso
+                            sub_last_success_at[k] = now_iso
+                            sub_negative_until.pop(k, None)
                         else:
-                            # v1.2.12 H3：空对象或缺关键字段标 empty_payload，保留同一绑定旧值与时间戳，保留缺口
                             _preserve_same_binding_old_field(k)
                             sub_status[k] = "empty_payload"
                             sub_missing.append(f"{k}:empty_payload")
@@ -601,41 +831,66 @@ class DoubanClient(BaseSourceClient):
                         sub_status[k] = "invalid_payload"
                         sub_missing.append(f"{k}:invalid_payload")
             except CircuitOpenError:
-                # 未实际发出 HTTP 请求：退回已预扣的可选额度并计数归位
+                # 发送前在限流/熔断门禁被拒：未发出 HTTP 请求，按唯一预留号精确退款 1 次
                 _DOUBAN_REDUCTION_STATS["subresources_refetched"] = max(0, _DOUBAN_REDUCTION_STATS["subresources_refetched"] - 1)
-                if billed_sub_quota:
-                    await rate_circuit_manager.refund_optional_budget_async("douban")
-                    _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] = max(
-                        0, _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] - 1
-                    )
+                if reservation_id:
+                    refunded = await rate_circuit_manager.refund_optional_reservation_async(reservation_id)
+                    if refunded:
+                        if force_optional:
+                            _DOUBAN_REDUCTION_STATS["manual_optional_override_billed"] = max(
+                                0, _DOUBAN_REDUCTION_STATS["manual_optional_override_billed"] - 1
+                            )
+                        else:
+                            _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] = max(
+                                0, _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] - 1
+                            )
                 protection_hit = True
                 _preserve_same_binding_old_field(k)
                 sub_status[k] = "circuit_open"
                 sub_missing.append(f"{k}:circuit_open")
             except SourceFetchError as exc:
-                _preserve_same_binding_old_field(k)
+                # 已发出的请求（attempts >= 1，含已发超时/403/500/404）锁定预留号绝不退回配额
+                if int(getattr(exc, "attempts", 1) or 1) >= 1 and exc.error_kind != "item_400_isolated":
+                    rate_circuit_manager.mark_optional_reservation_sent(reservation_id)
+                elif reservation_id:
+                    refunded = await rate_circuit_manager.refund_optional_reservation_async(reservation_id)
+                    if refunded and not force_optional:
+                        _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] = max(
+                            0, _DOUBAN_REDUCTION_STATS["optional_subrequests_billed"] - 1
+                        )
                 if exc.is_blocked or exc.status_code in (403, 418):
+                    _preserve_same_binding_old_field(k)
                     protection_hit = True
                     sub_status[k] = f"blocked_{exc.status_code or 'risk'}"
                     sub_missing.append(f"{k}:blocked_{exc.status_code or 'risk'}")
                 elif exc.status_code == 429:
+                    _preserve_same_binding_old_field(k)
                     protection_hit = True
                     sub_status[k] = "rate_limited_429"
                     sub_missing.append(f"{k}:429")
                 elif exc.status_code == 404:
-                    # 404 代表该条目上游确实无此子资源（如无评分分布/无描述页），不视为需反复重试的失败
+                    # v1.2.14 P0-2(2)：404 仅写有限期 negative_until，绝不刷新 _subresource_last_success_at / _subresource_fetched_at 延长陈旧正值寿命
+                    _preserve_same_binding_old_field(k)
                     sub_status[k] = "not_found"
-                    sub_fetched_at[k] = now_iso
+                    sub_negative_until[k] = neg_404_until_iso
                 else:
+                    _preserve_same_binding_old_field(k)
                     sub_status[k] = f"error_{exc.status_code or exc.error_kind}"
                     sub_missing.append(f"{k}:{exc.status_code or exc.error_kind}")
             except Exception as exc:
+                rate_circuit_manager.mark_optional_reservation_sent(reservation_id)
                 _preserve_same_binding_old_field(k)
                 sub_status[k] = f"error_{type(exc).__name__}"
                 sub_missing.append(f"{k}:{type(exc).__name__}")
 
         data["_subresource_status"] = sub_status
-        data["_subresource_fetched_at"] = sub_fetched_at
+        data["_subresource_last_success_at"] = sub_last_success_at
+        data["_subresource_fetched_at"] = dict(sub_last_success_at)
+        data["_subresource_attempted_at"] = sub_attempted_at
+        if sub_negative_until:
+            data["_subresource_negative_until"] = sub_negative_until
+        else:
+            data.pop("_subresource_negative_until", None)
         if sub_reused:
             data["_subresource_reused"] = sub_reused
         else:
@@ -656,8 +911,12 @@ class DoubanClient(BaseSourceClient):
         *,
         media_type: str = "tv",
         only_targets: list[str] | None = None,
+        optional_budget_allowed: bool = True,
+        is_aged_optional: bool = False,
+        force_optional: bool = False,
+        bill_per_subrequest: bool = True,
     ) -> dict[str, Any]:
-        """仅补抓缺失的豆瓣可选子资源（如角色/影片信息/评分分布），严格校验绑定 ID 一致性，绝不跨条目复制旧值"""
+        """仅补抓缺失的豆瓣可选子资源（严格校验绑定 ID 一致性，统一接入预留号可选预算结算，禁止 only_targets 旁路预算）"""
         target_did = str(douban_id or "").strip()
         raw_in = existing_raw if isinstance(existing_raw, dict) else {}
         in_did = str(raw_in.get("id") or raw_in.get("douban_id") or "").strip()
@@ -674,6 +933,10 @@ class DoubanClient(BaseSourceClient):
             merged_raw,
             only_targets=only_targets,
             reuse_from=reuse_src,
+            optional_budget_allowed=optional_budget_allowed,
+            is_aged_optional=is_aged_optional,
+            force_optional=force_optional,
+            bill_per_subrequest=bill_per_subrequest,
         )
         return {"channel": "frodo_subresources", "raw": merged_raw, "normalized": self.normalize_frodo(merged_raw)}
 

@@ -265,14 +265,35 @@ class BaseSourceClient:
                     is_retry=(attempt > 0 and total_hops == 0),
                     max_wait_seconds=eff_max_wait,
                 )
+                req_kwargs: dict[str, Any] = {
+                    "params": cur_params,
+                    "json": cur_json,
+                    "headers": cur_headers,
+                }
+                if task_deadline is not None:
+                    rem_after_wait = task_deadline - time.monotonic()
+                    if rem_after_wait <= 0.35:
+                        rate_circuit_manager.release_probe(self.source_name, lease=lease)
+                        raise SourceFetchError(
+                            self.source_name,
+                            f"令牌等待后任务剩余时间预算不足 ({rem_after_wait:.2f}s, op={operation or '-'})",
+                            operation=operation,
+                            retryable=True,
+                            error_kind="task_budget_exceeded",
+                            attempts=attempt + 1,
+                            redirect_hops=total_hops,
+                            token_wait_ms=lease.token_wait_ms,
+                            final_url=cur_url,
+                        )
+                    tight_timeout = min(float(self.timeout), max(0.5, rem_after_wait - 0.15))
+                    if tight_timeout < float(self.timeout):
+                        req_kwargs["timeout"] = tight_timeout
                 t0 = time.perf_counter()
                 try:
                     resp = await client.request(
                         cur_method,
                         cur_url,
-                        params=cur_params,
-                        json=cur_json,
-                        headers=cur_headers,
+                        **req_kwargs,
                     )
                 except asyncio.CancelledError:
                     rate_circuit_manager.release_probe(self.source_name, lease=lease)
@@ -465,7 +486,7 @@ class BaseSourceClient:
                 last_err = exc
                 if exc.retryable and exc.error_kind in ("timeout", "network_error") and attempt < retries:
                     backoff = min(15.0, (1.5 ** attempt) + random.uniform(0.2, 0.8))
-                    if task_deadline is None or (time.monotonic() + backoff) < task_deadline:
+                    if task_deadline is None or (time.monotonic() + backoff + 1.0) < task_deadline:
                         await asyncio.sleep(backoff)
                         continue
                 raise

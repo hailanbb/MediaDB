@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -193,8 +193,16 @@ class _CircuitState:
     op_timeout_events: dict[str, deque[tuple[float, bool]]] = field(default_factory=dict)
     op_timeout_degraded: dict[str, bool] = field(default_factory=dict)
     op_timeout_clean_windows: dict[str, int] = field(default_factory=dict)
+    op_timeout_last_clean_window_idx: dict[str, int] = field(default_factory=dict)
+    op_degraded_in_flight: dict[str, int] = field(default_factory=dict)
     optional_budget_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     aged_optional_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
+    optional_reservations: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
+    manual_optional_override_count: int = 0
+    connectivity_recoveries: int = 0
+    business_recoveries: int = 0
+    last_blocked_operation: str = ""
+    pending_business_recovery_op: str = ""
     op_consecutive_429: dict[str, int] = field(default_factory=dict)
     op_retry_after_sources: dict[str, dict[str, int]] = field(default_factory=dict)
     op_next_allowed_monotonic: dict[str, float] = field(default_factory=dict)
@@ -491,33 +499,62 @@ class SourceRateAndCircuitManager:
         iso_k = f"{(operation or '').strip()}:{(target_key or '').strip()}"
         circuit.isolated_item_keys.pop(iso_k, None)
 
-    def _record_op_timeout_sample(self, circuit: _CircuitState, operation: str, *, is_timeout: bool) -> None:
+    def _record_op_timeout_sample(
+        self,
+        circuit: _CircuitState,
+        operation: str,
+        *,
+        is_timeout: bool,
+        now_epoch: float | None = None,
+    ) -> None:
         if not operation:
             return
-        now_ep = time.time()
+        now_ep = float(now_epoch) if now_epoch is not None else time.time()
         dq = circuit.op_timeout_events.setdefault(operation, deque(maxlen=500))
         dq.append((now_ep, is_timeout))
         cutoff = now_ep - 900.0
         while dq and dq[0][0] < cutoff:
             dq.popleft()
         total = len(dq)
+        ev_list = list(dq)
+
+        # v1.2.14 P1-3：保留高量规则（15m >=30 样本且 >15%），并补低量连续爆发规则（连续 3 次超时 或 最近 10 次完成中至少 5 次超时）
+        high_vol_trip = total >= 30 and (sum(1 for _, flag in ev_list if flag) / float(total)) > 0.15
+        consec_3_trip = total >= 3 and all(flag for _, flag in ev_list[-3:])
+        recent_10 = ev_list[-10:]
+        burst_5_of_10_trip = len(recent_10) >= 5 and sum(1 for _, flag in recent_10 if flag) >= 5
+
+        if is_timeout and (high_vol_trip or consec_3_trip or burst_5_of_10_trip):
+            circuit.op_timeout_degraded[operation] = True
+            circuit.op_timeout_clean_windows[operation] = 0
+            circuit.op_timeout_last_clean_window_idx.pop(operation, None)
+            return
+
+        if not circuit.op_timeout_degraded.get(operation):
+            return
+
+        if is_timeout:
+            circuit.op_timeout_clean_windows[operation] = 0
+            circuit.op_timeout_last_clean_window_idx.pop(operation, None)
+            return
+
+        # 恢复要求两段独立非空健康窗口（按 60 秒时间桶隔离，空窗绝不算成功，单窗口连发两次不能提前解除）
+        win_idx = int(now_ep // 60.0)
+        win_start = win_idx * 60.0
+        win_samples = [flag for ts, flag in ev_list if ts >= win_start]
+        win_healthy = bool(win_samples) and not any(win_samples)
         if total >= 30:
-            to_cnt = sum(1 for _, flag in dq if flag)
-            rate = to_cnt / float(total)
-            if rate > 0.15:
-                circuit.op_timeout_degraded[operation] = True
-                circuit.op_timeout_clean_windows[operation] = 0
-            elif circuit.op_timeout_degraded.get(operation) and rate < 0.05:
-                clean_w = int(circuit.op_timeout_clean_windows.get(operation, 0)) + 1
-                circuit.op_timeout_clean_windows[operation] = clean_w
-                if clean_w >= 2:
-                    circuit.op_timeout_degraded[operation] = False
-        elif circuit.op_timeout_degraded.get(operation) and not is_timeout and total >= 2:
-            # 低流量探测连续成功 2 次即可恢复
-            tail_ok = all(not flag for _, flag in list(dq)[-2:])
-            if tail_ok:
+            rate = sum(1 for _, flag in ev_list if flag) / float(total)
+            win_healthy = win_healthy and (rate < 0.05)
+
+        if win_healthy and circuit.op_timeout_last_clean_window_idx.get(operation, -1) != win_idx:
+            circuit.op_timeout_last_clean_window_idx[operation] = win_idx
+            clean_w = int(circuit.op_timeout_clean_windows.get(operation, 0)) + 1
+            circuit.op_timeout_clean_windows[operation] = clean_w
+            if clean_w >= 2:
                 circuit.op_timeout_degraded[operation] = False
                 circuit.op_timeout_clean_windows[operation] = 0
+                circuit.op_timeout_last_clean_window_idx.pop(operation, None)
 
     def get_operation_timeout_degradation(self, source: str, operation: str) -> dict[str, Any]:
         circuit = self._circuits.setdefault(source, _CircuitState())
@@ -695,6 +732,174 @@ class SourceRateAndCircuitManager:
                 consume=True,
             )
         return True, rem
+
+    async def reserve_optional_budget_async(
+        self,
+        source: str,
+        *,
+        window_seconds: float = 300.0,
+        optional_share: float = 0.10,
+        is_aged_guaranteed: bool = False,
+        manual_override: bool = False,
+        now_epoch: float | None = None,
+    ) -> tuple[bool, str | None, int]:
+        """
+        v1.2.14 P1-2 统一全量与定向子请求的可选预算预留：
+        - 生成唯一预留号 reservation_id，绑定原时间桶 bucket_idx、原类别 category 与原始时间戳；
+        - 人工显式例外（manual_override=True）单独记账 manual_optional_override_count，不占自动可选预算；
+        - 发送前取消仅允许退款 1 次，已发超时绝不退回，跨窗口退款只退原桶绝不扣新桶。
+        """
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        win_sec = max(60, int(window_seconds))
+        now_ep = float(now_epoch) if now_epoch is not None else time.time()
+        b_idx = int(now_ep // win_sec)
+
+        if manual_override:
+            res_id = f"optres_{source}_{b_idx}_{secrets.token_hex(6)}"
+            circuit.manual_optional_override_count += 1
+            circuit.optional_reservations[res_id] = {
+                "source": source,
+                "bucket_idx": b_idx,
+                "window_seconds": win_sec,
+                "event_ts": now_ep,
+                "category": "manual_override",
+                "redis_billed": False,
+                "sent": False,
+                "refunded": False,
+            }
+            while len(circuit.optional_reservations) > 1024:
+                circuit.optional_reservations.popitem(last=False)
+            return True, res_id, 0
+
+        allowed, rem = self.check_optional_budget(
+            source,
+            window_seconds=float(win_sec),
+            optional_share=optional_share,
+            is_aged_guaranteed=is_aged_guaranteed,
+            consume=False,
+        )
+        if not allowed:
+            return False, None, rem
+
+        policy = self._policies.setdefault(source, SourceRuntimePolicy())
+        raw_cap = max(1.0, float(policy.rate_per_sec) * float(win_sec))
+        base_opt_quota = max(2, int(raw_cap * max(0.05, min(0.5, optional_share))))
+        aged_cap = max(3, base_opt_quota)
+        window = self._windows.setdefault(source, _WindowRing())
+        sent_5m = int((window.summarize()).get("sent_5m") or 0)
+        ramp_active, _ = self.is_search_ramp_up_active(source, now_epoch=now_ep)
+        recently_protected = ramp_active or (
+            circuit.recovered_from_403_at_epoch > 0
+            and (now_ep - circuit.recovered_from_403_at_epoch) < max(float(win_sec), 600.0)
+        )
+        post_protection_zero = recently_protected or (circuit.cooldown_triggers > 0 and sent_5m == 0)
+        has_surplus = (not post_protection_zero) and (sent_5m < int(raw_cap * 0.70))
+
+        redis_billed = False
+        redis_url = (get_settings().redis_url or "").strip()
+        client = cache._get_redis_client() if redis_url else None
+        if client is not None:
+            max_shared = (
+                base_opt_quota
+                if ramp_active
+                else (
+                    max(base_opt_quota + aged_cap, int(raw_cap * 0.50))
+                    if has_surplus
+                    else (base_opt_quota + (aged_cap if is_aged_guaranteed else 0))
+                )
+            )
+            r_key = f"mediadb:opt_budget:{source}:{b_idx}"
+            try:
+                cur_shared = int(await client.incr(r_key))
+                if cur_shared == 1:
+                    await client.expire(r_key, win_sec + 15)
+                if cur_shared > max_shared:
+                    await client.decr(r_key)
+                    return False, None, 0
+                redis_billed = True
+            except Exception:
+                return False, None, 0
+
+        used_before = len(circuit.optional_budget_events)
+        used_aged_category = bool(
+            is_aged_guaranteed and (ramp_active or (used_before >= base_opt_quota and not has_surplus))
+        )
+        circuit.optional_budget_events.append(now_ep)
+        if used_aged_category:
+            circuit.aged_optional_events.append(now_ep)
+        rem_after = max(0, base_opt_quota - len(circuit.optional_budget_events))
+        res_id = f"optres_{source}_{b_idx}_{secrets.token_hex(6)}"
+        circuit.optional_reservations[res_id] = {
+            "source": source,
+            "bucket_idx": b_idx,
+            "window_seconds": win_sec,
+            "event_ts": now_ep,
+            "category": "aged_guaranteed" if used_aged_category else "regular_optional",
+            "redis_billed": redis_billed,
+            "sent": False,
+            "refunded": False,
+        }
+        while len(circuit.optional_reservations) > 1024:
+            circuit.optional_reservations.popitem(last=False)
+        return True, res_id, rem_after
+
+    def mark_optional_reservation_sent(self, reservation_id: str | None) -> None:
+        """标记该预留号对应请求已实际发出；一旦发出，后续即使超时或 5xx 也绝不允许退回配额"""
+        if not reservation_id:
+            return
+        for circuit in self._circuits.values():
+            entry = circuit.optional_reservations.get(reservation_id)
+            if entry is not None:
+                entry["sent"] = True
+                return
+
+    async def refund_optional_reservation_async(self, reservation_id: str | None) -> bool:
+        """按唯一预留号、原时间桶、原类别精确退回未实际发出的预留（仅退一次；已发出或手工例外不退可选桶）"""
+        if not reservation_id:
+            return False
+        target_circuit: _CircuitState | None = None
+        entry: dict[str, Any] | None = None
+        for circuit in self._circuits.values():
+            if reservation_id in circuit.optional_reservations:
+                target_circuit = circuit
+                entry = circuit.optional_reservations[reservation_id]
+                break
+        if target_circuit is None or entry is None:
+            return False
+        if entry.get("refunded") or entry.get("sent"):
+            return False
+        entry["refunded"] = True
+        cat = str(entry.get("category") or "")
+        if cat == "manual_override":
+            target_circuit.manual_optional_override_count = max(0, target_circuit.manual_optional_override_count - 1)
+            return True
+
+        ev_ts = float(entry.get("event_ts") or 0.0)
+        try:
+            target_circuit.optional_budget_events.remove(ev_ts)
+        except ValueError:
+            pass
+        if cat == "aged_guaranteed":
+            try:
+                target_circuit.aged_optional_events.remove(ev_ts)
+            except ValueError:
+                pass
+
+        if entry.get("redis_billed"):
+            redis_url = (get_settings().redis_url or "").strip()
+            client = cache._get_redis_client() if redis_url else None
+            if client is not None:
+                src_name = str(entry.get("source") or "")
+                orig_b_idx = int(entry.get("bucket_idx") or 0)
+                win_sec = max(60, int(entry.get("window_seconds") or 300))
+                r_key = f"mediadb:opt_budget:{src_name}:{orig_b_idx}"
+                try:
+                    val = int(await client.decr(r_key))
+                    if val < 0:
+                        await client.set(r_key, "0", ex=win_sec)
+                except Exception:
+                    pass
+        return True
 
     async def refund_optional_budget_async(self, source: str, *, window_seconds: float = 300.0) -> None:
         """子请求在实际发送前因熔断/限流排队被拒时退回已预扣的可选额度（未发送不扣实发数）"""
@@ -958,6 +1163,20 @@ class SourceRateAndCircuitManager:
                         retry_after_at=datetime.fromtimestamp(now_epoch + rem_ramp, tz=timezone.utc),
                     )
 
+        # 2.6 v1.2.14 P1-3：单操作连续高超时降级期间（如 bangumi_episodes），限制该操作仅保留 1 个并发探测请求，避免并发雪崩
+        if op_key and circuit.op_timeout_degraded.get(op_key):
+            in_fl = int(circuit.op_degraded_in_flight.get(op_key, 0))
+            if in_fl >= 1:
+                if count_skip:
+                    circuit.blocked_skips += 1
+                    circuit.rejected_count += 1
+                raise CircuitOpenError(
+                    source,
+                    5,
+                    f"操作 {op_key} 处于高超时低并发降级保护中（单探测进行中）",
+                    operation=op_key,
+                )
+
         # 3. 半开单探测校验（含过期自动回收）
         is_probe = False
         probe_token = ""
@@ -1106,9 +1325,21 @@ class SourceRateAndCircuitManager:
             if is_retry:
                 circuit.retries_count += 1
             if operation:
+                if circuit.op_timeout_degraded.get(operation):
+                    circuit.op_degraded_in_flight[operation] = int(circuit.op_degraded_in_flight.get(operation, 0)) + 1
                 op_st = circuit.operation_stats.setdefault(
                     operation,
-                    {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+                    {
+                        "sent": 0,
+                        "ok": 0,
+                        "valid_ok": 0,
+                        "http_404": 0,
+                        "fail": 0,
+                        "http_429": 0,
+                        "timeout": 0,
+                        "token_wait_ms_sum": 0,
+                        "latency_ms_sum": 0,
+                    },
                 )
                 op_st["sent"] += 1
                 op_st["token_wait_ms_sum"] = int(op_st.get("token_wait_ms_sum") or 0) + int(round(token_wait_ms))
@@ -1141,6 +1372,10 @@ class SourceRateAndCircuitManager:
             source = lease.source
             generation = lease.generation
             probe_token = lease.probe_token or probe_token
+            if lease.operation:
+                c_op = self._circuits.setdefault(source, _CircuitState())
+                if c_op.op_degraded_in_flight.get(lease.operation, 0) > 0:
+                    c_op.op_degraded_in_flight[lease.operation] = max(0, c_op.op_degraded_in_flight[lease.operation] - 1)
             lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
         token_matches = (not probe_token) or (not circuit.half_open_probe_token) or (circuit.half_open_probe_token == probe_token)
@@ -1207,12 +1442,28 @@ class SourceRateAndCircuitManager:
         if channel:
             circuit.channel_stats[channel] = int(circuit.channel_stats.get(channel, 0)) + 1
         if operation:
+            if circuit.op_degraded_in_flight.get(operation, 0) > 0:
+                circuit.op_degraded_in_flight[operation] = max(0, circuit.op_degraded_in_flight[operation] - 1)
             circuit.op_consecutive_429.pop(operation, None)
             op_st = circuit.operation_stats.setdefault(
                 operation,
-                {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+                {
+                    "sent": 0,
+                    "ok": 0,
+                    "valid_ok": 0,
+                    "http_404": 0,
+                    "fail": 0,
+                    "http_429": 0,
+                    "timeout": 0,
+                    "token_wait_ms_sum": 0,
+                    "latency_ms_sum": 0,
+                },
             )
             op_st["ok"] += 1
+            if is_404:
+                op_st["http_404"] = int(op_st.get("http_404") or 0) + 1
+            else:
+                op_st["valid_ok"] = int(op_st.get("valid_ok") or 0) + 1
             if latency_ms is not None:
                 op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
             self._record_op_timeout_sample(circuit, operation, is_timeout=False)
@@ -1225,6 +1476,7 @@ class SourceRateAndCircuitManager:
         if circuit.status == "half_open":
             rel_tok = circuit.half_open_probe_token
             was_risk_trip = bool(circuit.last_trip_was_risk)
+            blocked_op = circuit.last_blocked_operation
             circuit.consecutive_failures = 0
             circuit.status = "closed"
             circuit.opened_at = None
@@ -1234,6 +1486,14 @@ class SourceRateAndCircuitManager:
             circuit.half_open_probe_token = ""
             circuit.last_trip_was_risk = False
             circuit.generation += 1
+            circuit.connectivity_recoveries += 1
+            # v1.2.14 P0-2(4)：上游连通恢复与原受阻操作有效业务恢复分开计数（404 或非原操作仅计连通恢复，待原操作非 404 业务成功才计业务恢复）
+            if not is_404 and (not blocked_op or operation == blocked_op):
+                circuit.business_recoveries += 1
+                circuit.pending_business_recovery_op = ""
+                circuit.last_blocked_operation = ""
+            else:
+                circuit.pending_business_recovery_op = blocked_op or (operation or "unknown")
             if was_risk_trip and source in self._search_ramp_configs and self._search_ramp_configs[source][0] > 0:
                 now_rec_ep = time.time()
                 circuit.recovered_from_403_at_epoch = now_rec_ep
@@ -1243,8 +1503,17 @@ class SourceRateAndCircuitManager:
                 circuit.last_error = ""
             if rel_tok:
                 self._schedule_release_shared_probe(source, rel_tok)
-            logger.warning("熔断器半开探测成功并恢复正常: source=%s operation=%s", source, operation or "-")
+            logger.warning("熔断器半开探测成功并恢复正常: source=%s operation=%s is_404=%s", source, operation or "-", is_404)
             return
+
+        if (
+            circuit.pending_business_recovery_op
+            and not is_404
+            and (operation == circuit.pending_business_recovery_op or circuit.pending_business_recovery_op == "unknown")
+        ):
+            circuit.business_recoveries += 1
+            circuit.pending_business_recovery_op = ""
+            circuit.last_blocked_operation = ""
 
         circuit.consecutive_failures = 0
         if not is_404:
@@ -1300,17 +1569,34 @@ class SourceRateAndCircuitManager:
             circuit.timeout_count += 1
 
         if operation:
+            if circuit.op_degraded_in_flight.get(operation, 0) > 0:
+                circuit.op_degraded_in_flight[operation] = max(0, circuit.op_degraded_in_flight[operation] - 1)
             op_st = circuit.operation_stats.setdefault(
                 operation,
-                {"sent": 0, "ok": 0, "fail": 0, "http_429": 0, "timeout": 0, "token_wait_ms_sum": 0, "latency_ms_sum": 0},
+                {
+                    "sent": 0,
+                    "ok": 0,
+                    "valid_ok": 0,
+                    "http_404": 0,
+                    "fail": 0,
+                    "http_429": 0,
+                    "timeout": 0,
+                    "token_wait_ms_sum": 0,
+                    "latency_ms_sum": 0,
+                },
             )
             op_st["fail"] += 1
             if latency_ms is not None:
                 op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
             if status_code == 429:
                 op_st["http_429"] += 1
+            if status_code in (403, 418):
+                op_st["http_403_418"] = int(op_st.get("http_403_418") or 0) + 1
             if is_timeout:
                 op_st["timeout"] += 1
+            low_reason = f"{safe_err} {error_class}".lower()
+            if "semantic" in low_reason or "语义" in low_reason or "invalid_payload" in low_reason or "mismatch" in low_reason:
+                op_st["semantic_fail"] = int(op_st.get("semantic_fail") or 0) + 1
             self._record_op_timeout_sample(circuit, operation, is_timeout=is_timeout)
 
         eff_op_retry_after = retry_after_at
@@ -1457,6 +1743,8 @@ class SourceRateAndCircuitManager:
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
+            if operation:
+                circuit.last_blocked_operation = operation
             if is_risk_block or status_code in (403, 418):
                 circuit.last_trip_was_risk = True
                 circuit.recovered_from_403_at_epoch = 0.0
@@ -1500,6 +1788,11 @@ class SourceRateAndCircuitManager:
         circuit.op_400_distinct_targets.clear()
         circuit.optional_budget_events.clear()
         circuit.aged_optional_events.clear()
+        circuit.optional_reservations.clear()
+        circuit.op_timeout_degraded.clear()
+        circuit.op_timeout_clean_windows.clear()
+        circuit.op_timeout_last_clean_window_idx.clear()
+        circuit.op_degraded_in_flight.clear()
         circuit.op_consecutive_429.clear()
         circuit.op_retry_after_sources.clear()
         circuit.op_next_allowed_monotonic.clear()
@@ -1586,6 +1879,10 @@ class SourceRateAndCircuitManager:
                 "op_429_5m": op_429_5m,
                 "op_cooldown_seconds_sum": dict(circuit.op_cooldown_seconds_sum),
                 "op_timeout_degraded": op_timeout_deg,
+                "manual_optional_override_count": circuit.manual_optional_override_count,
+                "connectivity_recoveries": circuit.connectivity_recoveries,
+                "business_recoveries": circuit.business_recoveries,
+                "pending_business_recovery_op": circuit.pending_business_recovery_op,
                 "last_risk_error": circuit.last_risk_error,
                 "last_risk_at": circuit.last_risk_at,
                 "channel_stats": dict(circuit.channel_stats),

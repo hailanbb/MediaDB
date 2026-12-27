@@ -34,52 +34,72 @@ def compute_bangumi_subject_version_sig(subject: dict[str, Any] | None) -> str:
     return hashlib.sha256(json.dumps(core, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:20]
 
 
+def _normalize_episode_sort_key(raw_sort: Any) -> str:
+    s = str(raw_sort).strip()
+    if not s:
+        return ""
+    try:
+        val = float(s)
+        if val.is_integer():
+            return str(int(val))
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError):
+        return s
+
+
 def validate_bangumi_episodes_integrity(
     pages_map: dict[int, list[dict[str, Any]]],
     *,
     total: int,
     limit: int,
+    fetched_cap: int | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
     """
-    v1.2.13 T6：发布前严格校验总数、页边界与跨页重复集号/集 ID：
+    v1.2.13 T6 + v1.2.14 P0-3：按真实 total、页边界、ID、正片类型与规范化序号严格校验分集完整性：
     - 总数为 0 时允许空集表；
-    - 非最后页长度必须严格等于 limit，最后页长度必须等于余数，总条数必须等于 total；
-    - 跨页出现重复 episode id 或同 type 下重复正片 sort/ep 集号时拒绝发布。
+    - 区分特典（type != 0）与正片（type == 0）及合法小数集（如 1 vs 1.5）；
+    - 正片同序号即使拥有不同 episode ID 也判定冲突（严禁仅在 ep_id is None 时才拦截）；
+    - 真实 total 超过拉取上限 fetched_cap（如 2501 > 2500）时校验已拉取页并返回 truncated_exceeds_cap（绝不伪标完整）。
     """
     if total <= 0:
         return True, "empty_total", []
     eff_limit = max(1, int(limit))
-    expected_pages = (int(total) + eff_limit - 1) // eff_limit
+    target_total = min(int(total), int(fetched_cap)) if (fetched_cap is not None and int(fetched_cap) > 0) else int(total)
+    is_truncated = int(total) > target_total
+    expected_pages = (int(target_total) + eff_limit - 1) // eff_limit
     assembled: list[dict[str, Any]] = []
     seen_ep_ids: set[int] = set()
-    seen_type_sort: set[tuple[int, str]] = set()
+    seen_regular_sort: set[str] = set()
 
     for p_idx in range(expected_pages):
         chunk = pages_map.get(p_idx)
         if not isinstance(chunk, list):
             return False, f"missing_page_{p_idx}", []
-        expected_len = eff_limit if p_idx < (expected_pages - 1) else (int(total) - p_idx * eff_limit)
+        expected_len = eff_limit if p_idx < (expected_pages - 1) else (int(target_total) - p_idx * eff_limit)
         if len(chunk) != expected_len:
             return False, f"page_boundary_mismatch_p{p_idx}:{len(chunk)}!={expected_len}", []
         for ep in chunk:
             if not isinstance(ep, dict):
                 return False, f"invalid_episode_item_p{p_idx}", []
             ep_id = ep.get("id")
-            if isinstance(ep_id, int) and ep_id > 0:
+            if isinstance(ep_id, int) and not isinstance(ep_id, bool) and ep_id > 0:
                 if ep_id in seen_ep_ids:
                     return False, f"duplicate_episode_id:{ep_id}", []
                 seen_ep_ids.add(ep_id)
             ep_type = int(ep.get("type", 0) or 0)
             sort_v = ep.get("sort") if ep.get("sort") is not None else ep.get("ep")
-            if ep_type == 0 and sort_v is not None and str(sort_v).strip() != "":
-                ts_key = (ep_type, str(sort_v).strip())
-                if ts_key in seen_type_sort and ep_id is None:
-                    return False, f"duplicate_episode_sort:{ts_key[1]}", []
-                seen_type_sort.add(ts_key)
+            if ep_type == 0 and sort_v is not None:
+                norm_sort = _normalize_episode_sort_key(sort_v)
+                if norm_sort:
+                    if norm_sort in seen_regular_sort:
+                        return False, f"duplicate_episode_sort:{norm_sort}", []
+                    seen_regular_sort.add(norm_sort)
             assembled.append(ep)
 
-    if len(assembled) != int(total):
-        return False, f"total_count_mismatch:{len(assembled)}!={total}", []
+    if len(assembled) != int(target_total):
+        return False, f"total_count_mismatch:{len(assembled)}!={target_total}", []
+    if is_truncated:
+        return False, f"truncated_exceeds_cap:{target_total}/{int(total)}", assembled
     return True, "ok", assembled
 
 DURATION_MIN_RE = re.compile(r"(\d+)\s*(?:m|min|分钟|分)", re.IGNORECASE)
@@ -302,12 +322,38 @@ class BangumiClient(BaseSourceClient):
                 break
 
         eff_total = int(known_total or 0)
-        capped_total = min(eff_total, max_pages * eff_limit)
+        max_cap = max_pages * eff_limit
         ok_valid, valid_reason, assembled_eps = validate_bangumi_episodes_integrity(
             pages_map,
-            total=capped_total,
+            total=eff_total,
             limit=eff_limit,
+            fetched_cap=max_cap,
         )
+        if valid_reason.startswith("truncated_exceeds_cap:"):
+            # v1.2.14 P0-3：超过单轮上限（如 2501 > 2500）保留已验证分片但严格标为 truncated_pending / complete=False，绝不伪装完整
+            _save_partial_verified_cache()
+            elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
+            self.last_episodes_pagination_meta = {
+                "subject_id": sid_str,
+                "version_sig": subject_version_sig,
+                "complete": False,
+                "truncated_pending": True,
+                "used_prior_complete": False,
+                "real_total": eff_total,
+                "fetched_count": len(assembled_eps),
+                "reason": valid_reason,
+                "pages_total": (eff_total + eff_limit - 1) // eff_limit,
+                "pages_reused": pages_reused,
+                "pages_fetched": pages_fetched,
+                "verified_pages": sorted(pages_map.keys()),
+                "version_reset_happened": version_reset_happened,
+                "page_timings_ms": page_timings_ms,
+                "elapsed_ms": elapsed_total,
+            }
+            if isinstance(prior_complete_episodes, list) and len(prior_complete_episodes) >= eff_total:
+                self.last_episodes_pagination_meta["used_prior_complete"] = True
+                return copy.deepcopy(prior_complete_episodes)
+            return assembled_eps
         if not ok_valid:
             _BGM_VERIFIED_EPISODE_PAGES.pop(cache_key, None)
             dup_exc = SourceFetchError(
@@ -318,16 +364,19 @@ class BangumiClient(BaseSourceClient):
             )
             return _fallback_or_raise(dup_exc, interrupted_page=p_idx, reason_code=valid_reason)
 
-        # 全部分页均已验证并成功组装：更新完整缓存与分页统计
-        if capped_total > 0:
+        # 全部分页均已按真实 total 验证通过并完整组装
+        if eff_total > 0:
             _save_partial_verified_cache()
         elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
-        expected_p_out = ((capped_total + eff_limit - 1) // eff_limit) if capped_total > 0 else 0
+        expected_p_out = ((eff_total + eff_limit - 1) // eff_limit) if eff_total > 0 else 0
         self.last_episodes_pagination_meta = {
             "subject_id": sid_str,
             "version_sig": subject_version_sig,
             "complete": True,
+            "truncated_pending": False,
             "used_prior_complete": False,
+            "real_total": eff_total,
+            "fetched_count": len(assembled_eps),
             "reason": "ok",
             "pages_total": expected_p_out,
             "pages_reused": pages_reused,
@@ -340,6 +389,10 @@ class BangumiClient(BaseSourceClient):
         return assembled_eps
 
     async def fetch_characters(self, subject_id: int | str, *, task_deadline: float | None = None) -> list[dict[str, Any]]:
+        """
+        v1.2.14 P0-3：严格区分明确空列表（200 [] 或 404）与超时/5xx/结构损坏失败：
+        - 超时、网络错误、5xx 或非 list 载荷一律向上抛出异常，严禁转成空列表清空已有角色或误销账。
+        """
         try:
             data = await self.request_json(
                 "GET",
@@ -349,15 +402,27 @@ class BangumiClient(BaseSourceClient):
                 operation="bangumi_characters",
                 task_deadline=task_deadline,
             )
-            return list(data) if isinstance(data, list) else []
+            if not isinstance(data, list):
+                raise SourceFetchError(
+                    self.source_name,
+                    "Bangumi 角色接口返回非列表结构",
+                    operation="bangumi_characters",
+                    retryable=False,
+                    error_kind="invalid_payload",
+                )
+            return list(data)
         except CircuitOpenError:
             raise
         except SourceFetchError as exc:
-            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked or exc.error_kind == "task_budget_exceeded":
-                raise
-            return []
+            if exc.status_code == 404:
+                return []
+            raise
 
     async def fetch_persons(self, subject_id: int | str, *, task_deadline: float | None = None) -> list[dict[str, Any]]:
+        """
+        v1.2.14 P0-3：严格区分明确空列表（200 [] 或 404）与超时/5xx/结构损坏失败：
+        - 超时、网络错误、5xx 或非 list 载荷一律向上抛出异常，严禁转成空列表清空已有制作人员或误销账。
+        """
         try:
             data = await self.request_json(
                 "GET",
@@ -367,13 +432,21 @@ class BangumiClient(BaseSourceClient):
                 operation="bangumi_persons",
                 task_deadline=task_deadline,
             )
-            return list(data) if isinstance(data, list) else []
+            if not isinstance(data, list):
+                raise SourceFetchError(
+                    self.source_name,
+                    "Bangumi 制作人员接口返回非列表结构",
+                    operation="bangumi_persons",
+                    retryable=False,
+                    error_kind="invalid_payload",
+                )
+            return list(data)
         except CircuitOpenError:
             raise
         except SourceFetchError as exc:
-            if exc.status_code in (401, 403, 418, 429) or exc.is_blocked or exc.error_kind == "task_budget_exceeded":
-                raise
-            return []
+            if exc.status_code == 404:
+                return []
+            raise
 
     async def fetch_relations(self, subject_id: int | str) -> list[dict[str, Any]]:
         try:

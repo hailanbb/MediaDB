@@ -163,6 +163,14 @@ def validate_mediaflow_mapping_item(
     if raw_status in ("miss", "stale", "conflict", "unavailable"):
         return {"status": raw_status, "accepted": False, "reason": f"remote_{raw_status}"}
 
+    # P2-3：冲突线索（source_total_conflict / is_conflict_clue / disputed）严禁当作绑定真值放行
+    if (
+        item.get("is_conflict_clue") is True
+        or bool(item.get("source_total_conflict"))
+        or str(item.get("conflict_status") or "").strip().lower() in ("conflict", "disputed")
+    ):
+        return {"status": "conflict", "accepted": False, "reason": "conflict_clue_rejected", "is_mismatch": True}
+
     # 1. 循环转载拦截（lineage 含 mediadb 一律拒绝）
     lineage = item.get("lineage") or []
     lineage_vals = [str(x).strip().lower() for x in lineage] if isinstance(lineage, (list, tuple, set)) else [str(lineage).strip().lower()]
@@ -368,9 +376,30 @@ async def lookup_mediaflow_douban_binding(
         async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code == 404:
-            # v1.2.12 H8：404 视为目标未命中 miss，不再触发 300 秒全局降级（接口探测单独识别）
-            _MAPPING_STATS["miss_count"] += 1
-            return {"used": False, "mode": mode, "status": "miss", "reason": "http_404_miss"}
+            # v1.2.14 P2-3：区分已实现接口的目标未命中（TARGET_NOT_FOUND / status=miss / items=[]）与路由未实现 404（如 FastAPI {"detail": "Not Found"}）
+            err_body: Any = None
+            try:
+                err_body = resp.json()
+            except Exception:
+                err_body = None
+            err_code = ""
+            if isinstance(err_body, dict):
+                err_node = err_body.get("error")
+                if isinstance(err_node, dict):
+                    err_code = str(err_node.get("code") or "").strip().upper()
+            is_target_miss_404 = isinstance(err_body, dict) and (
+                err_code in ("TARGET_NOT_FOUND", "ITEM_NOT_FOUND", "CACHE_MISS")
+                or str(err_body.get("status") or "").strip().lower() == "miss"
+                or isinstance(err_body.get("items"), list)
+                or (isinstance(err_body.get("data"), dict) and isinstance(err_body["data"].get("items"), list))
+            )
+            if is_target_miss_404:
+                _MAPPING_STATS["miss_count"] += 1
+                return {"used": False, "mode": mode, "status": "miss", "reason": "http_404_miss"}
+            _MAPPING_STATS["unavailable_count"] += 1
+            _MAPPING_STATS["last_error"] = "HTTP 404 (route_not_implemented)"
+            _MAPPING_STATS["degraded_until_epoch"] = time.time() + 120.0
+            return {"used": False, "mode": mode, "status": "unavailable", "reason": "route_not_implemented"}
         if resp.status_code >= 400:
             _MAPPING_STATS["unavailable_count"] += 1
             _MAPPING_STATS["last_error"] = f"HTTP {resp.status_code}"
@@ -384,8 +413,8 @@ async def lookup_mediaflow_douban_binding(
         _MAPPING_STATS["degraded_until_epoch"] = time.time() + 120.0
         return {"used": False, "mode": mode, "status": "unavailable", "reason": "network_or_timeout"}
 
-    # 兼容标准开放 API 包裹 {data: {items: [...]}} 及旧版顶层 items / 数组，并按请求键精准匹配
-    items: Any = []
+    # 兼容标准开放 API 包裹 {data: {items: [...]}} 及旧版顶层 items / 数组，并按请求键精准匹配与多候选唯一性校验
+    items: Any = None
     if isinstance(body, dict):
         data_node = body.get("data")
         if isinstance(data_node, dict) and isinstance(data_node.get("items"), list):
@@ -394,11 +423,20 @@ async def lookup_mediaflow_douban_binding(
             items = body.get("items")
     elif isinstance(body, list):
         items = body
-    if not isinstance(items, list) or not items:
+    if items is None:
+        _MAPPING_STATS["unavailable_count"] += 1
+        _MAPPING_STATS["last_error"] = "invalid_response_contract"
+        _MAPPING_STATS["degraded_until_epoch"] = time.time() + 120.0
+        return {"used": False, "mode": mode, "status": "unavailable", "reason": "invalid_response_contract"}
+    if not items:
         _MAPPING_STATS["miss_count"] += 1
         return {"used": False, "mode": mode, "status": "miss"}
 
-    matched_item = None
+    exp_mt_norm = str(media_type).strip().lower()
+    exp_tid_int = int(tmdb_id)
+    exp_sn_int = int(season_number)
+    target_matched_items: list[dict[str, Any]] = []
+    season_compatible_items: list[dict[str, Any]] = []
     for cand in items:
         if not isinstance(cand, dict):
             continue
@@ -407,11 +445,47 @@ async def lookup_mediaflow_douban_binding(
             c_tid = int(cand.get("tmdb_id"))
         except (TypeError, ValueError):
             continue
-        if c_mt == str(media_type).strip().lower() and c_tid == int(tmdb_id):
-            matched_item = cand
-            break
-    if matched_item is None:
-        matched_item = items[0]
+        if c_mt != exp_mt_norm or c_tid != exp_tid_int:
+            continue
+        target_matched_items.append(cand)
+        try:
+            c_sn = int(cand.get("season_number", -1)) if cand.get("season_number", -1) is not None else -1
+        except (TypeError, ValueError):
+            continue
+        sn_compat = (
+            (c_sn in (-1, 0))
+            if exp_mt_norm == "movie"
+            else (
+                (c_sn == 0)
+                if exp_sn_int == 0
+                else ((c_sn == exp_sn_int) if exp_sn_int >= 2 else (c_sn in (-1, 1)))
+            )
+        )
+        if sn_compat:
+            season_compatible_items.append(cand)
+
+    if not target_matched_items:
+        _MAPPING_STATS["miss_count"] += 1
+        return {"used": False, "mode": mode, "status": "miss", "reason": "target_not_in_items"}
+
+    distinct_hit_douban_ids = {
+        str(c.get("douban_id") or "").strip()
+        for c in (season_compatible_items or target_matched_items)
+        if str(c.get("douban_id") or "").strip().isdigit()
+    }
+    if len(season_compatible_items) >= 2 or len(distinct_hit_douban_ids) >= 2:
+        _MAPPING_STATS["conflict_count"] += 1
+        _MAPPING_STATS["rejected_mismatch_count"] += 1
+        return {
+            "used": False,
+            "mode": mode,
+            "status": "conflict",
+            "accepted": False,
+            "reason": "multiple_candidates_rejected",
+            "is_mismatch": True,
+        }
+
+    matched_item = season_compatible_items[0] if season_compatible_items else target_matched_items[0]
 
     validated = validate_mediaflow_mapping_item(
         matched_item,

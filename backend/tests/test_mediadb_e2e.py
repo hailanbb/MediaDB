@@ -325,9 +325,24 @@ async def test_full_mediadb_pipeline(client: httpx.AsyncClient, monkeypatch: pyt
     assert s_json["skipped_no_id_count"] == 1
     assert s_json["extraction_stats"]["via_path_regex"] == 1
 
-    # 验证定时调度器自动差量同步 Emby 新增作品
+    # 验证定时调度器自动差量同步 Emby 新增作品（P0-5 要求 TMDB 已配置且 Worker 队列处于在线运行态才允许自动放行）
+    cur_src_settings = (await client.get("/api/admin/settings", headers=admin_headers)).json()
+    tmdb_src_cfg = ((cur_src_settings.get("sources_config") or {}).get("sources") or {}).get("tmdb") or {}
+    tmdb_src_cfg["enabled"] = True
+    tmdb_src_cfg["api_key"] = "e2e_tmdb_test_key_2026"
+    save_tmdb = await client.patch(
+        "/api/admin/settings/sources/tmdb",
+        headers=admin_headers,
+        json={"source_config": tmdb_src_cfg},
+    )
+    assert save_tmdb.status_code == 200
+
     patrol_scheduler._last_emby_sync_at = None
-    sched_res = await patrol_scheduler.run_once(include_trending=False, include_emby=True)
+    task_queue._running = True
+    try:
+        sched_res = await patrol_scheduler.run_once(include_trending=False, include_emby=True)
+    finally:
+        task_queue._running = False
     assert sched_res["emby_sync"]["ok"] is True
     assert sched_res["emby_sync"]["enqueued"] == 2
 

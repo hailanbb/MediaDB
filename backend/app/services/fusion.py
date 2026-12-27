@@ -352,14 +352,28 @@ async def upsert_source_snapshot(
     existing.last_checked_at = now
     prev_raw = existing.raw_payload if isinstance(existing.raw_payload, dict) else {}
     new_raw = raw_payload if isinstance(raw_payload, dict) else {}
-    sub_meta_changed = (
-        prev_raw.get("_subresource_gaps") != new_raw.get("_subresource_gaps")
+    ext_str = str(external_id or existing.external_id)
+    verif_meta_changed = (
+        existing.external_id != ext_str
+        or prev_raw.get("_subresource_gaps") != new_raw.get("_subresource_gaps")
         or prev_raw.get("_subresource_status") != new_raw.get("_subresource_status")
+        or prev_raw.get("_subresource_last_success_at") != new_raw.get("_subresource_last_success_at")
+        or prev_raw.get("_subresource_attempted_at") != new_raw.get("_subresource_attempted_at")
+        or prev_raw.get("_subresource_negative_until") != new_raw.get("_subresource_negative_until")
+        or prev_raw.get("_subresource_fetched_at") != new_raw.get("_subresource_fetched_at")
+        or prev_raw.get("episodes_complete") != new_raw.get("episodes_complete")
+        or prev_raw.get("episodes_truncated") != new_raw.get("episodes_truncated")
+        or prev_raw.get("last_complete_baseline") != new_raw.get("last_complete_baseline")
     )
-    if existing.payload_sha256 == sha and not sub_meta_changed:
+    if existing.payload_sha256 == sha:
+        # v1.2.14 P0-2：合法同值成功响应刷新验证时间与快照内部验证元数据，但不触发无意义的作品业务版本变更
+        existing.fetched_at = now
+        if verif_meta_changed:
+            existing.external_id = ext_str
+            existing.raw_payload = raw_payload
         return False
 
-    existing.external_id = str(external_id or existing.external_id)
+    existing.external_id = ext_str
     existing.payload_sha256 = sha
     existing.normalized_data = normalized_data
     existing.raw_payload = raw_payload

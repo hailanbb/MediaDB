@@ -237,40 +237,105 @@ async def _acquire_target_xact_lock(session: AsyncSession, media_type: str, tmdb
         )
 
 
-def _extract_scope_targets(scope: dict[str, Any]) -> list[tuple[str, str, int]]:
+def _extract_scope_target_entries(scope: dict[str, Any]) -> tuple[bool, list[tuple[str, str, int, tuple[str, ...], bool]]]:
+    """
+    解析 targets 元组列表（v1.2.14 P0-1）：
+    - 严禁把布尔值、非法字符串或 < -1 的季号静默扩成 -1 通配；发现非法项标记 has_invalid=True；
+    - 保留可选字段列表 fields 与 partial_fields，确保仅验证部分字段（如角色超时仅取人物）绝不误覆盖整项子资源。
+    """
+    if "targets" not in scope:
+        return False, []
     raw_targets = scope.get("targets")
     if not isinstance(raw_targets, list):
-        return []
-    seen: set[tuple[str, str, int]] = set()
+        return True, []
+    has_invalid = False
+    by_key: dict[tuple[str, str, int], tuple[set[str], bool]] = {}
     for item in raw_targets:
         if not isinstance(item, dict):
+            has_invalid = True
             continue
         src = str(item.get("source") or "").strip().lower()
         if not src:
+            has_invalid = True
             continue
-        rk = str(item.get("resource_kind") or "work_meta").strip().lower()
-        sn_raw = item.get("season_number", -1)
-        sn = int(sn_raw) if isinstance(sn_raw, int) and not isinstance(sn_raw, bool) else -1
-        seen.add((src, rk, sn))
-    return sorted(seen)
+        rk = str(item.get("resource_kind") or "").strip().lower()
+        if not rk:
+            has_invalid = True
+            continue
+        if "season_number" in item:
+            sn_raw = item.get("season_number")
+            if isinstance(sn_raw, bool) or not isinstance(sn_raw, int) or int(sn_raw) < -1:
+                has_invalid = True
+                continue
+            sn = int(sn_raw)
+        else:
+            sn = -1
+        raw_fields = item.get("fields")
+        fields_set: set[str] = set()
+        if raw_fields is not None:
+            if not isinstance(raw_fields, (list, tuple, set)):
+                has_invalid = True
+                continue
+            fields_set = {str(f).strip().lower() for f in raw_fields if str(f).strip()}
+        is_partial = bool(item.get("partial_fields", False))
+        k = (src, rk, sn)
+        if k not in by_key:
+            by_key[k] = (set(fields_set), is_partial)
+        else:
+            prev_f, prev_p = by_key[k]
+            if not prev_f and not prev_p:
+                pass
+            elif not fields_set and not is_partial:
+                by_key[k] = (set(), False)
+            else:
+                by_key[k] = (prev_f | fields_set, prev_p and is_partial)
+    out = [
+        (src, rk, sn, tuple(sorted(fset)), is_p)
+        for (src, rk, sn), (fset, is_p) in sorted(by_key.items())
+    ]
+    return has_invalid, out
 
 
-def _target_tuple_covers(exec_t: tuple[str, str, int], cand_t: tuple[str, str, int]) -> bool:
-    e_src, e_rk, e_sn = exec_t
-    c_src, c_rk, c_sn = cand_t
+def _extract_scope_targets(scope: dict[str, Any]) -> list[tuple[str, str, int]]:
+    _inv, entries = _extract_scope_target_entries(scope)
+    return [(src, rk, sn) for src, rk, sn, _f, _p in entries]
+
+
+def _target_entry_covers(
+    exec_t: tuple[str, str, int, tuple[str, ...], bool],
+    cand_t: tuple[str, str, int, tuple[str, ...], bool],
+) -> bool:
+    """
+    严格元组覆盖判定（v1.2.14 P0-1）：
+    - -1 仅代表作品级，S00(0)、S01(1)、S02(2) 各自独立，绝不用 -1 通配单季；
+    - work_meta 仅覆盖 work_meta，绝不跨种类覆盖 subresources / season / mapping / episode_dispute；
+    - full_source 仅在整源全部必需项均逐项有真实验证证据时显式产出；
+    - 子资源部分字段验证（partial_fields=True 或指定有限 fields）不能覆盖完整子资源或未验证字段。
+    """
+    e_src, e_rk, e_sn, e_fields, e_partial = exec_t
+    c_src, c_rk, c_sn, c_fields, _c_partial = cand_t
     if e_src != c_src:
         return False
-    if e_rk not in ("", "all", "work_meta") and e_rk != c_rk:
+    if e_rk == "full_source" and e_sn == -1 and not e_partial:
+        return True
+    if e_sn != c_sn:
         return False
-    if e_rk == "work_meta" and c_rk == "season" and e_sn != -1 and e_sn != c_sn:
+    if e_rk != c_rk:
         return False
-    if e_sn != -1 and e_sn != c_sn:
-        return False
+    if e_partial or e_fields:
+        if not c_fields:
+            return False
+        if not set(c_fields).issubset(set(e_fields)):
+            return False
     return True
 
 
+def _target_tuple_covers(exec_t: tuple[str, str, int], cand_t: tuple[str, str, int]) -> bool:
+    return _target_entry_covers((*exec_t, (), False), (*cand_t, (), False))
+
+
 def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
-    """规范化持久化任务范围：支持 (source, resource_kind, season_number) 精准组合，杜绝来源与季笛卡尔积误放大"""
+    """规范化持久化任务范围：支持 (source, resource_kind, season_number, fields) 精准组合与轻量保鲜标记保真"""
     if not isinstance(scope, dict) or not scope:
         return {"mode": "full"}
     mode = str(scope.get("mode") or "full").strip().lower()
@@ -282,21 +347,30 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
             out["plan_origin"] = str(scope["plan_origin"])[:24]
         if scope.get("policy_version"):
             out["policy_version"] = str(scope["policy_version"])[:16]
+        if scope.get("source_origin"):
+            out["source_origin"] = str(scope["source_origin"])[:32]
+        if "sampled_in" in scope and isinstance(scope.get("sampled_in"), bool):
+            out["sampled_in"] = bool(scope["sampled_in"])
+        # v1.2.14 P0-4：保留轻量保鲜保底标记，防止单条规范化即丢失
+        if scope.get("freshness_floor") is True:
+            out["freshness_floor"] = True
+        if scope.get("verify_changed_only") is True:
+            out["verify_changed_only"] = True
         return out
-    targets = _extract_scope_targets(scope)
+    _inv_t, target_entries = _extract_scope_target_entries(scope)
     sources = sorted(
-        {str(s).strip().lower() for s in (scope.get("sources") or []) if str(s).strip()}
-        | {t[0] for t in targets}
+        {str(s).strip().lower() for s in (scope.get("sources") or []) if isinstance(s, str) and str(s).strip()}
+        | {t[0] for t in target_entries}
     )
     if not sources:
         return {"mode": "full"}
     seasons = sorted(
-        {int(sn) for sn in (scope.get("seasons") or []) if isinstance(sn, int) and not isinstance(sn, bool)}
-        | {t[2] for t in targets if t[2] >= 0}
+        {int(sn) for sn in (scope.get("seasons") or []) if isinstance(sn, int) and not isinstance(sn, bool) and int(sn) >= 0}
+        | {t[2] for t in target_entries if t[2] >= 0}
     )
     rkinds = sorted(
-        {str(r).strip().lower() for r in (scope.get("resource_kinds") or []) if str(r).strip()}
-        | {t[1] for t in targets if t[1]}
+        {str(r).strip().lower() for r in (scope.get("resource_kinds") or []) if isinstance(r, str) and str(r).strip()}
+        | {t[1] for t in target_entries if t[1]}
     )
     out_t: dict[str, Any] = {
         "mode": "targeted",
@@ -304,11 +378,16 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         "seasons": seasons,
         "resource_kinds": rkinds,
     }
-    if targets:
-        out_t["targets"] = [
-            {"source": s, "resource_kind": rk, "season_number": sn}
-            for s, rk, sn in targets
-        ]
+    if target_entries:
+        serial_targets: list[dict[str, Any]] = []
+        for s, rk, sn, flds, is_p in target_entries:
+            td: dict[str, Any] = {"source": s, "resource_kind": rk, "season_number": sn}
+            if flds:
+                td["fields"] = list(flds)
+            if is_p:
+                td["partial_fields"] = True
+            serial_targets.append(td)
+        out_t["targets"] = serial_targets
     if scope.get("trigger"):
         out_t["trigger"] = str(scope["trigger"])[:32]
     if scope.get("plan_origin"):
@@ -319,41 +398,115 @@ def normalize_target_scope(scope: dict[str, Any] | None) -> dict[str, Any]:
         out_t["source_origin"] = str(scope["source_origin"])[:32]
     if "sampled_in" in scope and isinstance(scope.get("sampled_in"), bool):
         out_t["sampled_in"] = bool(scope["sampled_in"])
+    if scope.get("freshness_floor") is True:
+        out_t["freshness_floor"] = True
+    if scope.get("verify_changed_only") is True:
+        out_t["verify_changed_only"] = True
     return out_t
 
 
+def _has_malformed_scope_fields(raw_scope: dict[str, Any] | None) -> bool:
+    if not isinstance(raw_scope, dict):
+        return False
+    if "seasons" in raw_scope and raw_scope["seasons"] is not None:
+        if not isinstance(raw_scope["seasons"], list):
+            return True
+        for sn in raw_scope["seasons"]:
+            if isinstance(sn, bool) or not isinstance(sn, int) or int(sn) < 0:
+                return True
+    if "seasons_by_source" in raw_scope and raw_scope["seasons_by_source"] is not None:
+        sbs = raw_scope["seasons_by_source"]
+        if not isinstance(sbs, dict):
+            return True
+        for src_k, s_list in sbs.items():
+            if not isinstance(src_k, str) or not src_k.strip() or not isinstance(s_list, list):
+                return True
+            for sn in s_list:
+                if isinstance(sn, bool) or not isinstance(sn, int) or int(sn) < -1:
+                    return True
+    if "sources" in raw_scope and raw_scope["sources"] is not None:
+        if not isinstance(raw_scope["sources"], list):
+            return True
+        for s in raw_scope["sources"]:
+            if not isinstance(s, str) or not s.strip():
+                return True
+    inv_t, _ = _extract_scope_target_entries(raw_scope)
+    return inv_t
+
+
 def scope_covers(executed_scope: dict[str, Any] | None, candidate_scope: dict[str, Any] | None) -> bool:
-    """判定已执行范围 executed_scope 是否完全覆盖候选范围 candidate_scope（v1.2.12 H6：绝不拆散来源与季的组合）"""
+    """
+    判定已验证范围 executed_scope 是否完全覆盖候选范围 candidate_scope（v1.2.12 H6 + v1.2.14 P0-1/P0-4）：
+    - 作品级 (-1)、S00、S01、S02 严格独立，work_meta 绝不覆盖 subresources/S2；
+    - 布尔或非法季号、非法 targets 字段一律拒绝覆盖，绝不扩成通配；
+    - 轻量保鲜 verify_changed_only 绝不覆盖常规全量或强刷候选。
+    """
     if not isinstance(executed_scope, dict) or not executed_scope:
         return False
+    if _has_malformed_scope_fields(executed_scope) or _has_malformed_scope_fields(candidate_scope):
+        return False
     exec_mode_raw = str(executed_scope.get("mode") or "full").strip().lower()
+    if exec_mode_raw not in ("full", "targeted"):
+        return False
     if exec_mode_raw == "targeted":
         if not executed_scope.get("sources") and not executed_scope.get("targets"):
             return False
+    if isinstance(candidate_scope, dict) and candidate_scope:
+        cand_mode_raw = str(candidate_scope.get("mode") or "full").strip().lower()
+        if cand_mode_raw not in ("full", "targeted"):
+            return False
     exec_s = normalize_target_scope(executed_scope)
     cand_s = normalize_target_scope(candidate_scope)
+    if exec_s.get("verify_changed_only") is True and cand_s.get("verify_changed_only") is not True:
+        return False
     if exec_s["mode"] == "full":
         return True
     if cand_s["mode"] == "full":
         return False
-    exec_targets = _extract_scope_targets(exec_s)
-    cand_targets = _extract_scope_targets(cand_s)
-    if exec_targets and cand_targets:
-        return all(any(_target_tuple_covers(et, ct) for et in exec_targets) for ct in cand_targets)
-    if exec_targets and not cand_targets:
-        # 候选为无 targets 的定向范围：按候选 (source, rk, season) 组合逐一校验，绝不放过跨季/跨源漏覆盖
+    _, exec_entries = _extract_scope_target_entries(exec_s)
+    _, cand_entries = _extract_scope_target_entries(cand_s)
+    if exec_entries and cand_entries:
+        return all(any(_target_entry_covers(et, ct) for et in exec_entries) for ct in cand_entries)
+    if exec_entries and not cand_entries:
         cand_srcs = set(cand_s.get("sources") or [])
         cand_seasons = set(cand_s.get("seasons") or [])
         cand_rk = set(cand_s.get("resource_kinds") or [])
         if not cand_srcs:
             return False
-        rk_list = sorted(cand_rk) if cand_rk else ["all"]
-        sn_list = sorted(cand_seasons) if cand_seasons else [-1]
+        if not cand_rk and not cand_seasons:
+            # 候选要求该源全部范围：仅 full_source 元组可覆盖，单条 work_meta/-1 不得覆盖整源
+            return all(
+                any(_target_entry_covers(et, (cs, "full_source", -1, (), False)) for et in exec_entries)
+                for cs in cand_srcs
+            )
+        if not cand_rk:
+            return all(
+                any(_target_entry_covers(et, (cs, "full_source", -1, (), False)) for et in exec_entries)
+                for cs in cand_srcs
+            )
+        sn_list = sorted(cand_seasons) if cand_seasons else ([-1] if cand_rk.issubset({"work_meta", "mapping", "accepted_pending"}) else [])
+        if not sn_list:
+            return all(
+                any(_target_entry_covers(et, (cs, "full_source", -1, (), False)) for et in exec_entries)
+                for cs in cand_srcs
+            )
         for cs in cand_srcs:
-            for crk in rk_list:
+            for crk in sorted(cand_rk):
                 for csn in sn_list:
-                    if not any(_target_tuple_covers(et, (cs, crk, csn)) for et in exec_targets):
+                    if not any(_target_entry_covers(et, (cs, crk, csn, (), False)) for et in exec_entries):
                         return False
+        return True
+    if not exec_entries and cand_entries:
+        exec_srcs = set(exec_s.get("sources") or [])
+        exec_seasons = set(exec_s.get("seasons") or [])
+        exec_rk = set(exec_s.get("resource_kinds") or [])
+        for c_src, c_rk, c_sn, _cf, _cp in cand_entries:
+            if c_src not in exec_srcs:
+                return False
+            if exec_rk and c_rk not in exec_rk:
+                return False
+            if exec_seasons and (c_sn < 0 or c_sn not in exec_seasons):
+                return False
         return True
 
     exec_srcs = set(exec_s.get("sources") or [])
@@ -399,19 +552,28 @@ def _merge_plan_origin(normed_scopes: list[dict[str, Any]], merged_trigger: str 
 
 
 def merge_claimed_scopes(scopes: list[dict[str, Any] | None]) -> dict[str, Any]:
-    """合并同一目标被同时领取的多条明细范围（P0-2：全集校验用户意图，全量巡检混入用户定向任务时也清空 patrol 触发源）"""
+    """合并同一目标被同时领取的多条明细范围（P0-2 + v1.2.14 P0-4：仅全集均为相容自动保鲜保底时才保留轻量标记）"""
     if not scopes:
         return {"mode": "full"}
     normed = [normalize_target_scope(s) for s in scopes]
-    # 关键修复（P0-2）：必须检查全部 scopes（而不仅仅是 mode==full 子集），避免全量巡检混入无 trigger 定向用户请求后保留 patrol_recheck
     trig = _merge_patrol_trigger(normed)
     merged_origin = _merge_plan_origin(normed, trig)
+    all_compatible_freshness_floor = (
+        trig == "patrol_freshness"
+        and merged_origin == "auto_patrol"
+        and all(s.get("verify_changed_only") is True for s in normed)
+    )
+    all_floor_flag = all_compatible_freshness_floor and all(s.get("freshness_floor") is True for s in normed)
     if any(s["mode"] == "full" for s in normed):
         out_full: dict[str, Any] = {"mode": "full"}
         if trig:
             out_full["trigger"] = trig
         if merged_origin:
             out_full["plan_origin"] = merged_origin
+        if all_floor_flag:
+            out_full["freshness_floor"] = True
+        if all_compatible_freshness_floor:
+            out_full["verify_changed_only"] = True
         return out_full
 
     all_have_targets = all(bool(_extract_scope_targets(s)) for s in normed)
@@ -1272,8 +1434,21 @@ async def _settle_items_tx(
                 extra_conds.append(IngestJobItem.attempt_count == 0)
 
             extra_rows = list((await session.scalars(select(IngestJobItem).where(*extra_conds))).all())
+            used_lightweight_reuse = bool((result_summary or {}).get("used_lightweight_reuse")) or bool(
+                (executed_scope or {}).get("verify_changed_only")
+            )
             for ep in extra_rows:
-                # 关键隔离（P0-2）：必须由实际验证覆盖范围（而非仅计划范围）覆盖候选范围；窄范围/部分成功绝不得误结算后到的全量或未覆盖用户任务
+                # 关键隔离（P0-1）：
+                # 1) 必须由实际验证覆盖范围覆盖候选范围；
+                # 2) 自动轻量复用（如免抓复用旧值/保鲜仅验变更）绝不能提前共享结算人工强刷或用户显式任务。
+                ep_scope = ep.target_scope if isinstance(ep.target_scope, dict) else {}
+                ep_origin = str(ep_scope.get("plan_origin") or "").strip().lower()
+                ep_is_manual = (
+                    ep_origin in ("force_full", "user_explicit")
+                    or (str(ep.source_origin or "") not in ("scheduler_patrol", "emby_auto") and ep_origin != "auto_patrol")
+                )
+                if used_lightweight_reuse and ep_is_manual:
+                    continue
                 if not scope_covers(effective_cover_scope, ep.target_scope):
                     continue
                 affected_jobs.add(int(ep.job_id))
@@ -1387,6 +1562,8 @@ async def process_ingest_target(
             executed_scope.get("mode") == "targeted"
             or executed_scope.get("trigger")
             or executed_scope.get("plan_origin")
+            or executed_scope.get("freshness_floor")
+            or executed_scope.get("verify_changed_only")
         ):
             call_kwargs["target_scope"] = executed_scope
         res = await enrich_fn(**call_kwargs)
@@ -1395,15 +1572,19 @@ async def process_ingest_target(
         enrichment_complete = bool(res.get("enrichment_complete", not errors and not failed_seasons))
         is_deferred_cooling = bool(res.get("deferred_cooling"))
         fetched_srcs = list(res.get("fetched_sources") or [])
-        verified_srcs = list(res.get("verified_sources") or fetched_srcs)
+        has_explicit_verified_srcs = "verified_sources" in res
+        has_explicit_verified_targets = "verified_targets" in res
+        verified_srcs = list(res.get("verified_sources") or []) if has_explicit_verified_srcs else list(fetched_srcs)
         raw_verified_targets = res.get("verified_targets")
+        full_scope_verified = bool(res.get("full_scope_verified", False))
+        used_lightweight_reuse = bool(res.get("used_lightweight_reuse", False))
         prot_deferred_srcs = {
             str(s).strip().lower() for s in (res.get("protection_deferred_sources") or []) if str(s).strip()
         }
 
-        # v1.2.12 H6（原 P0-2）：区分计划范围、实际验证覆盖范围与跳过范围；
-        # 1) 冷却延后或显式空验证（即使 data_available=True）一律禁止共享结算；
-        # 2) 部分成功或存在保护暂缓源时，严格使用实际验证元组 targets，绝不将来源和季拆散为笛卡尔积。
+        # v1.2.12 H6 + v1.2.14 P0-1：严格区分计划范围、实际验证覆盖范围与持有旧值/跳过范围
+        # 1) 冷却延后或显式空验证（即使 fetched_sources 非空或 data_available=True）一律禁止共享结算；
+        # 2) 若提供了精确 verified_targets，仅在 full_scope_verified=True 时才可升级为 full 覆盖，否则哪怕计划为 full 也只覆盖已验证元组。
         effective_verified_scope: dict[str, Any] | None = None
         allow_shared = True
         has_explicit_coverage_fields = any(
@@ -1414,30 +1595,51 @@ async def process_ingest_target(
             for vt in raw_verified_targets:
                 if isinstance(vt, dict) and vt.get("source"):
                     vt_s = str(vt["source"]).strip().lower()
-                    vt_rk = str(vt.get("resource_kind") or "work_meta").strip().lower()
-                    vt_sn_raw = vt.get("season_number", -1)
-                    vt_sn = int(vt_sn_raw) if isinstance(vt_sn_raw, int) and not isinstance(vt_sn_raw, bool) else -1
+                    vt_rk = str(vt.get("resource_kind") or "").strip().lower()
+                    if not vt_rk:
+                        continue
+                    if "season_number" in vt:
+                        vt_sn_raw = vt.get("season_number")
+                        if isinstance(vt_sn_raw, bool) or not isinstance(vt_sn_raw, int) or int(vt_sn_raw) < -1:
+                            continue
+                        vt_sn = int(vt_sn_raw)
+                    else:
+                        vt_sn = -1
                     if vt_s not in errors and vt_s not in prot_deferred_srcs and vt_sn not in (failed_seasons.get(vt_s) or []):
-                        parsed_verified_targets.append({"source": vt_s, "resource_kind": vt_rk, "season_number": vt_sn})
+                        vt_entry: dict[str, Any] = {"source": vt_s, "resource_kind": vt_rk, "season_number": vt_sn}
+                        if isinstance(vt.get("fields"), list) and vt["fields"]:
+                            vt_entry["fields"] = [str(f).strip().lower() for f in vt["fields"] if str(f).strip()]
+                        if vt.get("partial_fields") is True:
+                            vt_entry["partial_fields"] = True
+                        parsed_verified_targets.append(vt_entry)
 
-        if is_deferred_cooling:
+        explicit_empty_verification = (
+            (has_explicit_verified_targets and not parsed_verified_targets)
+            or (has_explicit_verified_srcs and not verified_srcs and not parsed_verified_targets)
+            or (has_explicit_coverage_fields and not verified_srcs and not fetched_srcs and not parsed_verified_targets)
+        )
+
+        if is_deferred_cooling or explicit_empty_verification:
             allow_shared = False
             effective_verified_scope = None
-        elif has_explicit_coverage_fields and not verified_srcs and not fetched_srcs and not parsed_verified_targets:
-            # 显式返回空抓取与空验证：即使 data_available=True 也不允许共享结算后到任务
-            allow_shared = False
-            effective_verified_scope = None
-        elif enrichment_complete and not prot_deferred_srcs:
-            if parsed_verified_targets and executed_scope.get("mode") == "targeted":
+        elif has_explicit_verified_targets:
+            if (
+                enrichment_complete
+                and not prot_deferred_srcs
+                and full_scope_verified
+                and executed_scope.get("mode") == "full"
+                and not executed_scope.get("verify_changed_only")
+            ):
+                effective_verified_scope = executed_scope
+            else:
                 effective_verified_scope = {
                     "mode": "targeted",
                     "sources": sorted({t["source"] for t in parsed_verified_targets}),
                     "targets": parsed_verified_targets,
                 }
-            else:
-                effective_verified_scope = executed_scope
+        elif enrichment_complete and not prot_deferred_srcs:
+            effective_verified_scope = executed_scope
         else:
-            # 部分成功或存在保护暂缓源：仅允许共享实际真实验证通过的精确 (source, resource_kind, season) 元组
             clean_verified = sorted(
                 {
                     str(s).strip().lower()
@@ -1448,13 +1650,7 @@ async def process_ingest_target(
                     and str(s).strip().lower() not in failed_seasons
                 }
             )
-            if parsed_verified_targets:
-                effective_verified_scope = {
-                    "mode": "targeted",
-                    "sources": sorted({t["source"] for t in parsed_verified_targets}),
-                    "targets": parsed_verified_targets,
-                }
-            elif clean_verified:
+            if clean_verified:
                 exec_targets_tuples = _extract_scope_targets(executed_scope)
                 if exec_targets_tuples:
                     filtered_targets = [
@@ -1488,6 +1684,8 @@ async def process_ingest_target(
             "sync_status": res.get("sync_status"),
             "data_version": res.get("data_version"),
             "enrichment_complete": enrichment_complete,
+            "full_scope_verified": full_scope_verified,
+            "used_lightweight_reuse": used_lightweight_reuse,
             "data_available": bool(res.get("data_available", True)),
             "planned_scope": executed_scope,
             "executed_scope": executed_scope,
@@ -2075,12 +2273,14 @@ async def recover_pending_ingest_items(
                         elif w_open_g or bool(w_obj.needs_recheck) or trig == "patrol_recheck":
                             if w_open_g:
                                 import hashlib
+                                from app.services.gaps import plan_work_gap_schedule
 
                                 w_ty_sig = hashlib.sha256(
                                     f"{w_obj.title or ''}|{w_obj.original_title or ''}|{w_obj.release_year or ''}".encode("utf-8")
                                 ).hexdigest()[:24]
-                                run_g, blk_g, blk_reasons = evaluate_work_gap_readiness(
+                                gap_plan = plan_work_gap_schedule(
                                     w_open_g,
+                                    tmdb_id=int(w_obj.tmdb_id),
                                     bound_work_sources=bound_w_by_wid.get(int(w_obj.id)) or set(),
                                     bound_season_sources=bound_s_by_wid.get(int(w_obj.id)) or set(),
                                     cooling_sources=rec_cooling_sources,
@@ -2089,17 +2289,21 @@ async def recover_pending_ingest_items(
                                     current_title_year_sig=w_ty_sig,
                                     now=now,
                                 )
-                                if not run_g and blk_g:
-                                    na_cands: list[datetime] = []
-                                    blk_srcs = {str(bg.source) for bg in blk_g if bg.source}
-                                    for bg in blk_g:
-                                        if bg.next_allowed_at is not None:
-                                            b_na = bg.next_allowed_at.replace(tzinfo=timezone.utc) if bg.next_allowed_at.tzinfo is None else bg.next_allowed_at.astimezone(timezone.utc)
-                                            if b_na > now:
-                                                na_cands.append(b_na)
-                                    cool_dt = compute_cooling_defer_until(int(w_obj.tmdb_id), blk_srcs or {"douban"}, now=now)
-                                    defer_dt = min(na_cands) if (na_cands and not (blk_srcs & rec_cooling_sources)) else max([cool_dt, *na_cands])
-                                    defer_reason = ",".join(sorted(blk_reasons.keys()))[:160] or "all_gaps_blocked"
+                                if not gap_plan["has_runnable"] and gap_plan["blocked_gaps"]:
+                                    defer_dt = gap_plan["earliest_next_at"]
+                                    defer_reason = ",".join(sorted((gap_plan["reasons"] or {}).keys()))[:160] or "all_gaps_blocked"
+                                    # 仅对因本轮源/操作冷却受阻的缺口补充自身保护允许时刻，绝不把 7 天映射退避写到其他独立缺口
+                                    prot_map = gap_plan["protection_caused_next_at"]
+                                    for bg in w_open_g:
+                                        bg_key = (str(bg.source), str(bg.resource_kind), int(bg.season_number))
+                                        p_dt = prot_map.get(bg_key)
+                                        if p_dt is not None:
+                                            prev_na = bg.next_allowed_at
+                                            if prev_na is not None and prev_na.tzinfo is None:
+                                                prev_na = prev_na.replace(tzinfo=timezone.utc)
+                                            if prev_na is None or prev_na < p_dt:
+                                                bg.next_allowed_at = p_dt
+                                                bg.updated_at = now
                         elif trig == "patrol_freshness" and w_obj.sync_status == "ready" and bool(rec_cooling_sources & {"tmdb", "douban"}):
                             defer_dt = compute_cooling_defer_until(int(w_obj.tmdb_id), rec_cooling_sources & {"tmdb", "douban"}, now=now)
                             defer_reason = "freshness_core_cooling"
