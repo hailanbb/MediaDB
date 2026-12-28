@@ -546,6 +546,11 @@ class PatrolScheduler:
             else:
                 self._recheck_oldest_overdue_seconds = 0
 
+            # v1.2.15 P1-A：每轮巡检幂等确保北京时间当日独立期初待复核基线已记录（零倒推）
+            from app.services.gaps import ensure_daily_opening_baseline
+
+            await ensure_daily_opening_baseline(session, now=now)
+
             # 4. 冷却感知 + 关键操作冷却批量同步 + 统一抽样与单季绑定 + 有界续扫 + 跨进程持久化派发
             tmdb_budget_exhausted = "tmdb" in exhausted_sources
             all_sources_exhausted = bool(exhausted_sources) and len(exhausted_sources) >= len(ALLOWED_SOURCES)
@@ -950,9 +955,10 @@ class PatrolScheduler:
                     self._recheck_scan_cursor = (None, 0)
 
                 lane_stats["recheck"]["candidates"] = len(eligible_recheck)
-                lane_stats["recheck"]["runnable_unassigned"] = len(eligible_recheck)
+                lane_stats["recheck"]["pre_dispatch_candidates"] = len(eligible_recheck)
                 lane_stats["recheck"]["scanned_unassigned"] = len(seen_recheck_keys)
                 lane_stats["recheck"]["scan_exhaustive"] = bool(reached_tail_end and start_cursor_nc is None)
+                lane_stats["recheck"]["scan_time"] = now.isoformat()
                 lane_stats["recheck"]["skipped_cooling"] = skipped_cooling
                 lane_stats["recheck"]["skipped_paused"] = skipped_paused
                 lane_stats["recheck"]["oldest_wait_seconds"] = max(recheck_cur_waits) if recheck_cur_waits else 0
@@ -1069,6 +1075,16 @@ class PatrolScheduler:
                 lane_stats["airing"]["dispatched"] = take_airing
                 lane_stats["recheck"]["dispatched"] = len(recheck_chosen)
                 lane_stats["freshness"]["dispatched"] = len(fresh_chosen)
+                # v1.2.15 P0-D：派发后剩余未派可运行数必须从同一候选集扣除本轮已派发数，杜绝派发前候选与派发后 queued 重复相加越界！
+                post_disp_runnable_unassigned = max(0, len(eligible_recheck) - len(recheck_chosen))
+                lane_stats["recheck"]["runnable_unassigned_lower_bound"] = post_disp_runnable_unassigned
+                lane_stats["recheck"]["runnable_unassigned"] = (
+                    post_disp_runnable_unassigned if lane_stats["recheck"]["scan_exhaustive"] else None
+                )
+                if lane_stats.get("freshness_floor_withdrawn_reason") and eligible_fresh:
+                    lane_stats["freshness_floor_debt"] = min(len(eligible_fresh), cfg_floor_quota)
+                else:
+                    lane_stats["freshness_floor_debt"] = 0
 
                 high_selected = eligible_airing[:take_airing] + recheck_high
                 bulk_selected = recheck_bulk + fresh_chosen
@@ -1314,10 +1330,14 @@ class PatrolScheduler:
             self._last_operation_deltas = op_deltas or {}
 
             approved_emby_cap = max(
-                1,
-                min(100, int(emby_cfg.get("approved_pilot_stage_cap", 20) or 20)),
+                0,
+                min(100, int(emby_cfg.get("approved_pilot_stage_cap", 20) if emby_cfg.get("approved_pilot_stage_cap") is not None else 20)),
             )
-            gate_eval = evaluate_emby_expansion_gate(tele, self._recheck_trend, max_pilot_batch=approved_emby_cap)
+            gate_eval = evaluate_emby_expansion_gate(
+                tele,
+                self._recheck_trend,
+                max_pilot_batch=approved_emby_cap,
+            )
             self._last_emby_gate = gate_eval
             emby_gate_decision = gate_eval
             # v1.2.12 H1：确保顶层与嵌套快照携带完全一致的本轮决策（同一 decision_id），绝不带出上一帧旧值

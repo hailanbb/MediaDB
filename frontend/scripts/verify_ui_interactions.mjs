@@ -252,4 +252,18 @@ assert.ok(
   'v1.2.14 四卡运行总览、缺口年龄钻取、真实可执行趋势与四源令牌等待/恢复计数必须完整接线'
 )
 
+// 17. 验证 v1.2.15 P1-B 后台标签暂停轮询、短缓存快照提示、派发前后口径分离、独立基线守恒、可选证据拆分及四源有效响应/未发送取消
+assert.ok(
+  dashRawVue.includes('visibilitychange') &&
+    dashRawVue.includes('snapshot_cache') &&
+    dashRawVue.includes('content-visibility') &&
+    progressVue.includes('pre_dispatch_runnable_candidates') &&
+    progressVue.includes('optional_only_legacy_unverified') &&
+    progressVue.includes('missing_opening_baseline') &&
+    progressVue.includes('work_meta_by_reason') &&
+    sourceHealthVue.includes('valid_ok_count') &&
+    sourceHealthVue.includes('cancelled_before_send_count'),
+  'v1.2.15 总览可见性轮询控制、派发前后口径分离、独立期初守恒与四源业务有效响应明细必须完整接线'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

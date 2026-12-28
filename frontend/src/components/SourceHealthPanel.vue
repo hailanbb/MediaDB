@@ -388,6 +388,11 @@ const detailMetricsList = computed<Array<[string, string]>>(() => {
   const rows: Array<[string, string]> = [
     ['近 1 分钟发送', val('sent_1m', ' 次')],
     ['近 5 分钟平均', !hasTele || s.sent_5m == null ? '未知' : fmtUnit(Number(s.sent_5m) / 5, ' 次/分', 2)],
+    ['有效业务响应（进程累计）', val('valid_ok_count', ' 次')],
+    ['HTTP 404 响应（进程累计）', val('http_404_count', ' 次')],
+    ['业务校验拒绝（进程累计）', val('semantic_fail_count', ' 次')],
+    ['发送前预算取消（不计发送）', val('cancelled_before_send_count', ' 次')],
+    ['在途取消（进程累计）', val('cancelled_in_flight_count', ' 次')],
     ['令牌等待均值（累计/实发）', val('token_wait_ms_per_sent', ' ms')],
     ['网络耗时均值（累计/完成）', val('network_latency_ms_per_completed', ' ms')],
     ['P50 成功耗时参考', val('p50_latency_ms_5m', ' ms')],
@@ -815,6 +820,11 @@ onBeforeUnmount(() => {
         <span class="sh-row sh-sub">
           <span>配置 {{ fmtNum(capPerMin(sourcesMap[k]), 1) }} 次/分</span>
           <b>{{ formatRatioPct(rawUtilizationPct(sourcesMap[k], rateSpan)) }}</b>
+        </span>
+        <span class="sh-count">
+          <span>近5m发/效 <strong>{{ sourcesMap[k]?.telemetry_incomplete ? '未知' : `${fmtNum(sourcesMap[k]?.sent_5m)}/${fmtNum(sourcesMap[k]?.completed_5m)}` }}</strong></span>
+          <span v-if="sourcesMap[k]?.status === 'open'">冷却余 <strong>{{ fmtUnit(sourcesMap[k]?.retry_after_seconds, 's') }}</strong></span>
+          <span v-else>重试 <strong>{{ sourcesMap[k]?.telemetry_incomplete ? '未知' : fmtNum(sourcesMap[k]?.retries_count) }}</strong></span>
         </span>
         <span class="sh-count">
           <span>今日 <strong>{{ fmtNum(sourcesMap[k]?.today_requests) }}</strong></span>

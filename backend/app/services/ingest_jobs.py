@@ -1546,18 +1546,25 @@ async def process_ingest_target(
         enrich_fn = ingest_mod.enrich_work_full
         accepts_lease_guard = True
         accepts_target_scope = False
+        accepts_job_ctx = False
         try:
             sig = inspect.signature(enrich_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             accepts_lease_guard = ("lease_guard" in sig.parameters) or has_var_kw
             accepts_target_scope = ("target_scope" in sig.parameters) or has_var_kw
+            accepts_job_ctx = ("job_id" in sig.parameters and "event_idempotency_key" in sig.parameters) or has_var_kw
         except (TypeError, ValueError):
             accepts_lease_guard = True
             accepts_target_scope = False
+            accepts_job_ctx = False
 
         call_kwargs: dict[str, Any] = {"media_type": media_type, "tmdb_id": tmdb_id}
         if accepts_lease_guard:
             call_kwargs["lease_guard"] = _lease_guard
+        if accepts_job_ctx and claimed:
+            first_claim = claimed[0]
+            call_kwargs["job_id"] = int(first_claim["job_id"])
+            call_kwargs["event_idempotency_key"] = f"j{int(first_claim['job_id'])}:i{int(first_claim['id'])}:g{int(first_claim['lease_generation'])}"
         if accepts_target_scope and (
             executed_scope.get("mode") == "targeted"
             or executed_scope.get("trigger")
@@ -1637,46 +1644,10 @@ async def process_ingest_target(
                     "sources": sorted({t["source"] for t in parsed_verified_targets}),
                     "targets": parsed_verified_targets,
                 }
-        elif enrichment_complete and not prot_deferred_srcs:
-            effective_verified_scope = executed_scope
         else:
-            clean_verified = sorted(
-                {
-                    str(s).strip().lower()
-                    for s in verified_srcs
-                    if str(s).strip()
-                    and str(s).strip().lower() not in errors
-                    and str(s).strip().lower() not in prot_deferred_srcs
-                    and str(s).strip().lower() not in failed_seasons
-                }
-            )
-            if clean_verified:
-                exec_targets_tuples = _extract_scope_targets(executed_scope)
-                if exec_targets_tuples:
-                    filtered_targets = [
-                        {"source": t_s, "resource_kind": t_rk, "season_number": int(t_sn)}
-                        for t_s, t_rk, t_sn in exec_targets_tuples
-                        if t_s in clean_verified and t_sn not in (failed_seasons.get(t_s) or [])
-                    ]
-                    if filtered_targets:
-                        effective_verified_scope = {
-                            "mode": "targeted",
-                            "sources": sorted({t["source"] for t in filtered_targets}),
-                            "targets": filtered_targets,
-                        }
-                    else:
-                        allow_shared = False
-                        effective_verified_scope = None
-                else:
-                    effective_verified_scope = {
-                        "mode": "targeted",
-                        "sources": clean_verified,
-                        "seasons": list(executed_scope.get("seasons") or []),
-                        "resource_kinds": list(executed_scope.get("resource_kinds") or []),
-                    }
-            else:
-                allow_shared = False
-                effective_verified_scope = None
+            # v1.2.15 P0-C：旧载荷缺少显式 verified_targets 时，原任务正常结算，但后到任务绝不复用未知覆盖范围的旧结果
+            allow_shared = False
+            effective_verified_scope = None
 
         summary_data = {
             "fetched_sources": fetched_srcs,

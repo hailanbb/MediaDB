@@ -22,22 +22,27 @@ const categoryRows = computed(() => {
     return {
       key,
       label,
-      total: Number(row.total || 0),
-      complete: Number(row.complete || 0),
-      core_ready: typeof row.core_ready === 'number' ? row.core_ready : Number(row.complete || 0),
-      optional_only: typeof row.optional_only === 'number' ? row.optional_only : 0,
-      recheck: Number(row.recheck || 0),
+      total: typeof row.total === 'number' ? row.total : null,
+      complete: typeof row.complete === 'number' ? row.complete : null,
+      core_ready: typeof row.core_ready === 'number' ? row.core_ready : null,
+      optional_only: typeof row.optional_only === 'number' ? row.optional_only : null,
+      optional_only_verified: typeof row.optional_only_verified === 'number' ? row.optional_only_verified : null,
+      optional_only_legacy_unverified:
+        typeof row.optional_only_legacy_unverified === 'number' ? row.optional_only_legacy_unverified : null,
+      recheck: typeof row.recheck === 'number' ? row.recheck : null,
     }
   })
 })
 const allReadiness = computed(() => {
   const allRow = dual.value.all
   if (allRow && typeof allRow.total === 'number' && allRow.total > 0) return allRow
-  const tot = categoryRows.value.reduce((s, r) => s + r.total, 0)
-  const comp = categoryRows.value.reduce((s, r) => s + r.complete, 0)
-  const core = categoryRows.value.reduce((s, r) => s + r.core_ready, 0)
-  const opt = categoryRows.value.reduce((s, r) => s + r.optional_only, 0)
-  const rec = categoryRows.value.reduce((s, r) => s + r.recheck, 0)
+  const tot = categoryRows.value.reduce((s, r) => s + (r.total ?? 0), 0)
+  const comp = categoryRows.value.reduce((s, r) => s + (r.complete ?? 0), 0)
+  const hasCore = categoryRows.value.every((r) => r.core_ready !== null)
+  const hasOpt = categoryRows.value.every((r) => r.optional_only !== null)
+  const core = hasCore ? categoryRows.value.reduce((s, r) => s + (r.core_ready ?? 0), 0) : null
+  const opt = hasOpt ? categoryRows.value.reduce((s, r) => s + (r.optional_only ?? 0), 0) : null
+  const rec = categoryRows.value.reduce((s, r) => s + (r.recheck ?? 0), 0)
   return { total: tot || Number(tv.value?.total || 0), complete: comp || Number(tv.value?.complete || 0), core_ready: core, optional_only: opt, recheck: rec }
 })
 const stages = computed(() => a.value.recheck_stages || {})
@@ -234,6 +239,15 @@ const gapDialog = ref<HTMLDialogElement>()
 const gapBusy = ref(false)
 const gapError = ref(false)
 const gapBreakdown = ref<any>(null)
+const workMetaReasons = computed<Array<[string, number]>>(() => {
+  const raw = a.value?.work_meta_by_reason
+  if (!raw || typeof raw !== 'object') return []
+  return Object.entries(raw)
+    .map(([k, v]) => [String(k), Number(v || 0)] as [string, number])
+    .filter(([, v]) => v > 0)
+    .sort((x, y) => y[1] - x[1])
+})
+const conservationSummary = computed(() => gapBreakdown.value?.conservation_today || null)
 
 async function openGapBreakdown() {
   gapBusy.value = true
@@ -306,14 +320,19 @@ async function show(which: Kind, next = 1) {
           <div v-for="c in categoryRows" :key="c.key" class="cat-row">
             <strong class="cat-name">{{ c.label }}</strong>
             <span class="cat-metrics">
-              <button type="button" @click="emit('works', c.key, '', 'complete')">严格 {{ n(c.complete) }}</button>
-              <span>主体可用 <b>{{ n(c.core_ready) }}</b></span>
-              <span>仅欠可选 <b>{{ n(c.optional_only) }}</b></span>
-              <button type="button" @click="emit('works', c.key, '', 'needs_recheck')">待复核 {{ n(c.recheck) }}</button>
+              <button type="button" @click="emit('works', c.key, '', 'complete')">严格 {{ c.complete != null ? n(c.complete) : '未知' }}</button>
+              <span>主体可用 <b>{{ c.core_ready != null ? n(c.core_ready) : '未知' }}</b></span>
+              <span>
+                仅欠可选 <b>{{ c.optional_only != null ? n(c.optional_only) : '未知' }}</b>
+                <template v-if="c.optional_only_legacy_unverified != null && c.optional_only_legacy_unverified > 0">
+                  （已验 {{ n(c.optional_only_verified ?? 0) }} / 历史待验 {{ n(c.optional_only_legacy_unverified) }}）
+                </template>
+              </span>
+              <button type="button" @click="emit('works', c.key, '', 'needs_recheck')">待复核 {{ c.recheck != null ? n(c.recheck) : '未知' }}</button>
             </span>
           </div>
         </div>
-        <p class="unit-note">单位：部（排除演示样本）· 仅剩余缺口全为可选且主体、季集与争议均通过时计入“仅欠可选”。</p>
+        <p class="unit-note">单位：部（排除演示样本）· 仅剩余缺口全为可选且主体、季集与争议均通过时计入“仅欠可选”；旧快照缺字段显示未知，不回填为 0。</p>
       </article>
 
       <!-- 卡片 2：复核进度（排期阶段、真实可执行与首次计划×当前排期交集） -->
@@ -331,8 +350,11 @@ async function show(which: Kind, next = 1) {
         <p>{{ recheckNarrative }}</p>
         <p>
           <button type="button" @click="emit('works', '', '', 'overdue')">当前已到期 {{ n(a.due_recheck_works) }} 部</button>
-          <template v-if="typeof a.runnable_now_works === 'number'">
-            · 真实可执行 <strong>{{ n(a.runnable_now_works) }}</strong> 部<template v-if="a.runnable_scan_exhaustive === false">（已扫描范围）</template>
+          · 派发后真实可执行 <strong>{{ typeof a.runnable_now_works === 'number' ? n(a.runnable_now_works) + ' 部' : '未知' }}</strong>
+          · 当前仍未派 <strong>{{ typeof a.runnable_unassigned_works === 'number' ? n(a.runnable_unassigned_works) + ' 部' : '未知' }}</strong>
+          <template v-if="a.runnable_scan_exhaustive === false">（扫描未全覆盖）</template>
+          <template v-if="typeof a.pre_dispatch_runnable_candidates === 'number'">
+            · 上轮派发前可选 <strong>{{ n(a.pre_dispatch_runnable_candidates) }}</strong> 部
           </template>
           <template v-if="a.has_first_due_baseline && typeof planMatrix.planned_due_and_current_future === 'number'">
             · <button type="button" @click="openGapBreakdown">原计划已到→顺延未来 {{ n(planMatrix.planned_due_and_current_future) }} 部 →</button>
@@ -449,6 +471,12 @@ async function show(which: Kind, next = 1) {
         <div class="reason" v-for="(count, key) in a.open_gap_kinds" :key="key">
           <strong>{{ n(count) }} 项</strong><span>{{ gaps[String(key)] || '其他原因待核对' }}</span>
         </div>
+        <p v-if="workMetaReasons.length" class="unit-note">
+          主体缺口（work_meta）实际原因细分：
+          <span v-for="([rKey, rCnt], rIdx) in workMetaReasons" :key="rKey">
+            <template v-if="rIdx > 0"> · </template>{{ rKey }} <strong>{{ n(rCnt) }}</strong> 项
+          </span>
+        </p>
         <p>今天新增或重开 {{ n(a.net_healing_today?.opened_gaps) }} 项，解决 {{ n(a.net_healing_today?.resolved_gaps) }} 项。恢复数按当天记录，后续可能再次进入复核。</p>
         <p v-if="a.recheck_expired_lease_works" class="warning">有 {{ a.recheck_expired_lease_works }} 部任务中断，等待重新领取。</p>
         <p>
@@ -566,6 +594,26 @@ async function show(which: Kind, next = 1) {
         <p v-if="gapBusy" role="status">正在读取结构化缺口年龄与守恒对账…</p>
         <p v-else-if="gapError" role="alert">读取缺口年龄分布失败。<button type="button" @click="openGapBreakdown">重试</button></p>
         <template v-else-if="gapBreakdown">
+          <div v-if="conservationSummary" class="gap-sec">
+            <h4>今日待复核库存守恒对账（{{ conservationSummary.day_cst || '今日' }}）</h4>
+            <p v-if="conservationSummary.reconciliation_status === 'missing_opening_baseline'" class="warning">
+              缺少独立期初基线（不从期末倒推）。日内累计事件：首次进入 <strong>{{ n(conservationSummary.first_entered_works) }}</strong> ·
+              重开 <strong>{{ n(conservationSummary.reopened_works) }}</strong> ·
+              恢复事件 <strong>{{ n(conservationSummary.recover_events) }}</strong>
+              （去重恢复 {{ n(conservationSummary.unique_recovered_works) }} 部）·
+              当前期末 <strong>{{ n(conservationSummary.closing_recheck_works) }}</strong> 部。
+            </p>
+            <p v-else>
+              独立期初 <strong>{{ n(conservationSummary.opening_recheck_works) }}</strong> +
+              首次进入 <strong>{{ n(conservationSummary.first_entered_works) }}</strong> +
+              重开 <strong>{{ n(conservationSummary.reopened_works) }}</strong> −
+              恢复事件 <strong>{{ n(conservationSummary.recover_events) }}</strong> +
+              范围净变 <strong>{{ n(conservationSummary.scope_delta) }}</strong>
+              = 预期期末 <strong>{{ n(conservationSummary.expected_ending_recheck) }}</strong> 部
+              （当前期末 <strong>{{ n(conservationSummary.closing_recheck_works) }}</strong> 部 · 差额 <strong>{{ n(conservationSummary.discrepancy) }}</strong>）。
+            </p>
+          </div>
+
           <div v-if="etaGuard?.scenarios?.length" class="gap-sec">
             <h4>多窗口净消化情景（分母：{{ n(etaGuard.denominator_works) }} 部待复核）</h4>
             <div class="line">

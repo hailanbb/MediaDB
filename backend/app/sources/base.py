@@ -56,6 +56,7 @@ class SourceFetchError(RuntimeError):
         token_wait_ms: float = 0.0,
         http_elapsed_ms: float = 0.0,
         final_url: str = "",
+        request_sent: bool = True,
     ) -> None:
         self.source = source
         self.status_code = status_code
@@ -70,6 +71,7 @@ class SourceFetchError(RuntimeError):
         self.token_wait_ms = round(float(token_wait_ms or 0.0), 2)
         self.http_elapsed_ms = round(float(http_elapsed_ms or 0.0), 2)
         self.final_url = sanitize_url_for_log(final_url) if final_url else ""
+        self.request_sent = bool(request_sent)
         safe_msg = redact_sensitive_text(message)
         super().__init__(f"[{source}] {safe_msg}")
 
@@ -252,6 +254,7 @@ class BaseSourceClient:
                         error_kind="task_budget_exceeded",
                         attempts=attempt + 1,
                         redirect_hops=total_hops,
+                        request_sent=False,
                     )
 
                 eff_max_wait: float | None = self.max_token_wait_seconds
@@ -264,6 +267,7 @@ class BaseSourceClient:
                     is_redirect_hop=(total_hops > 0),
                     is_retry=(attempt > 0 and total_hops == 0),
                     max_wait_seconds=eff_max_wait,
+                    defer_send_accounting=True,
                 )
                 req_kwargs: dict[str, Any] = {
                     "params": cur_params,
@@ -273,7 +277,7 @@ class BaseSourceClient:
                 if task_deadline is not None:
                     rem_after_wait = task_deadline - time.monotonic()
                     if rem_after_wait <= 0.35:
-                        rate_circuit_manager.release_probe(self.source_name, lease=lease)
+                        rate_circuit_manager.cancel_lease_before_send(lease, reason="task_budget_exceeded")
                         raise SourceFetchError(
                             self.source_name,
                             f"令牌等待后任务剩余时间预算不足 ({rem_after_wait:.2f}s, op={operation or '-'})",
@@ -284,10 +288,13 @@ class BaseSourceClient:
                             redirect_hops=total_hops,
                             token_wait_ms=lease.token_wait_ms,
                             final_url=cur_url,
+                            request_sent=False,
                         )
                     tight_timeout = min(float(self.timeout), max(0.5, rem_after_wait - 0.15))
                     if tight_timeout < float(self.timeout):
                         req_kwargs["timeout"] = tight_timeout
+                # 真正发起网络传输边界才累加发送账本（与响应/失败/在途取消严格对账）
+                rate_circuit_manager.commit_lease_send(lease)
                 t0 = time.perf_counter()
                 try:
                     resp = await client.request(
@@ -296,7 +303,7 @@ class BaseSourceClient:
                         **req_kwargs,
                     )
                 except asyncio.CancelledError:
-                    rate_circuit_manager.release_probe(self.source_name, lease=lease)
+                    rate_circuit_manager.record_in_flight_cancel(lease)
                     raise
                 except httpx.HTTPError as exc:
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -322,9 +329,10 @@ class BaseSourceClient:
                         token_wait_ms=lease.token_wait_ms,
                         http_elapsed_ms=elapsed_ms,
                         final_url=cur_url,
+                        request_sent=True,
                     ) from exc
                 except BaseException:
-                    rate_circuit_manager.release_probe(self.source_name, lease=lease)
+                    rate_circuit_manager.record_in_flight_cancel(lease)
                     raise
 
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -412,11 +420,12 @@ class BaseSourceClient:
                             final_url=next_url,
                         )
 
-                    # 当前跳转已完成，释放本跳探测态并计一次正常跳转；下一跳将重新申请配额
+                    # 当前跳转已完成，释放本跳探测态并计一次连接正常跳转（非业务 valid_ok）；下一跳将重新申请配额
                     rate_circuit_manager.record_success(
                         self.source_name,
                         generation=lease.generation,
                         latency_ms=elapsed_ms,
+                        business_valid=False,
                         operation=operation,
                         lease=lease,
                     )
@@ -464,6 +473,7 @@ class BaseSourceClient:
                     retryable=False,
                     error_kind="item_400_isolated",
                     retry_after_at=iso_until,
+                    request_sent=False,
                 )
         max_inline = self.inline_retry_max_seconds if inline_retry_max_seconds is None else max(0.0, float(inline_retry_max_seconds))
         last_err: Exception | None = None
@@ -682,6 +692,7 @@ class BaseSourceClient:
                     self.source_name,
                     generation=lease.generation,
                     latency_ms=elapsed_ms,
+                    business_valid=False,
                     operation=operation,
                     lease=lease,
                 )
@@ -798,6 +809,7 @@ class BaseSourceClient:
                     retryable=False,
                     error_kind="item_400_isolated",
                     retry_after_at=iso_until,
+                    request_sent=False,
                 )
         resp, lease, elapsed_ms, hops, final_url = await self._send_with_controlled_redirects(
             "GET",

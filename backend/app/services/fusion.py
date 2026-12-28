@@ -322,8 +322,9 @@ async def upsert_source_snapshot(
     *,
     season_number: int = -1,
     external_id: str = "",
+    refresh_fetched_at: bool = True,
 ) -> bool:
-    """双层存储底层：SHA256 比对防写放大（内容未变仅刷 last_checked_at）"""
+    """双层存储底层：SHA256 比对防写放大（内容未变仅刷 last_checked_at；复用/子字段回写绝不刷新主体寿命）"""
     sha = compute_payload_sha256(normalized_data)
     existing = await session.scalar(
         select(SourceSnapshot).where(
@@ -353,8 +354,18 @@ async def upsert_source_snapshot(
     prev_raw = existing.raw_payload if isinstance(existing.raw_payload, dict) else {}
     new_raw = raw_payload if isinstance(raw_payload, dict) else {}
     ext_str = str(external_id or existing.external_id)
+    # v1.2.15 P0-C：仅补子资源/缓存复用回写时绝不篡改 _subject_last_success_at 与主快照 fetched_at，严防无限续期！
+    is_reused_only_write = bool(new_raw.get("_subject_reused_only")) or (not refresh_fetched_at)
+    if is_reused_only_write and isinstance(raw_payload, dict):
+        if prev_raw.get("_subject_last_success_at") and not new_raw.get("_subject_last_success_at"):
+            raw_payload = dict(raw_payload)
+            raw_payload["_subject_last_success_at"] = prev_raw["_subject_last_success_at"]
+            new_raw = raw_payload
+
     verif_meta_changed = (
         existing.external_id != ext_str
+        or prev_raw.get("_subject_last_success_at") != new_raw.get("_subject_last_success_at")
+        or prev_raw.get("_subject_attempted_at") != new_raw.get("_subject_attempted_at")
         or prev_raw.get("_subresource_gaps") != new_raw.get("_subresource_gaps")
         or prev_raw.get("_subresource_status") != new_raw.get("_subresource_status")
         or prev_raw.get("_subresource_last_success_at") != new_raw.get("_subresource_last_success_at")
@@ -366,8 +377,9 @@ async def upsert_source_snapshot(
         or prev_raw.get("last_complete_baseline") != new_raw.get("last_complete_baseline")
     )
     if existing.payload_sha256 == sha:
-        # v1.2.14 P0-2：合法同值成功响应刷新验证时间与快照内部验证元数据，但不触发无意义的作品业务版本变更
-        existing.fetched_at = now
+        # 仅当本轮为真实主体成功验证（非缓存复用/仅补子字段）时刷新 fetched_at，同值复用只更新元数据不续主体寿命
+        if not is_reused_only_write:
+            existing.fetched_at = now
         if verif_meta_changed:
             existing.external_id = ext_str
             existing.raw_payload = raw_payload
@@ -377,7 +389,8 @@ async def upsert_source_snapshot(
     existing.payload_sha256 = sha
     existing.normalized_data = normalized_data
     existing.raw_payload = raw_payload
-    existing.fetched_at = now
+    if not is_reused_only_write:
+        existing.fetched_at = now
     return True
 
 

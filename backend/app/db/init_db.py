@@ -26,9 +26,10 @@ LEGACY_SCHEMA_VERSION_02 = "20261220_02_r1_r2_r4_leases_and_heartbeats"
 LEGACY_SCHEMA_VERSION_03 = "20261222_03_v126_gaps_scope_and_usage_batches"
 LEGACY_SCHEMA_VERSION_04 = "20261222_04_v128_evidence_healing_and_emby_staged"
 LEGACY_SCHEMA_VERSION_05 = "20261224_05_v1211_first_due_and_mediaflow_coop"
-CURRENT_SCHEMA_VERSION = "20261227_06_v1214_state_events_and_strict_verification"
+LEGACY_SCHEMA_VERSION_06 = "20261227_06_v1214_state_events_and_strict_verification"
+CURRENT_SCHEMA_VERSION = "20261228_07_v1215_daily_opening_baseline_and_indices"
 CURRENT_SCHEMA_DESCRIPTION = (
-    "向前兼容增量升级：作品复核状态守恒事件表 work_state_events、缺口本轮打开时刻 opened_at 与 Emby 门槛一次性回执表"
+    "向前兼容增量升级：按日独立期初待复核基线与恢复事件计数、总览聚合核心复合索引"
 )
 
 
@@ -331,9 +332,13 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
             ("opened_at", "DATETIME", "TIMESTAMPTZ"),
         ],
         "daily_healing_stats": [
+            ("opening_recheck_works", "INTEGER", "INTEGER"),
+            ("opening_captured_at", "DATETIME", "TIMESTAMPTZ"),
+            ("recovered_events_count", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
             ("first_entered_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
             ("reopened_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
             ("scope_delta_works", "BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT 0"),
+            ("stats_schema_version", "VARCHAR(24) NOT NULL DEFAULT 'v1.2.15'", "VARCHAR(24) NOT NULL DEFAULT 'v1.2.15'"),
         ],
     }
 
@@ -377,6 +382,15 @@ async def apply_non_destructive_schema_upgrade(conn: Any, is_sqlite: bool) -> li
             "ON people(douban_person_id) WHERE douban_person_id IS NOT NULL"
         )
     )
+    # v1.2.15 P1-B：总览高热聚合查询覆盖索引（无损幂等 IF NOT EXISTS）
+    for idx_ddl in (
+        "CREATE INDEX IF NOT EXISTS idx_wrg_work_status_rkind ON work_recheck_gaps(work_id, status, resource_kind)",
+        "CREATE INDEX IF NOT EXISTS idx_seasons_work_snum_adj ON seasons(work_id, season_number, adjudication_source)",
+        "CREATE INDEX IF NOT EXISTS idx_snaps_work_src_snum ON source_snapshots(work_id, source, season_number)",
+        "CREATE INDEX IF NOT EXISTS idx_iji_status_target ON ingest_job_items(status, media_type, tmdb_id)",
+        "CREATE INDEX IF NOT EXISTS idx_works_demo_recheck_cat ON works(is_demo, needs_recheck, category_group)",
+    ):
+        await conn.execute(text(idx_ddl))
 
     # 初始化或对齐全局单调游标水位（不覆盖更大的已发布序号；显式使用带时区 datetime 绑定兼容 asyncpg/PG17）
     max_seq = int((await conn.execute(text("SELECT COALESCE(MAX(seq), 0) FROM work_change_log"))).scalar() or 0)

@@ -207,14 +207,24 @@ class BangumiClient(BaseSourceClient):
         pages_fetched = 0
         page_timings_ms: dict[int, float] = {}
         version_reset_happened = False
-        max_pages = 25  # 最多拉取 2500 集（覆盖海贼王/柯南等超长番）
+        per_round_fetch_cap = 25  # 每轮最多新拉 25 页（防单任务超时），跨轮凭已验证分页缓存向前续抓直至末页
+        absolute_max_pages = 200  # 绝对安全上限 20,000 集
+
+        def _next_missing_page_idx() -> int:
+            idx = 0
+            while idx in pages_map and idx < absolute_max_pages:
+                idx += 1
+            return idx
 
         def _save_partial_verified_cache() -> None:
             if known_total is not None and known_total > 0 and pages_map:
+                next_p = _next_missing_page_idx()
                 _BGM_VERIFIED_EPISODE_PAGES[cache_key] = {
                     "version_sig": subject_version_sig,
                     "total": int(known_total),
                     "pages": {int(pk): copy.deepcopy(pv) for pk, pv in pages_map.items()},
+                    "verified_pages": sorted(pages_map.keys()),
+                    "next_offset": next_p * eff_limit,
                     "expires_at": time.monotonic() + _BGM_EPISODE_CACHE_TTL_SEC,
                 }
                 _BGM_VERIFIED_EPISODE_PAGES.move_to_end(cache_key)
@@ -225,6 +235,7 @@ class BangumiClient(BaseSourceClient):
             elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
             expected_p = ((int(known_total) + eff_limit - 1) // eff_limit) if (known_total and known_total > 0) else None
             has_prior = isinstance(prior_complete_episodes, list) and len(prior_complete_episodes) > 0
+            next_p = _next_missing_page_idx()
             self.last_episodes_pagination_meta = {
                 "subject_id": sid_str,
                 "version_sig": subject_version_sig,
@@ -233,6 +244,7 @@ class BangumiClient(BaseSourceClient):
                 "reason": reason_code,
                 "error": str(err_exc)[:240],
                 "interrupted_at_page": interrupted_page,
+                "next_offset": next_p * eff_limit,
                 "pages_total": expected_p,
                 "pages_reused": pages_reused,
                 "pages_fetched": pages_fetched,
@@ -245,7 +257,8 @@ class BangumiClient(BaseSourceClient):
             raise err_exc
 
         p_idx = 0
-        while p_idx < max_pages:
+        total_missing_unreliable = False
+        while p_idx < absolute_max_pages:
             if known_total is not None:
                 expected_pages = (known_total + eff_limit - 1) // eff_limit if known_total > 0 else 0
                 if expected_pages == 0 or p_idx >= expected_pages:
@@ -253,6 +266,9 @@ class BangumiClient(BaseSourceClient):
             if p_idx in pages_map:
                 p_idx += 1
                 continue
+            if pages_fetched >= per_round_fetch_cap:
+                # 本轮达到单轮新抓页数上限：保留已验证分片与 next_offset，留待下一轮继续向后推进
+                break
 
             offset = p_idx * eff_limit
             tp0 = time.perf_counter()
@@ -282,9 +298,19 @@ class BangumiClient(BaseSourceClient):
                 return _fallback_or_raise(bad_exc, interrupted_page=p_idx, reason_code="invalid_page_payload")
 
             chunk = list(data.get("data") or [])
-            raw_total = int(data.get("total") or 0)
-            if raw_total <= 0 and chunk:
-                raw_total = offset + len(chunk)
+            raw_total_field = data.get("total")
+            has_explicit_total = isinstance(raw_total_field, int) and not isinstance(raw_total_field, bool) and raw_total_field >= 0
+            raw_total = int(raw_total_field) if has_explicit_total else 0
+            if not has_explicit_total or (raw_total == 0 and chunk):
+                # 缺失 total 字段时：仅当收到短页（len(chunk) < eff_limit）或空页才可视作可靠末页依据
+                if len(chunk) < eff_limit:
+                    raw_total = offset + len(chunk)
+                    total_missing_unreliable = False
+                else:
+                    total_missing_unreliable = True
+                    pages_map[p_idx] = chunk
+                    p_idx += 1
+                    continue
 
             # 检测上游总集数变化：废弃旧缓存页，从第 0 页干净重抓一次，绝不新旧拼接
             if known_total is not None and raw_total != known_total:
@@ -305,7 +331,7 @@ class BangumiClient(BaseSourceClient):
 
             expected_pages = (known_total + eff_limit - 1) // eff_limit
             expected_chunk_len = eff_limit if p_idx < (expected_pages - 1) else max(0, known_total - offset)
-            if not chunk or (known_total <= max_pages * eff_limit and len(chunk) != expected_chunk_len):
+            if not chunk or (known_total <= absolute_max_pages * eff_limit and len(chunk) != expected_chunk_len):
                 _save_partial_verified_cache()
                 bnd_exc = SourceFetchError(
                     self.source_name,
@@ -321,16 +347,26 @@ class BangumiClient(BaseSourceClient):
             if offset + len(chunk) >= known_total:
                 break
 
+        if total_missing_unreliable:
+            miss_exc = SourceFetchError(
+                self.source_name,
+                "Bangumi 分集响应缺少 total 且未触达可靠短末页",
+                operation="bangumi_episodes",
+                error_kind="missing_total_end_marker",
+            )
+            return _fallback_or_raise(miss_exc, interrupted_page=p_idx, reason_code="missing_total_unreliable")
+
         eff_total = int(known_total or 0)
-        max_cap = max_pages * eff_limit
+        next_missing_p = _next_missing_page_idx()
+        contiguous_cap = min(eff_total, next_missing_p * eff_limit) if (eff_total > 0 and next_missing_p * eff_limit < eff_total) else (absolute_max_pages * eff_limit)
         ok_valid, valid_reason, assembled_eps = validate_bangumi_episodes_integrity(
             pages_map,
             total=eff_total,
             limit=eff_limit,
-            fetched_cap=max_cap,
+            fetched_cap=contiguous_cap,
         )
         if valid_reason.startswith("truncated_exceeds_cap:"):
-            # v1.2.14 P0-3：超过单轮上限（如 2501 > 2500）保留已验证分片但严格标为 truncated_pending / complete=False，绝不伪装完整
+            # v1.2.14 P0-3 + v1.2.15 P0-B：超过本轮续抓页数上限（如 2501 > 首轮 2500）保存已验证分片与 next_offset，下轮自动续抓至末集
             _save_partial_verified_cache()
             elapsed_total = round((time.perf_counter() - t0) * 1000.0, 1)
             self.last_episodes_pagination_meta = {
@@ -341,6 +377,7 @@ class BangumiClient(BaseSourceClient):
                 "used_prior_complete": False,
                 "real_total": eff_total,
                 "fetched_count": len(assembled_eps),
+                "next_offset": next_missing_p * eff_limit,
                 "reason": valid_reason,
                 "pages_total": (eff_total + eff_limit - 1) // eff_limit,
                 "pages_reused": pages_reused,

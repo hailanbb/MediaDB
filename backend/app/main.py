@@ -50,6 +50,9 @@ async def lifespan(_app: FastAPI):
         logger.warning("[MediaDB 安全提示] %s", warn)
     is_candidate = settings.normalized_app_role == "candidate"
     await init_database(auto_migrate=settings.effective_auto_migrate, read_only_check=is_candidate)
+    # 启动发请求/起调度前先从共享协调存储恢复各源保护与爬坡状态（防止版本交接空档穿透保护）
+    for _boot_src in ("douban", "tmdb", "bangumi", "neodb"):
+        await rate_circuit_manager.sync_shared_cooldown(_boot_src, force=True)
     patrol_scheduler.register_queue_handlers()
     await usage_buffer.start_auto_flush(interval_seconds=5.0)
     if settings.effective_enable_workers:
@@ -71,8 +74,10 @@ async def lifespan(_app: FastAPI):
             role=settings.normalized_app_role,
             status="ok",
             meta={
+                "app_version": APP_VERSION,
                 "slot": ident["slot"],
                 "release_tag": ident["release_tag"],
+                "build_commit": ident["build_commit"],
                 "sources_health": rate_circuit_manager.snapshot_status(),
             },
             mark_success=True,
@@ -90,8 +95,10 @@ async def lifespan(_app: FastAPI):
                     role=settings.normalized_app_role,
                     status="ok",
                     meta={
+                        "app_version": APP_VERSION,
                         "slot": ident["slot"],
                         "release_tag": ident["release_tag"],
+                        "build_commit": ident["build_commit"],
                         "sources_health": rate_circuit_manager.snapshot_status(),
                     },
                     mark_success=True,
@@ -111,6 +118,7 @@ async def lifespan(_app: FastAPI):
                 pass
         await patrol_scheduler.stop()
         await task_queue.stop()
+        await rate_circuit_manager.flush_pending_shared_writes(timeout=3.0)
         await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
         await close_shared_source_clients()

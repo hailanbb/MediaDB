@@ -10,6 +10,7 @@ from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app import APP_VERSION
 from app.core.config import get_settings
@@ -328,8 +329,13 @@ async def build_aggregated_runtime_telemetry(
     now = utcnow()
     now_epoch = now.timestamp()
     settings = get_settings()
+    t_tel_start = time.perf_counter()
 
+    t_hb0 = time.perf_counter()
     hb_rows = list((await session.scalars(select(ServiceHeartbeat))).all())
+    heartbeats_ms = round((time.perf_counter() - t_hb0) * 1000.0, 2)
+
+    t_us0 = time.perf_counter()
     today_str = today_cst().isoformat()
     usage_rows = (
         await session.execute(
@@ -376,23 +382,38 @@ async def build_aggregated_runtime_telemetry(
     reset_signals = reset_cfg.get("signals") if isinstance(reset_cfg, dict) else {}
     if not isinstance(reset_signals, dict):
         reset_signals = {}
+    usage_and_settings_ms = round((time.perf_counter() - t_us0) * 1000.0, 2)
 
+    t_q0 = time.perf_counter()
     failure_kind = case(
         (IngestJobItem.status == "failed", IngestJobItem.error_category), else_=""
     ).label("failure_kind")
+    # 单次扫描 IngestJobItem 同时聚合全局状态、失败分类及 system_enrich 自愈计数（消除二次全表扫描与 1 条额外 SQL）
     item_status_rows = (
         await session.execute(
-            select(IngestJobItem.status, failure_kind, func.count(IngestJobItem.id))
+            select(
+                IngestJobItem.status,
+                failure_kind,
+                func.count(IngestJobItem.id),
+                func.coalesce(func.sum(case((IngestJob.job_kind == "system_enrich", 1), else_=0)), 0),
+            )
+            .select_from(IngestJobItem)
+            .outerjoin(IngestJob, IngestJob.id == IngestJobItem.job_id)
             .group_by(IngestJobItem.status, "failure_kind")
         )
     ).all()
     item_counts: dict[str, int] = {}
     failed_by_category: dict[str, int] = {}
-    for st, category, count in item_status_rows:
-        item_counts[st] = item_counts.get(st, 0) + count
-        if st == "failed":
+    sys_heal_counts: dict[str, int] = {}
+    for st, category, count, sys_cnt in item_status_rows:
+        st_s = str(st)
+        cnt_i = int(count or 0)
+        item_counts[st_s] = item_counts.get(st_s, 0) + cnt_i
+        if int(sys_cnt or 0) > 0:
+            sys_heal_counts[st_s] = sys_heal_counts.get(st_s, 0) + int(sys_cnt or 0)
+        if st_s == "failed":
             name = category or "unknown"
-            failed_by_category[name] = failed_by_category.get(name, 0) + count
+            failed_by_category[name] = failed_by_category.get(name, 0) + cnt_i
     db_pending_items = item_counts.get("pending", 0)
     db_claimed_items = item_counts.get("claimed", 0)
 
@@ -445,6 +466,7 @@ async def build_aggregated_runtime_telemetry(
         active_jobs_unique_works = int(
             await session.scalar(select(func.count()).select_from(active_uniq_subq)) or 0
         )
+    queue_agg_ms = round((time.perf_counter() - t_q0) * 1000.0, 2)
 
     local_health = rate_circuit_manager.snapshot_status()
     local_rev, local_sync_err = rate_circuit_manager.get_applied_sources_revision()
@@ -515,9 +537,23 @@ async def build_aggregated_runtime_telemetry(
     # v1.2.12 H1：独立 scheduler 进程也属于分进程模式，必须检测 worker 心跳离线（修复仅 api/candidate 填充 missing_roles 的漏口）
     app_role = settings.normalized_app_role
     split_mode = app_role in ("api", "candidate", "scheduler")
+    local_q_running = bool(task_queue.status().get("running"))
     if app_role == "all":
-        effective_worker_alive = bool(worker_hb_alive or settings.effective_enable_workers)
+        effective_worker_alive = bool(worker_hb_alive or local_q_running or settings.effective_enable_workers)
         effective_scheduler_alive = True
+        if effective_worker_alive and "worker" not in roles_freshness:
+            roles_freshness["worker"] = {
+                "role": "worker",
+                "instance_id": get_process_instance_id("all"),
+                "alive": True,
+                "stale": False,
+                "age_seconds": 0,
+                "status": "ok",
+                "updated_at": now.isoformat(),
+                "applied_sources_revision": local_rev,
+                "policy_sync_error": local_sync_err,
+                "in_process": True,
+            }
     elif app_role == "scheduler":
         effective_worker_alive = bool(worker_hb_alive)
         effective_scheduler_alive = True
@@ -598,6 +634,8 @@ async def build_aggregated_runtime_telemetry(
         sent_cnt = int(base.get("sent_count") or 0)
         completed_cnt = int(base.get("completed_count") or 0)
         rejected_cnt = int(base.get("rejected_count") or 0)
+        cancelled_before_send_cnt = int(base.get("cancelled_before_send_count") or 0)
+        cancelled_in_flight_cnt = int(base.get("cancelled_in_flight_count") or 0)
         consec_fail = int(base.get("consecutive_failures") or 0)
         cooldown_trig = int(base.get("cooldown_triggers") or 0)
         blocked_skips = int(base.get("blocked_skips") or 0)
@@ -696,6 +734,8 @@ async def build_aggregated_runtime_telemetry(
                 sent_cnt += int(r_item.get("sent_count") or 0)
                 completed_cnt += int(r_item.get("completed_count") or 0)
                 rejected_cnt += int(r_item.get("rejected_count") or 0)
+                cancelled_before_send_cnt += int(r_item.get("cancelled_before_send_count") or 0)
+                cancelled_in_flight_cnt += int(r_item.get("cancelled_in_flight_count") or 0)
                 cooldown_trig += int(r_item.get("cooldown_triggers") or 0)
                 blocked_skips += int(r_item.get("blocked_skips") or 0)
                 search_ramp_deferred += int(r_item.get("search_ramp_deferred_count") or 0)
@@ -824,6 +864,10 @@ async def build_aggregated_runtime_telemetry(
         }
 
         op_sent_sum = sum(int(d.get("sent") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_valid_ok_sum = sum(int(d.get("valid_ok") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_http_404_sum = sum(int(d.get("http_404") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_semantic_fail_sum = sum(int(d.get("semantic_fail") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
+        op_cancel_before_sum = sum(int(d.get("cancelled_before_send") or 0) for d in merged_op_stats.values() if isinstance(d, dict))
         op_comp_sum = sum(
             int(d.get("ok") or 0) + int(d.get("fail") or 0)
             for d in merged_op_stats.values()
@@ -863,6 +907,11 @@ async def build_aggregated_runtime_telemetry(
                 "admitted_count": admitted_cnt,
                 "sent_count": eff_sent_count,
                 "completed_count": completed_cnt,
+                "valid_ok_count": op_valid_ok_sum,
+                "http_404_count": op_http_404_sum,
+                "semantic_fail_count": op_semantic_fail_sum,
+                "cancelled_before_send_count": max(cancelled_before_send_cnt, op_cancel_before_sum),
+                "cancelled_in_flight_count": cancelled_in_flight_cnt,
                 "rejected_count": rejected_cnt,
                 "total_requests": total_req,
                 "today_requests": today_req,
@@ -967,71 +1016,112 @@ async def build_aggregated_runtime_telemetry(
         eff_sched["last_patrol_at"] = scheduler_meta.get("last_patrol_at")
     eff_sched["scheduler_online"] = bool(eff_sched.get("running") or scheduler_hb_alive)
 
-    # 与资料库一级分类、筛选条件一致；同时单 SQL 双算“严格完成”与 v1.2.14 P1-4“主体可用 (core_ready) / 仅欠可选资料 (optional_only)”（零额外 SQL 预算）：
-    # - 解决 ingest.py 仅缺子资源时写 sync_status='partial' 导致原统计要求 sync_status=='ready' 全部返回 0 的漏算；
-    # - 绝不放行所有 partial：对 partial（及有快照的记录）独立核验 TMDB 主体快照、各可选缺口对应源主体快照、剧集正片季集数据、无非可选缺口、无已暂停缺口、无未锁集数争议。
-    has_open_optional_gap_expr = exists(
+    # v1.2.15 P1-B：用 3 张按 needs_recheck=True 预过滤的平铺 GROUP BY work_id 聚合子查询 + LEFT OUTER JOIN
+    # 彻底替代原 8 个按行关联 EXISTS（尤其是嵌套双层 EXISTS），保持恒定 1 条 SQL 并拆分“证据完整 / 历史无快照待验证”：
+    t_rd0 = time.perf_counter()
+    w_rc_gap = aliased(Work)
+    w_rc_snap = aliased(Work)
+    w_rc_season = aliased(Work)
+
+    gap_sub_has_parent = exists(
         select(1).where(
-            WorkRecheckGap.work_id == Work.id,
-            WorkRecheckGap.status == "open",
-            WorkRecheckGap.resource_kind == "subresources",
+            SourceSnapshot.work_id == WorkRecheckGap.work_id,
+            SourceSnapshot.source == WorkRecheckGap.source,
+            SourceSnapshot.season_number.in_((-1, WorkRecheckGap.season_number)),
         )
     )
-    has_paused_gap_expr = exists(
-        select(1).where(
-            WorkRecheckGap.work_id == Work.id,
-            WorkRecheckGap.status == "paused",
-        )
-    )
-    has_non_optional_gap_expr = exists(
-        select(1).where(
-            WorkRecheckGap.work_id == Work.id,
-            WorkRecheckGap.status.in_(("open", "paused")),
-            WorkRecheckGap.resource_kind != "subresources",
-        )
-    )
-    has_season_dispute_expr = exists(
-        select(1).where(
-            Season.work_id == Work.id,
-            Season.season_number >= 1,
-            ~func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False),
-            Season.adjudication_source.in_(("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")),
-        )
-    )
-    has_any_snapshot_expr = exists(
-        select(1).where(SourceSnapshot.work_id == Work.id)
-    )
-    has_tmdb_subject_snap_expr = exists(
-        select(1).where(
-            SourceSnapshot.work_id == Work.id,
-            SourceSnapshot.source == "tmdb",
-            SourceSnapshot.season_number == -1,
-        )
-    )
-    missing_subresource_parent_snap_expr = exists(
-        select(1).where(
-            WorkRecheckGap.work_id == Work.id,
-            WorkRecheckGap.status == "open",
-            WorkRecheckGap.resource_kind == "subresources",
-            ~exists(
-                select(1).where(
-                    SourceSnapshot.work_id == Work.id,
-                    SourceSnapshot.source == WorkRecheckGap.source,
-                    SourceSnapshot.season_number.in_((-1, WorkRecheckGap.season_number)),
+    readiness_gap_agg = (
+        select(
+            WorkRecheckGap.work_id.label("work_id"),
+            func.max(
+                case(
+                    (and_(WorkRecheckGap.status == "open", WorkRecheckGap.resource_kind == "subresources"), 1),
+                    else_=0,
                 )
-            ),
+            ).label("has_open_opt"),
+            func.max(case((WorkRecheckGap.status == "paused", 1), else_=0)).label("has_paused"),
+            func.max(case((WorkRecheckGap.resource_kind != "subresources", 1), else_=0)).label("has_non_opt"),
+            func.max(
+                case(
+                    (
+                        and_(
+                            WorkRecheckGap.status == "open",
+                            WorkRecheckGap.resource_kind == "subresources",
+                            ~gap_sub_has_parent,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("missing_opt_parent"),
         )
+        .join(w_rc_gap, w_rc_gap.id == WorkRecheckGap.work_id)
+        .where(
+            w_rc_gap.is_demo.is_(False),
+            w_rc_gap.needs_recheck.is_(True),
+            WorkRecheckGap.status.in_(("open", "paused")),
+        )
+        .group_by(WorkRecheckGap.work_id)
+        .subquery("readiness_gap_agg")
     )
+    readiness_snap_agg = (
+        select(
+            SourceSnapshot.work_id.label("work_id"),
+            func.count(SourceSnapshot.id).label("snap_cnt"),
+            func.max(
+                case(
+                    (and_(SourceSnapshot.source == "tmdb", SourceSnapshot.season_number == -1), 1),
+                    else_=0,
+                )
+            ).label("has_tmdb_subj"),
+        )
+        .join(w_rc_snap, w_rc_snap.id == SourceSnapshot.work_id)
+        .where(w_rc_snap.is_demo.is_(False), w_rc_snap.needs_recheck.is_(True))
+        .group_by(SourceSnapshot.work_id)
+        .subquery("readiness_snap_agg")
+    )
+    readiness_season_agg = (
+        select(
+            Season.work_id.label("work_id"),
+            func.max(
+                case(
+                    (
+                        and_(
+                            Season.season_number >= 1,
+                            ~func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False),
+                            Season.adjudication_source.in_(
+                                ("auto_priority_recheck", "mediaflow_pt_tentative_lower_bound")
+                            ),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("has_dispute"),
+            func.max(
+                case(
+                    (and_(Season.season_number >= 1, func.coalesce(Season.total_episodes, 0) >= 1), 1),
+                    else_=0,
+                )
+            ).label("has_regular_ep_season"),
+        )
+        .join(w_rc_season, w_rc_season.id == Season.work_id)
+        .where(w_rc_season.is_demo.is_(False), w_rc_season.needs_recheck.is_(True), Season.season_number >= 1)
+        .group_by(Season.work_id)
+        .subquery("readiness_season_agg")
+    )
+
+    has_open_optional_gap_expr = func.coalesce(readiness_gap_agg.c.has_open_opt, 0) == 1
+    has_paused_gap_expr = func.coalesce(readiness_gap_agg.c.has_paused, 0) == 1
+    has_non_optional_gap_expr = func.coalesce(readiness_gap_agg.c.has_non_opt, 0) == 1
+    missing_subresource_parent_snap_expr = func.coalesce(readiness_gap_agg.c.missing_opt_parent, 0) == 1
+    has_season_dispute_expr = func.coalesce(readiness_season_agg.c.has_dispute, 0) == 1
+    has_any_snapshot_expr = func.coalesce(readiness_snap_agg.c.snap_cnt, 0) > 0
+    has_tmdb_subject_snap_expr = func.coalesce(readiness_snap_agg.c.has_tmdb_subj, 0) == 1
     has_required_tv_season_expr = or_(
         Work.media_type != "tv",
         Work.work_status == "upcoming",
-        exists(
-            select(1).where(
-                Season.work_id == Work.id,
-                Season.season_number >= 1,
-                func.coalesce(Season.total_episodes, 0) >= 1,
-            )
-        ),
+        func.coalesce(readiness_season_agg.c.has_regular_ep_season, 0) == 1,
     )
     verified_subject_and_seasons_expr = and_(
         has_tmdb_subject_snap_expr,
@@ -1039,7 +1129,7 @@ async def build_aggregated_runtime_telemetry(
         has_required_tv_season_expr,
     )
     is_strict_complete_expr = and_(Work.sync_status == "ready", Work.needs_recheck.is_(False))
-    is_optional_only_expr = and_(
+    is_optional_only_base_expr = and_(
         Work.sync_status.in_(("ready", "partial")),
         Work.needs_recheck.is_(True),
         Work.tmdb_id > 0,
@@ -1049,11 +1139,15 @@ async def build_aggregated_runtime_telemetry(
         ~has_non_optional_gap_expr,
         ~has_paused_gap_expr,
         ~has_season_dispute_expr,
-        or_(
-            verified_subject_and_seasons_expr,
-            and_(Work.sync_status == "ready", ~has_any_snapshot_expr),
-        ),
     )
+    is_optional_only_verified_expr = and_(is_optional_only_base_expr, verified_subject_and_seasons_expr)
+    is_optional_only_legacy_expr = and_(
+        is_optional_only_base_expr,
+        ~verified_subject_and_seasons_expr,
+        Work.sync_status == "ready",
+        ~has_any_snapshot_expr,
+    )
+    is_optional_only_expr = or_(is_optional_only_verified_expr, is_optional_only_legacy_expr)
     is_core_ready_expr = or_(is_strict_complete_expr, is_optional_only_expr)
 
     cat_rows = (
@@ -1065,16 +1159,32 @@ async def build_aggregated_runtime_telemetry(
                 func.count(case((Work.needs_recheck.is_(True), 1))),
                 func.count(case((is_core_ready_expr, 1))),
                 func.count(case((is_optional_only_expr, 1))),
+                func.count(case((is_optional_only_verified_expr, 1))),
+                func.count(case((is_optional_only_legacy_expr, 1))),
             )
+            .select_from(Work)
+            .outerjoin(readiness_gap_agg, readiness_gap_agg.c.work_id == Work.id)
+            .outerjoin(readiness_snap_agg, readiness_snap_agg.c.work_id == Work.id)
+            .outerjoin(readiness_season_agg, readiness_season_agg.c.work_id == Work.id)
             .where(Work.is_demo.is_(False))
             .group_by(Work.category_group)
         )
     ).all()
+    readiness_ms = round((time.perf_counter() - t_rd0) * 1000.0, 2)
     work_readiness_dual: dict[str, dict[str, int]] = {
-        c_key: {"total": 0, "complete": 0, "recheck": 0, "other": 0, "core_ready": 0, "optional_only": 0}
+        c_key: {
+            "total": 0,
+            "complete": 0,
+            "recheck": 0,
+            "other": 0,
+            "core_ready": 0,
+            "optional_only": 0,
+            "optional_only_verified": 0,
+            "optional_only_legacy_unverified": 0,
+        }
         for c_key in ("tv", "movie", "anime", "all")
     }
-    for c_grp, c_tot, c_comp, c_rec, c_core, c_opt in cat_rows:
+    for c_grp, c_tot, c_comp, c_rec, c_core, c_opt, c_opt_v, c_opt_leg in cat_rows:
         ck = str(c_grp or "").strip().lower()
         row_d = {
             "total": int(c_tot or 0),
@@ -1083,10 +1193,21 @@ async def build_aggregated_runtime_telemetry(
             "other": max(0, int(c_tot or 0) - int(c_comp or 0) - int(c_rec or 0)),
             "core_ready": int(c_core or 0),
             "optional_only": int(c_opt or 0),
+            "optional_only_verified": int(c_opt_v or 0),
+            "optional_only_legacy_unverified": int(c_opt_leg or 0),
         }
         if ck in work_readiness_dual:
             work_readiness_dual[ck] = row_d
-        for sum_k in ("total", "complete", "recheck", "other", "core_ready", "optional_only"):
+        for sum_k in (
+            "total",
+            "complete",
+            "recheck",
+            "other",
+            "core_ready",
+            "optional_only",
+            "optional_only_verified",
+            "optional_only_legacy_unverified",
+        ):
             work_readiness_dual["all"][sum_k] += row_d[sum_k]
     tv_dual = work_readiness_dual["tv"]
     tv_progress = {
@@ -1095,6 +1216,8 @@ async def build_aggregated_runtime_telemetry(
         "recheck": tv_dual["recheck"],
         "other": tv_dual["other"],
     }
+
+    t_sea0 = time.perf_counter()
 
     # 先在数据库投影正片季的结论，避免每次刷新传输整库的锁、证据和日期。
     locked = func.coalesce(Season.field_locks["total_episodes"].as_boolean(), False)
@@ -1143,6 +1266,9 @@ async def build_aggregated_runtime_telemetry(
         season_stats.total - season_stats.locked - season_stats.dual
         - season_stats.verified - season_stats.single - pending_recheck_seasons
     )
+    seasons_ms = round((time.perf_counter() - t_sea0) * 1000.0, 2)
+
+    t_rc0 = time.perf_counter()
 
     # 单 SQL LEFT JOIN 聚合所有待复核作品的生命周期阶段（彻底消除 500 ID 分片循环，恒定 1 条 SQL）
     active_items_agg = (
@@ -1311,25 +1437,42 @@ async def build_aggregated_runtime_telemetry(
         "planned_future_and_current_future": int(recheck_agg_row.plan_future_cur_future or 0),
     }
     sched_lane_recheck = ((eff_sched.get("patrol_lane_stats") or {}).get("recheck") or {}) if isinstance(eff_sched.get("patrol_lane_stats"), dict) else {}
-    runnable_unassigned_works = (
-        int(sched_lane_recheck["runnable_unassigned"])
-        if isinstance(sched_lane_recheck.get("runnable_unassigned"), int)
-        else None
+    pre_dispatch_runnable_candidates = (
+        int(sched_lane_recheck["pre_dispatch_candidates"])
+        if isinstance(sched_lane_recheck.get("pre_dispatch_candidates"), int)
+        else (
+            int(sched_lane_recheck["candidates"])
+            if isinstance(sched_lane_recheck.get("candidates"), int)
+            else None
+        )
     )
     runnable_scan_exhaustive = (
         bool(sched_lane_recheck["scan_exhaustive"])
         if isinstance(sched_lane_recheck.get("scan_exhaustive"), bool)
         else None
     )
-    runnable_now_works = (
-        recheck_due_intersection["running"] + recheck_due_intersection["queued"] + runnable_unassigned_works
-        if runnable_unassigned_works is not None
-        else (
-            recheck_due_intersection["running"] + recheck_due_intersection["queued"]
-            if recheck_due_intersection["unassigned"] == 0
-            else None
-        )
+    runnable_scan_time = str(sched_lane_recheck.get("scan_time") or "") or None
+    sched_post_unassigned = (
+        int(sched_lane_recheck["runnable_unassigned"])
+        if isinstance(sched_lane_recheck.get("runnable_unassigned"), int)
+        else None
     )
+    # v1.2.15 P0-D：同一时刻、同一作品键集合输出派发后可运行数，严禁把派发前候选叠加到派发后 queued 上造成越界！
+    # - 若当前未分配到期数为 0，则可运行未派必为 0、可运行总数 = running + queued（恒 <= due_recheck_works）；
+    # - 否则仅当调度器提供派发后完整扫描结果且不超出当前未分配到期数时输出精确值；否则标为未知 None，绝不截断掩盖。
+    if recheck_due_intersection["unassigned"] == 0:
+        runnable_unassigned_works: int | None = 0
+        runnable_now_works: int | None = recheck_due_intersection["running"] + recheck_due_intersection["queued"]
+    elif (
+        runnable_scan_exhaustive is True
+        and sched_post_unassigned is not None
+        and 0 <= sched_post_unassigned <= recheck_due_intersection["unassigned"]
+    ):
+        runnable_unassigned_works = sched_post_unassigned
+        runnable_now_works = recheck_due_intersection["running"] + recheck_due_intersection["queued"] + sched_post_unassigned
+    else:
+        runnable_unassigned_works = None
+        runnable_now_works = None
 
     oldest_overdue_dt = recheck_agg_row.oldest_overdue_dt
     if oldest_overdue_dt is not None and oldest_overdue_dt.tzinfo is None:
@@ -1340,20 +1483,24 @@ async def build_aggregated_runtime_telemetry(
     next_future_dt = recheck_agg_row.next_future_dt
     if next_future_dt is not None and next_future_dt.tzinfo is None:
         next_future_dt = next_future_dt.replace(tzinfo=timezone.utc)
+    recheck_agg_ms = round((time.perf_counter() - t_rc0) * 1000.0, 2)
 
-    # 精准结构化缺口原因聚合（1 条 SQL 直接基于 WorkRecheckGap，与明细可精确对账，绝不按摘要含“豆瓣”盲算）
+    t_gap0 = time.perf_counter()
+
+    # 精准结构化缺口原因聚合（1 条 SQL 直接基于 WorkRecheckGap，含实际 reason 分解，绝不把 work_meta 一律归为冷却或错误）
     gap_rows = (
         await session.execute(
             select(
                 WorkRecheckGap.status,
                 WorkRecheckGap.source,
                 WorkRecheckGap.resource_kind,
+                WorkRecheckGap.reason,
                 func.count(WorkRecheckGap.id),
                 func.count(func.distinct(WorkRecheckGap.work_id)),
             )
             .join(Work, Work.id == WorkRecheckGap.work_id)
             .where(Work.is_demo.is_(False), Work.needs_recheck.is_(True), WorkRecheckGap.status.in_(("open", "paused")))
-            .group_by(WorkRecheckGap.status, WorkRecheckGap.source, WorkRecheckGap.resource_kind)
+            .group_by(WorkRecheckGap.status, WorkRecheckGap.source, WorkRecheckGap.resource_kind, WorkRecheckGap.reason)
         )
     ).all()
 
@@ -1378,14 +1525,17 @@ async def build_aggregated_runtime_telemetry(
     reason_gap_items = {k: 0 for k in reason_counts}
     gaps_by_source: dict[str, dict[str, int]] = {}
     open_gap_kinds: dict[str, int] = {}
+    open_gaps_by_reason: dict[str, int] = {}
+    work_meta_by_reason: dict[str, int] = {}
     open_gaps_total = 0
     paused_gaps_total = 0
 
-    for g_status, g_src, g_rkind, g_cnt, g_works in gap_rows:
+    for g_status, g_src, g_rkind, g_reason, g_cnt, g_works in gap_rows:
         cnt_i = int(g_cnt or 0)
         wks_i = int(g_works or 0)
         src_s = str(g_src or "unknown")
         rk_s = str(g_rkind or "")
+        rsn_s = str(g_reason or "unknown").strip() or "unknown"
         st_s = str(g_status or "open")
         sb = gaps_by_source.setdefault(src_s, {"open": 0, "paused": 0})
         if st_s == "paused":
@@ -1397,7 +1547,9 @@ async def build_aggregated_runtime_telemetry(
         open_gaps_total += cnt_i
         sb["open"] += cnt_i
         open_gap_kinds[rk_s] = open_gap_kinds.get(rk_s, 0) + cnt_i
+        open_gaps_by_reason[rsn_s] = open_gaps_by_reason.get(rsn_s, 0) + cnt_i
         if rk_s == "work_meta":
+            work_meta_by_reason[rsn_s] = work_meta_by_reason.get(rsn_s, 0) + cnt_i
             reason_counts["source_cooldown_or_error"] += wks_i
             reason_gap_items["source_cooldown_or_error"] += cnt_i
         elif rk_s == "episode_dispute":
@@ -1427,27 +1579,31 @@ async def build_aggregated_runtime_telemetry(
     )
     earliest_recheck_dt = oldest_overdue_dt or next_future_dt
 
-    sys_heal_rows = (
-        await session.execute(
-            select(IngestJobItem.status, func.count(IngestJobItem.id))
-            .join(IngestJob, IngestJob.id == IngestJobItem.job_id)
-            .where(IngestJob.job_kind == "system_enrich")
-            .group_by(IngestJobItem.status)
-        )
-    ).all()
-    sys_heal_counts = {str(st): int(cnt or 0) for st, cnt in sys_heal_rows}
-
     daily_stats_row = await session.get(DailyHealingStats, today_str)
+    gaps_ms = round((time.perf_counter() - t_gap0) * 1000.0, 2)
+    t_asm0 = time.perf_counter()
     healing_net_raw = settings_kv.get("healing_net_metrics")
     if daily_stats_row is not None:
         net_healing_today = {
             "day_cst": today_str,
+            "opening_recheck_works": (
+                int(daily_stats_row.opening_recheck_works)
+                if getattr(daily_stats_row, "opening_recheck_works", None) is not None
+                else None
+            ),
+            "opening_captured_at": (
+                daily_stats_row.opening_captured_at.isoformat()
+                if getattr(daily_stats_row, "opening_captured_at", None) is not None
+                else None
+            ),
             "opened_gaps": int(daily_stats_row.opened_gaps or 0),
             "resolved_gaps": int(daily_stats_row.resolved_gaps or 0),
             "recovered_works_count": int(daily_stats_row.recovered_works_count or 0),
+            "recovered_events_count": int(getattr(daily_stats_row, "recovered_events_count", 0) or 0),
             "first_entered_works": int(getattr(daily_stats_row, "first_entered_works", 0) or 0),
             "reopened_works": int(getattr(daily_stats_row, "reopened_works", 0) or 0),
             "scope_delta_works": int(getattr(daily_stats_row, "scope_delta_works", 0) or 0),
+            "stats_schema_version": str(getattr(daily_stats_row, "stats_schema_version", "v1.2.15") or "v1.2.15"),
             "updated_at": daily_stats_row.updated_at.isoformat() if daily_stats_row.updated_at else None,
         }
     elif isinstance(healing_net_raw, dict) and healing_net_raw.get("day_cst") == today_str:
@@ -1497,7 +1653,9 @@ async def build_aggregated_runtime_telemetry(
         "eligible_now_works": due_recheck_works,
         "runnable_now_works": runnable_now_works,
         "runnable_unassigned_works": runnable_unassigned_works,
+        "pre_dispatch_runnable_candidates": pre_dispatch_runnable_candidates,
         "runnable_scan_exhaustive": runnable_scan_exhaustive,
+        "runnable_scan_time": runnable_scan_time,
         "planned_due_works": planned_due_works,
         "has_first_due_baseline": has_first_due_baseline,
         "recheck_due_intersection": recheck_due_intersection,
@@ -1511,6 +1669,8 @@ async def build_aggregated_runtime_telemetry(
         "paused_gaps_total": paused_gaps_total,
         "gaps_by_source": gaps_by_source,
         "open_gap_kinds": open_gap_kinds,
+        "open_gaps_by_reason": open_gaps_by_reason,
+        "work_meta_by_reason": work_meta_by_reason,
         "net_healing_today": net_healing_today,
         "oldest_overdue_recheck_at": oldest_overdue_dt.isoformat() if oldest_overdue_dt else None,
         "oldest_overdue_recheck_seconds": oldest_overdue_recheck_sec,
@@ -1635,4 +1795,16 @@ async def build_aggregated_runtime_telemetry(
     tele_out["emby_expansion_gate"] = gate_now
     if isinstance(tele_out.get("scheduler"), dict):
         tele_out["scheduler"]["emby_expansion_gate"] = gate_now
+    gate_and_assembly_ms = round((time.perf_counter() - t_asm0) * 1000.0, 2)
+    tele_out["telemetry_timings_ms"] = {
+        "heartbeats_ms": heartbeats_ms,
+        "usage_and_settings_ms": usage_and_settings_ms,
+        "queue_agg_ms": queue_agg_ms,
+        "readiness_ms": readiness_ms,
+        "seasons_ms": seasons_ms,
+        "recheck_agg_ms": recheck_agg_ms,
+        "gaps_ms": gaps_ms,
+        "gate_and_assembly_ms": gate_and_assembly_ms,
+        "total_ms": round((time.perf_counter() - t_tel_start) * 1000.0, 2),
+    }
     return tele_out

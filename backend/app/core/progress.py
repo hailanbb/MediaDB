@@ -27,93 +27,179 @@ def _classify_history_status(raw_status: Any) -> str:
     return "closed"
 
 
-def read_bounded_patrol_records(
+def read_bounded_patrol_records_with_meta(
     root: Path,
     *,
     weeks: list[str],
-    max_bytes_per_file: int = 512 * 1024,
+    max_bytes_per_file: int = 6 * 1024 * 1024,
+    chunk_bytes: int = 512 * 1024,
     start_dt: datetime | None = None,
     end_dt: datetime | None = None,
     include_end: bool = False,
     max_points: int = SOURCE_HISTORY_MAX_POINTS,
-) -> tuple[list[tuple[datetime, dict[str, Any]]], bool]:
+) -> tuple[list[tuple[datetime, dict[str, Any]]], bool, dict[str, Any]]:
     """
-    从指定周归档目录尾部有界读取 weekly-patrol-history.jsonl：
-    - 处理跨周、seek 截断首行、未写完尾行、缺文件、重复时间戳与非法字段；
-    - 统一换算至北京时间（+08:00），按时间升序排列，超上限时保留最近 max_points 条并标记 truncated=True。
+    v1.2.15 P0-D：按目标时间窗从尾部向前分块读取 weekly-patrol-history.jsonl：
+    - 彻底消除固定 512 KiB 尾部截断导致跨周 12h/24h 窗口丢失的问题；
+    - 同时兼容周目录 root/<YYYY-Www>/weekly-patrol-history.jsonl 与平铺根目录 root/weekly-patrol-history.jsonl；
+    - 正确处理跨块换行拼接、未写完尾行跳过、重复时间戳去重，并输出可观测 read_meta。
     """
     by_stamp: dict[datetime, dict[str, Any]] = {}
     hit_byte_ceiling = False
+    total_bytes_read = 0
+    malformed_lines_skipped = 0
+    files_read: list[str] = []
 
-    seen_weeks: list[str] = []
+    seen_paths: list[Path] = []
+    seen_path_strs: set[str] = set()
     for w in weeks:
-        if w and w not in seen_weeks:
-            seen_weeks.append(w)
+        if w:
+            cand = root / w / "weekly-patrol-history.jsonl"
+            s_cand = str(cand)
+            if s_cand not in seen_path_strs and cand.is_file():
+                seen_path_strs.add(s_cand)
+                seen_paths.append(cand)
+    flat_cand = root / "weekly-patrol-history.jsonl"
+    if str(flat_cand) not in seen_path_strs and flat_cand.is_file():
+        seen_paths.append(flat_cand)
 
-    for week in seen_weeks:
-        hist_path = root / week / "weekly-patrol-history.jsonl"
+    eff_max_bytes = max(64 * 1024, int(max_bytes_per_file))
+    eff_chunk = max(32 * 1024, min(eff_max_bytes, int(chunk_bytes)))
+
+    for hist_path in seen_paths:
         try:
             with hist_path.open("rb") as stream:
                 file_size = stream.seek(0, 2)
-                offset = max(0, file_size - max_bytes_per_file)
-                if offset > 0:
+                if file_size <= 0:
+                    continue
+                files_read.append(hist_path.name if hist_path.parent == root else f"{hist_path.parent.name}/{hist_path.name}")
+                read_limit_start = max(0, file_size - eff_max_bytes)
+                cursor = file_size
+                carry_right = b""
+                earliest_in_file: datetime | None = None
+                file_hit_ceiling = False
+                is_very_tail = True
+
+                while cursor > read_limit_start:
+                    next_pos = max(read_limit_start, cursor - eff_chunk)
+                    to_read = cursor - next_pos
+                    stream.seek(next_pos)
+                    buf = stream.read(to_read)
+                    total_bytes_read += len(buf)
+                    combined = buf + carry_right
+                    raw_lines = combined.splitlines()
+
+                    # 最末块若不以换行结尾，末尾可能为写入中的半行残片：安全跳过，绝不报错
+                    if is_very_tail and combined and not combined.endswith(b"\n") and raw_lines:
+                        raw_lines = raw_lines[:-1]
+                        malformed_lines_skipped += 1
+                    is_very_tail = False
+
+                    if next_pos > 0 and raw_lines:
+                        # 首行被块边界切断，留给前一块拼接；若即将触达文件字节上限则丢弃残片
+                        carry_right = raw_lines[0]
+                        lines_to_parse = raw_lines[1:]
+                    else:
+                        carry_right = b""
+                        lines_to_parse = raw_lines
+
+                    for raw_line in lines_to_parse:
+                        if not raw_line:
+                            continue
+                        try:
+                            record = json.loads(raw_line)
+                            if not isinstance(record, dict):
+                                malformed_lines_skipped += 1
+                                continue
+                            raw_ts = record.get("ts_cst")
+                            if not isinstance(raw_ts, str):
+                                malformed_lines_skipped += 1
+                                continue
+                            stamp = datetime.fromisoformat(raw_ts)
+                            if stamp.tzinfo is None:
+                                malformed_lines_skipped += 1
+                                continue
+                            stamp_cst = stamp.astimezone(CST_TZ)
+                            if earliest_in_file is None or stamp_cst < earliest_in_file:
+                                earliest_in_file = stamp_cst
+                            if start_dt is not None and stamp_cst < start_dt:
+                                continue
+                            if end_dt is not None:
+                                if include_end and stamp_cst > end_dt:
+                                    continue
+                                if not include_end and stamp_cst >= end_dt:
+                                    continue
+                            by_stamp[stamp_cst] = record
+                        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                            malformed_lines_skipped += 1
+                            continue
+
+                    cursor = next_pos
+                    if start_dt is not None and earliest_in_file is not None and earliest_in_file <= start_dt:
+                        break
+                    if cursor == read_limit_start and read_limit_start > 0:
+                        file_hit_ceiling = True
+                        break
+                if file_hit_ceiling:
                     hit_byte_ceiling = True
-                stream.seek(offset)
-                chunk = stream.read(max_bytes_per_file)
-                lines = chunk.splitlines()
-                if offset > 0 and lines:
-                    # 丢弃可能被字节偏移切断的首行残片
-                    lines = lines[1:]
         except OSError:
             continue
-
-        for raw_line in lines:
-            if not raw_line:
-                continue
-            try:
-                record = json.loads(raw_line)
-                if not isinstance(record, dict):
-                    continue
-                raw_ts = record.get("ts_cst")
-                if not isinstance(raw_ts, str):
-                    continue
-                stamp = datetime.fromisoformat(raw_ts)
-                if stamp.tzinfo is None:
-                    continue
-                stamp_cst = stamp.astimezone(CST_TZ)
-                if start_dt is not None and stamp_cst < start_dt:
-                    continue
-                if end_dt is not None:
-                    if include_end and stamp_cst > end_dt:
-                        continue
-                    if not include_end and stamp_cst >= end_dt:
-                        continue
-                by_stamp[stamp_cst] = record
-            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
-                continue
 
     ordered = sorted(by_stamp.items(), key=lambda x: x[0])
     truncated = hit_byte_ceiling
     if max_points > 0 and len(ordered) > max_points:
         ordered = ordered[-max_points:]
         truncated = True
+    meta = {
+        "files_read": files_read,
+        "bytes_read": total_bytes_read,
+        "max_bytes_per_file": eff_max_bytes,
+        "byte_ceiling_hit": hit_byte_ceiling,
+        "malformed_lines_skipped": malformed_lines_skipped,
+        "coverage_start": ordered[0][0].isoformat() if ordered else None,
+        "coverage_end": ordered[-1][0].isoformat() if ordered else None,
+        "points_loaded": len(ordered),
+    }
+    return ordered, truncated, meta
+
+
+def read_bounded_patrol_records(
+    root: Path,
+    *,
+    weeks: list[str],
+    max_bytes_per_file: int = 6 * 1024 * 1024,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    include_end: bool = False,
+    max_points: int = SOURCE_HISTORY_MAX_POINTS,
+) -> tuple[list[tuple[datetime, dict[str, Any]]], bool]:
+    """向后兼容封装：从指定周目录按时间窗向前分块读取巡检历史。"""
+    ordered, truncated, _ = read_bounded_patrol_records_with_meta(
+        root,
+        weeks=weeks,
+        max_bytes_per_file=max_bytes_per_file,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        include_end=include_end,
+        max_points=max_points,
+    )
     return ordered, truncated
 
 
-def _patrol_points(root: Path, now: datetime) -> dict[datetime, dict[str, int]]:
+def _patrol_points_with_meta(root: Path, now: datetime) -> tuple[dict[datetime, dict[str, Any]], dict[str, Any]]:
     now_cst = now.astimezone(CST_TZ) if now.tzinfo is not None else now.replace(tzinfo=CST_TZ)
-    start = now_cst - timedelta(hours=12, minutes=15)
+    start = now_cst - timedelta(hours=24, minutes=15)
     weeks = sorted({current_cst_week_key(start), current_cst_week_key(now_cst)})
-    records, _ = read_bounded_patrol_records(
+    records, truncated, read_meta = read_bounded_patrol_records_with_meta(
         root,
         weeks=weeks,
-        max_bytes_per_file=512 * 1024,
+        max_bytes_per_file=6 * 1024 * 1024,
         start_dt=start,
         end_dt=now_cst,
         include_end=False,
-        max_points=600,
+        max_points=1200,
     )
-    points: dict[datetime, dict[str, int]] = {}
+    points: dict[datetime, dict[str, Any]] = {}
     for stamp_cst, record in records:
         keys = ("recheck_works_total", "due_recheck_works")
         if not all(type(record.get(k)) is int and record[k] >= 0 for k in keys):
@@ -121,16 +207,41 @@ def _patrol_points(root: Path, now: datetime) -> dict[datetime, dict[str, int]]:
         if record["due_recheck_works"] > record["recheck_works_total"]:
             continue
         points[stamp_cst] = record
-    return points
+    read_meta["truncated"] = truncated
+    return points, read_meta
+
+
+def _patrol_points(root: Path, now: datetime) -> dict[datetime, dict[str, Any]]:
+    pts, _ = _patrol_points_with_meta(root, now)
+    return pts
 
 
 def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str, Any]:
-    """用 6h、12h 两个实际窗口估算存量消化时间，并联合 1h/3h/6h/12h 检测波动与短窗反增。"""
+    """用 6h、12h 两个实际窗口估算存量消化时间，并联合 1h/3h/6h/12h 与 24h 电视剧严格完成检测波动与扩库趋势门槛。"""
     now_ref = now.astimezone(CST_TZ) if now.tzinfo is not None else now.replace(tzinfo=CST_TZ)
-    points = _patrol_points(root, now_ref)
+    points, read_meta = _patrol_points_with_meta(root, now_ref)
     stamps = sorted(points)
     total = current["recheck_works_total"]
-    trend: dict[str, Any] = {"as_of": now.isoformat(), "baseline": total, "status": "insufficient", "windows": []}
+
+    # 计算近 24 小时电视剧严格完成净变化（供扩库门槛与总览展示）
+    tv_strict_delta_24h: int | None = None
+    cur_tv_comp = (current.get("tv_progress") or {}).get("complete") if isinstance(current.get("tv_progress"), dict) else None
+    if type(cur_tv_comp) is int and stamps:
+        target_24h = now_ref - timedelta(hours=24)
+        p24 = min(stamps, key=lambda t: abs(t - target_24h))
+        if abs(p24 - target_24h) <= timedelta(minutes=20):
+            old_tv = points[p24].get("tv_progress")
+            if isinstance(old_tv, dict) and type(old_tv.get("complete")) is int:
+                tv_strict_delta_24h = int(cur_tv_comp) - int(old_tv["complete"])
+
+    trend: dict[str, Any] = {
+        "as_of": now.isoformat(),
+        "baseline": total,
+        "status": "insufficient",
+        "windows": [],
+        "tv_strict_ready_delta_24h": tv_strict_delta_24h,
+        "read_meta": read_meta,
+    }
     if not total:
         trend["status"] = "empty"
         trend["eta_guard"] = {
@@ -359,10 +470,10 @@ def query_source_patrol_history(
     elif range_key == "6h":
         start_dt = now_cst - timedelta(hours=6)
 
-    records, truncated = read_bounded_patrol_records(
+    records, truncated, read_meta = read_bounded_patrol_records_with_meta(
         root,
         weeks=weeks,
-        max_bytes_per_file=2 * 1024 * 1024,
+        max_bytes_per_file=8 * 1024 * 1024,
         start_dt=start_dt,
         end_dt=now_cst,
         include_end=True,
@@ -447,6 +558,7 @@ def query_source_patrol_history(
         "to": to_iso,
         "as_of": now_cst.isoformat(),
         "truncated": truncated,
+        "read_meta": read_meta,
         "total_points": len(points),
         "gap_break_seconds": SOURCE_HISTORY_GAP_SECONDS,
         "status_counts": status_counts,
@@ -490,10 +602,10 @@ def query_backlog_patrol_history(
     elif range_key == "24h":
         start_dt = now_cst - timedelta(hours=24)
 
-    records, truncated = read_bounded_patrol_records(
+    records, truncated, read_meta = read_bounded_patrol_records_with_meta(
         root,
         weeks=weeks,
-        max_bytes_per_file=2 * 1024 * 1024,
+        max_bytes_per_file=8 * 1024 * 1024,
         start_dt=start_dt,
         end_dt=now_cst,
         include_end=True,
@@ -562,6 +674,7 @@ def query_backlog_patrol_history(
         "to": to_iso,
         "as_of": now_cst.isoformat(),
         "truncated": truncated,
+        "read_meta": read_meta,
         "total_points": len(points),
         "gap_break_seconds": SOURCE_HISTORY_GAP_SECONDS,
         "delta": delta,

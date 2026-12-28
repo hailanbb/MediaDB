@@ -24,12 +24,14 @@ const data = ref<any>(null)
 const loading = ref(false)
 const silentRefreshing = ref(false)
 const refreshFailed = ref(false)
+const lastSuccessAtMs = ref(0)
 const busyAction = ref('')
 const apiGuideDialogRef = ref<HTMLDialogElement | null>(null)
 const copiedSnippetKey = ref('')
 const downloadingApiDoc = ref<'' | 'markdown' | 'proto'>('')
 let pollTimer: number | undefined
 let pollTick = 0
+const VISIBLE_REFRESH_STALE_MS = 15000
 
 const apiBaseUrl = computed(() => {
   if (typeof window !== 'undefined' && window.location?.origin) {
@@ -164,14 +166,25 @@ async function loadDashboard(silent = false, forceRefresh = false) {
   else silentRefreshing.value = true
   try {
     const qs = forceRefresh ? '?refresh=1' : ''
-    data.value = await apiFetch(`/api/admin/dashboard${qs}`)
+    const res = await apiFetch(`/api/admin/dashboard${qs}`)
+    data.value = res
     refreshFailed.value = false
+    const snapTs = Date.parse(String(res?.snapshot_generated_at || ''))
+    lastSuccessAtMs.value = Number.isFinite(snapTs) ? snapTs : Date.now()
   } catch (e: any) {
     refreshFailed.value = true
     if (!silent) emit('notify', e.message, 'error')
   } finally {
     if (!silent) loading.value = false
     else silentRefreshing.value = false
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined' || document.hidden) return
+  const ageMs = lastSuccessAtMs.value > 0 ? Date.now() - lastSuccessAtMs.value : Infinity
+  if (!data.value || refreshFailed.value || ageMs >= VISIBLE_REFRESH_STALE_MS) {
+    void loadDashboard(true, false)
   }
 }
 
@@ -216,8 +229,12 @@ async function runPatrolNow() {
 
 onMounted(() => {
   void loadDashboard()
-  // 活跃处理时每 8s 刷新，空闲期每 32s 低频刷新，防止错过新一轮巡检；全程由 silentRefreshing 防并发重叠
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+  // 活跃处理时每 8s 刷新，空闲期每 32s 低频刷新；后台标签自动暂停轮询，重新可见时按快照年龄即时刷新
   pollTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
     pollTick += 1
     if (loading.value || silentRefreshing.value) return
     if (hasActiveProcessing.value || pollTick % 4 === 0) {
@@ -230,6 +247,9 @@ onBeforeUnmount(() => {
   if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
 })
 </script>
@@ -465,6 +485,9 @@ onBeforeUnmount(() => {
 
       <div class="muted">
         快照时间：{{ formatDateTimeCST(data.snapshot_generated_at) || '-' }}
+        <template v-if="data.snapshot_cache?.telemetry_cache_hit">
+          （短缓存复用，龄 {{ data.snapshot_cache.snapshot_age_seconds ?? 0 }} 秒）
+        </template>
         · 缓存后端：{{ data.cache.backend }}（条目 {{ data.cache.entries }}，命中 {{ data.cache.hits }} / 未命中 {{ data.cache.misses }}）
         · 上次自动巡检：{{ formatDateTimeCST(data.scheduler.last_patrol_at) || '等待首次调度' }}
         <template v-if="data.weekly_logs?.current_week">
@@ -473,14 +496,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <SourceHealthPanel
-      v-if="data"
-      :dashboard="data"
-      @notify="(msg, kind) => emit('notify', msg, kind)"
-      @refresh="loadDashboard(true, true)"
-    />
+    <div v-if="data" class="heavy-panel-deferred">
+      <SourceHealthPanel
+        :dashboard="data"
+        @notify="(msg, kind) => emit('notify', msg, kind)"
+        @refresh="loadDashboard(true, true)"
+      />
+    </div>
 
-    <BacklogTrendPanel v-if="data" :dashboard="data" />
+    <div v-if="data" class="heavy-panel-deferred">
+      <BacklogTrendPanel :dashboard="data" />
+    </div>
 
     <!-- REST API 文档说明原生模态框（内置完整中文接入指南，免开启公网 Swagger 即可查阅全部接口） -->
     <dialog
@@ -667,3 +693,20 @@ onBeforeUnmount(() => {
     </dialog>
   </div>
 </template>
+
+<style scoped>
+.heavy-panel-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 420px;
+}
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+.table-wrapper thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+</style>

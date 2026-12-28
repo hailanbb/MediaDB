@@ -516,9 +516,10 @@ def plan_work_gap_schedule(
 
         if post_ingest_recheck_hours is not None:
             was_evaluated = (evaluated_gap_keys is None) or (g_key in evaluated_gap_keys)
-            if not was_evaluated and eff_na is not None:
-                # 未运行的独立事项：保留原计划允许时刻，不从当前时间重算完整周期
-                cands.append(eff_na)
+            if not was_evaluated:
+                # v1.2.15 P0-D：本轮未执行的独立事项严禁重算完整周期（如 12h）：
+                # 若原已有未来 next_allowed_at 则保留；若原本已到期（eff_na 为 None），保留原到期 ref_now（若受保护阻塞再由下方保护截止时间决定）
+                cands.append(eff_na if eff_na is not None else ref_now)
             else:
                 recheck_h = max(1, int(post_ingest_recheck_hours))
                 if rk == "accepted_pending":
@@ -569,9 +570,11 @@ def plan_work_gap_schedule(
                     )
                     op_dts.append(op_prot_dt)
                 if op_dts:
-                    max_op_dt = max(op_dts)
-                    cands.append(max_op_dt)
-                    prot_cands.append(max_op_dt)
+                    # v1.2.15 P0-D：subresources 的多个独立可选字段操作可各自独立先跑，取最早可运行时间 min(op_dts)；
+                    # 仅非 subresources 的联合必要前置操作取 max(op_dts)
+                    eff_op_dt = min(op_dts) if rk == "subresources" else max(op_dts)
+                    cands.append(eff_op_dt)
+                    prot_cands.append(eff_op_dt)
 
         gap_ready = max(cands) if cands else ref_now
         per_gap_next_at[g_key] = gap_ready
@@ -1052,32 +1055,129 @@ async def record_work_state_event(
 
     fe_inc = 1 if ev_type == "first_enter" else 0
     ro_inc = 1 if ev_type == "reopen" else 0
+    rec_ev_inc = 1 if ev_type == "recover" else 0
     sc_inc = 1 if ev_type == "scope_in" else (-1 if (ev_type in ("scope_out", "delete") and before_needs_recheck) else 0)
-    if fe_inc != 0 or ro_inc != 0 or sc_inc != 0:
-        stmt_st = (
+    if fe_inc != 0 or ro_inc != 0 or rec_ev_inc != 0 or sc_inc != 0:
+        await _record_daily_state_counters(
+            session,
+            day_key=day_key,
+            ts=ts,
+            fe_inc=fe_inc,
+            ro_inc=ro_inc,
+            rec_ev_inc=rec_ev_inc,
+            sc_inc=sc_inc,
+        )
+    return True
+
+
+async def ensure_daily_opening_baseline(
+    session: AsyncSession,
+    *,
+    day_cst: str | None = None,
+    current_recheck_count: int | None = None,
+    now: datetime | None = None,
+) -> int | None:
+    """
+    v1.2.15 P1-A：在北京时间自然日首次记录独立期初待复核库存基线（幂等，绝不覆盖既有期初）：
+    - 若当日已有 opening_recheck_works 则直接返回；
+    - 仅当当日尚无任何 WorkStateEvent 流水（保证期初早于当日状态变更）或由调用方显式给出准确期初数时写入；
+    - 若当日已发生事件且此前缺失期初，绝不伪造倒推期初（保持 NULL，让对账显式报告 missing_opening_baseline）。
+    """
+    from app.core.text_utils import TZ_CST
+
+    ts = now or utcnow()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    eff_day = str(day_cst or ts.astimezone(TZ_CST).date().isoformat())
+
+    row = await session.get(DailyHealingStats, eff_day)
+    if row is not None and row.opening_recheck_works is not None:
+        return int(row.opening_recheck_works)
+
+    if current_recheck_count is None:
+        ev_exists = int(
+            await session.scalar(select(func.count(WorkStateEvent.id)).where(WorkStateEvent.day_cst == eff_day))
+            or 0
+        )
+        if ev_exists > 0:
+            return None
+        opening_val = int(
+            await session.scalar(
+                select(func.count(Work.id)).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+            )
+            or 0
+        )
+    else:
+        opening_val = max(0, int(current_recheck_count))
+
+    ins_fn = sqlite_insert if get_settings().is_sqlite else pg_insert
+    if row is None:
+        stmt_init = (
             ins_fn(DailyHealingStats)
             .values(
-                day_cst=day_key,
+                day_cst=eff_day,
+                opening_recheck_works=opening_val,
+                opening_captured_at=ts,
                 opened_gaps=0,
                 resolved_gaps=0,
                 recovered_works_count=0,
-                first_entered_works=fe_inc,
-                reopened_works=ro_inc,
-                scope_delta_works=sc_inc,
+                recovered_events_count=0,
+                first_entered_works=0,
+                reopened_works=0,
+                scope_delta_works=0,
+                stats_schema_version="v1.2.15",
                 updated_at=ts,
             )
-            .on_conflict_do_update(
-                index_elements=["day_cst"],
-                set_={
-                    "first_entered_works": DailyHealingStats.first_entered_works + fe_inc,
-                    "reopened_works": DailyHealingStats.reopened_works + ro_inc,
-                    "scope_delta_works": DailyHealingStats.scope_delta_works + sc_inc,
-                    "updated_at": ts,
-                },
-            )
+            .on_conflict_do_nothing(index_elements=["day_cst"])
         )
-        await session.execute(stmt_st)
-    return True
+        await session.execute(stmt_init)
+    elif row.opening_recheck_works is None:
+        row.opening_recheck_works = opening_val
+        row.opening_captured_at = ts
+        row.stats_schema_version = "v1.2.15"
+        row.updated_at = ts
+    await session.flush()
+    refreshed = await session.get(DailyHealingStats, eff_day)
+    return int(refreshed.opening_recheck_works) if (refreshed and refreshed.opening_recheck_works is not None) else opening_val
+
+
+async def _record_daily_state_counters(
+    session: AsyncSession,
+    *,
+    day_key: str,
+    ts: datetime,
+    fe_inc: int = 0,
+    ro_inc: int = 0,
+    rec_ev_inc: int = 0,
+    sc_inc: int = 0,
+) -> None:
+    ins_fn = sqlite_insert if get_settings().is_sqlite else pg_insert
+    stmt_st = (
+        ins_fn(DailyHealingStats)
+        .values(
+            day_cst=day_key,
+            opened_gaps=0,
+            resolved_gaps=0,
+            recovered_works_count=0,
+            recovered_events_count=rec_ev_inc,
+            first_entered_works=fe_inc,
+            reopened_works=ro_inc,
+            scope_delta_works=sc_inc,
+            stats_schema_version="v1.2.15",
+            updated_at=ts,
+        )
+        .on_conflict_do_update(
+            index_elements=["day_cst"],
+            set_={
+                "recovered_events_count": DailyHealingStats.recovered_events_count + rec_ev_inc,
+                "first_entered_works": DailyHealingStats.first_entered_works + fe_inc,
+                "reopened_works": DailyHealingStats.reopened_works + ro_inc,
+                "scope_delta_works": DailyHealingStats.scope_delta_works + sc_inc,
+                "updated_at": ts,
+            },
+        )
+    )
+    await session.execute(stmt_st)
 
 
 async def reconcile_daily_work_conservation(
@@ -1138,16 +1238,46 @@ async def reconcile_daily_work_conservation(
         )
     )
     net_flow = first_enter + reopen - recover_events + scope_delta
+    daily_row = await session.get(DailyHealingStats, eff_day)
+    stored_opening = (
+        int(daily_row.opening_recheck_works)
+        if (daily_row is not None and daily_row.opening_recheck_works is not None)
+        else None
+    )
+    opening_captured_at = (
+        daily_row.opening_captured_at.isoformat()
+        if (daily_row is not None and daily_row.opening_captured_at is not None)
+        else None
+    )
+
+    # v1.2.15 P1-A：绝不从期末倒推伪造零差额！
+    # - 优先使用调用方显式传入的独立期初，其次使用日界独立捕获的 DailyHealingStats.opening_recheck_works；
+    # - 若两者均缺失，显式标记 missing_opening_baseline，返回 opening/expected/discrepancy 为 None。
     if opening_recheck_count is not None:
-        eff_opening = int(opening_recheck_count)
+        eff_opening: int | None = int(opening_recheck_count)
         opening_source = "explicit"
+    elif stored_opening is not None:
+        eff_opening = stored_opening
+        opening_source = "daily_baseline"
     else:
-        eff_opening = max(0, actual_ending - net_flow)
-        opening_source = "inferred_from_closing"
-    expected_ending = eff_opening + net_flow
+        eff_opening = None
+        opening_source = "missing_opening_baseline"
+
+    if eff_opening is not None:
+        expected_ending: int | None = eff_opening + net_flow
+        discrepancy: int | None = actual_ending - expected_ending
+        recon_status = "balanced" if discrepancy == 0 else "discrepancy"
+    else:
+        expected_ending = None
+        discrepancy = None
+        recon_status = "missing_opening_baseline"
+
     return {
         "day_cst": eff_day,
+        "reconciliation_status": recon_status,
         "opening_source": opening_source,
+        "opening_captured_at": opening_captured_at,
+        "stats_schema_version": str(daily_row.stats_schema_version) if (daily_row and daily_row.stats_schema_version) else "v1.2.15",
         "opening_recheck": eff_opening,
         "opening_recheck_works": eff_opening,
         "first_enter": first_enter,
@@ -1162,7 +1292,7 @@ async def reconcile_daily_work_conservation(
         "expected_ending_recheck": expected_ending,
         "actual_ending_recheck": actual_ending,
         "closing_recheck_works": actual_ending,
-        "discrepancy": actual_ending - expected_ending,
+        "discrepancy": discrepancy,
     }
 
 
@@ -1279,6 +1409,7 @@ async def reconcile_work_gaps_after_enrich(
     bangumi_subresource_gaps: list[str] | None = None,
     douban_subresource_gaps_by_season: dict[int, list[str]] | None = None,
     douban_subresources_evaluated_seasons: set[int] | None = None,
+    douban_verified_sub_fields_by_season: dict[int, set[str]] | None = None,
     douban_season_subject_ids: dict[int, str] | None = None,
     bound_external_ids: dict[str, str] | None = None,
     bound_season_external_ids: dict[tuple[int, str], str] | None = None,
@@ -1850,23 +1981,38 @@ async def reconcile_work_gaps_after_enrich(
             if await resolve_work_gap(session, work_id=work.id, source="neodb", resource_kind="accepted_pending", season_number=-1, now=ts):
                 resolved_cnt += 1
         if src == "douban" and _src_evaluated_rkind("douban", "subresources"):
-            # 仅销账本轮实际评估过且无缺失子资源的季号（补首季绝不误销第二季子资源缺口）
+            # 仅销账本轮实际评估过且真实覆盖所有缺失字段的季号（补首季绝不误销第二季，仅补评分绝不误销未评估字段）
             eval_sub_seasons = (
                 set(douban_subresources_evaluated_seasons)
                 if douban_subresources_evaluated_seasons is not None
                 else ({-1} | set(fetched_seasons_ok.get("douban") or set()))
             )
+            verified_sub_map = douban_verified_sub_fields_by_season or {}
             for ev_sn in sorted(eval_sub_seasons):
-                if ev_sn not in effective_db_sub_by_season and not (ev_sn in db_sub_by_season and preserved_subresource_fields):
-                    if await resolve_work_gap(
-                        session,
-                        work_id=work.id,
-                        source="douban",
-                        resource_kind="subresources",
-                        season_number=int(ev_sn),
-                        now=ts,
-                    ):
-                        resolved_cnt += 1
+                if ev_sn in effective_db_sub_by_season or (ev_sn in db_sub_by_season and preserved_subresource_fields):
+                    continue
+                ex_g = existing_gap_by_key.get(("douban", "subresources", int(ev_sn)))
+                if ex_g is not None and ex_g.status == GAP_STATUS_OPEN and verified_sub_map:
+                    req_missing = set(extract_douban_subresource_fields(ex_g))
+                    got_ok = {str(x).strip().lower() for x in (verified_sub_map.get(int(ev_sn)) or set())}
+                    still_missing = sorted(req_missing - got_ok)
+                    if req_missing and still_missing:
+                        # 部分字段已补齐但仍有未补字段：只缩小缺口字段清单，绝不提前关闭缺口
+                        ev_j = dict(ex_g.evidence_json or {})
+                        ev_j["missing_fields"] = still_missing
+                        ex_g.evidence_json = ev_j
+                        ex_g.last_error = ",".join(still_missing)[:300]
+                        ex_g.updated_at = ts
+                        continue
+                if await resolve_work_gap(
+                    session,
+                    work_id=work.id,
+                    source="douban",
+                    resource_kind="subresources",
+                    season_number=int(ev_sn),
+                    now=ts,
+                ):
+                    resolved_cnt += 1
         if src == "bangumi" and not bgm_sub_gaps and _src_evaluated_rkind("bangumi", "subresources"):
             if await resolve_work_gap(session, work_id=work.id, source="bangumi", resource_kind="subresources", season_number=-1, now=ts):
                 resolved_cnt += 1
@@ -2029,11 +2175,15 @@ async def reconcile_work_gaps_after_enrich(
         now=ts,
     )
 
-    # v1.2.14 P1-1：同一事务内记录作品级复核生命周期流转事件（首次进入 / 重开 / 恢复）
+    # v1.2.14 P1-1 + v1.2.15 P1-A：同一事务内记录作品级复核生命周期流转事件（含全部关联开放缺口摘要与稳定幂等键）
     after_sync_hint = "partial" if has_any_unresolved else "ready"
     if not prior_needs_recheck and has_any_unresolved:
         ev_kind = "first_enter" if (is_first_ingest or not had_any_prior_gap_history) else "reopen"
-        top_g = open_gaps[0] if open_gaps else (paused_gaps[0] if paused_gaps else None)
+        active_unresolved = open_gaps or paused_gaps
+        top_g = active_unresolved[0] if active_unresolved else None
+        all_gap_tags = ",".join(
+            f"{g.source}:{g.resource_kind}:S{int(g.season_number)}" for g in active_unresolved[:6]
+        )
         await record_work_state_event(
             session,
             event_type=ev_kind,
@@ -2049,6 +2199,7 @@ async def reconcile_work_gaps_after_enrich(
             job_id=job_id,
             source=str(top_g.source) if top_g is not None else "",
             season_number=int(top_g.season_number) if top_g is not None else -1,
+            fields_csv=all_gap_tags,
             reason=str(top_g.reason) if top_g is not None else "entered_recheck",
             idempotency_key=f"{event_idempotency_key}:{ev_kind}" if event_idempotency_key else "",
             is_demo=bool(work.is_demo),

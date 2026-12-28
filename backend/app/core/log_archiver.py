@@ -657,6 +657,20 @@ class WeeklyRoleFileHandler(logging.Handler):
         super().__init__(level=logging.INFO)
         self.logs_root = logs_root
         self.role_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", (role_label or "app").strip().lower()) or "app"
+        try:
+            from app import APP_VERSION as _app_ver
+            from app.core.cluster_state import get_process_instance_id as _get_inst_id
+
+            self._instance_id = _get_inst_id(self.role_label)
+            self._app_version = str(_app_ver or "")
+        except Exception:
+            self._instance_id = f"{self.role_label}-{os.getpid()}"
+            self._app_version = ""
+        try:
+            _ident = get_settings().effective_build_identity()
+            self._build_commit = str(_ident.get("build_commit") or "")
+        except Exception:
+            self._build_commit = ""
         self.retention_weeks = max(1, int(retention_weeks or 12))
         self.max_part_bytes = max(1024 * 1024, int(max_part_bytes))
         self._max_info_queue = max(32, int(max_info_queue))
@@ -743,10 +757,16 @@ class WeeklyRoleFileHandler(logging.Handler):
             is_warn = record.levelno >= logging.WARNING
             jsonl_entry: dict[str, Any] | None = None
             if is_warn:
+                ev_id_src = f"{self.role_label}|{self._instance_id}|{ts_str}|{record.levelname}|{record.name}|{clean_msg}"
+                ev_uid = f"log_{hashlib.sha256(ev_id_src.encode('utf-8')).hexdigest()[:20]}"
                 jsonl_entry = {
+                    "event_id": ev_uid,
                     "ts": ts_str,
                     "week": week_key,
                     "role": self.role_label,
+                    "instance_id": self._instance_id,
+                    "app_version": self._app_version,
+                    "build_commit": self._build_commit,
                     "level": record.levelname,
                     "logger": record.name,
                     "message": clean_msg,
@@ -828,6 +848,18 @@ class WeeklyRoleFileHandler(logging.Handler):
                 except OSError as exc:
                     self._write_errors += 1
                     self._last_write_error = sanitize_exception_message(exc, max_len=200)
+
+            # v1.2.15 P1-A：所有角色告警同步落盘至只追加不可变分片（带 instance_id / build_commit 与 SHA-256 封片校验）
+            for _wk, dt, _line, entry in warns:
+                _SHARD_ARCHIVER.append_event(
+                    self.logs_root,
+                    role=self.role_label,
+                    instance_id=self._instance_id,
+                    kind="warn_error",
+                    payload=entry,
+                    dt=dt,
+                    event_id=str(entry.get("event_id") or "") or None,
+                )
 
     def _writer_loop(self) -> None:
         while True:
@@ -1005,24 +1037,26 @@ def write_weekly_diagnostic_summary(
             lane_stats = lpr.get("patrol_lane_stats") if isinstance(lpr.get("patrol_lane_stats"), dict) else {}
             rec_lane = lane_stats.get("recheck") if isinstance(lane_stats.get("recheck"), dict) else {}
             due_inter = adj.get("recheck_due_intersection") if isinstance(adj.get("recheck_due_intersection"), dict) else {}
+            # v1.2.15 P0-D：归档层直接写入聚合层一致的派发后最终快照，禁止再次叠加派发前候选数导致越界
             runnable_unassigned_val = (
-                int(rec_lane["runnable_unassigned"])
-                if isinstance(rec_lane.get("runnable_unassigned"), int)
+                int(adj["runnable_unassigned_works"])
+                if isinstance(adj.get("runnable_unassigned_works"), int)
+                else None
+            )
+            runnable_now_val = (
+                int(adj["runnable_now_works"])
+                if isinstance(adj.get("runnable_now_works"), int)
+                else None
+            )
+            pre_dispatch_candidates_val = (
+                int(adj["pre_dispatch_runnable_candidates"])
+                if isinstance(adj.get("pre_dispatch_runnable_candidates"), int)
                 else (
-                    int(adj["runnable_unassigned_works"])
-                    if isinstance(adj.get("runnable_unassigned_works"), int)
+                    int(rec_lane["pre_dispatch_candidates"])
+                    if isinstance(rec_lane.get("pre_dispatch_candidates"), int)
                     else None
                 )
             )
-            runnable_now_val: int | None = None
-            if runnable_unassigned_val is not None:
-                runnable_now_val = (
-                    int(due_inter.get("running") or 0)
-                    + int(due_inter.get("queued") or 0)
-                    + runnable_unassigned_val
-                )
-            elif isinstance(adj.get("runnable_now_works"), int):
-                runnable_now_val = int(adj["runnable_now_works"])
 
             raw_op_deltas = safe_summary.get("operation_deltas")
             op_deltas_out = raw_op_deltas if isinstance(raw_op_deltas, dict) else None
@@ -1052,7 +1086,9 @@ def write_weekly_diagnostic_summary(
                 "eligible_now_works": int(adj.get("eligible_now_works") if adj.get("eligible_now_works") is not None else (adj.get("due_recheck_works") or 0)),
                 "runnable_now_works": runnable_now_val,
                 "runnable_unassigned_works": runnable_unassigned_val,
+                "pre_dispatch_runnable_candidates": pre_dispatch_candidates_val,
                 "runnable_scan_exhaustive": rec_lane.get("scan_exhaustive") if isinstance(rec_lane.get("scan_exhaustive"), bool) else None,
+                "runnable_scan_time": rec_lane.get("scan_time") or adj.get("runnable_scan_time"),
                 "planned_due_works": int(adj["planned_due_works"]) if adj.get("has_first_due_baseline") else None,
                 "recheck_due_intersection": due_inter,
                 "first_due_plan_matrix": adj.get("first_due_plan_matrix") or {},
@@ -1078,12 +1114,19 @@ def write_weekly_diagnostic_summary(
                         "status": v.get("status"),
                         "sent_5m": int(v.get("sent_5m") or 0),
                         "http_429": int(v.get("http_429_count") or 0),
+                        "http_429_total": int(v.get("http_429_count") or 0),
                         "risk_blocks": int(v.get("risk_block_count") or 0),
+                        "risk_blocks_total": int(v.get("risk_block_count") or 0),
                         "http_400_isolated": int(v.get("http_400_item_isolated_count") or 0),
                         "avg_latency_ms": v.get("avg_latency_ms"),
                         "operation_cooldowns": sorted((v.get("operation_cooldowns") or {}).keys()) if isinstance(v.get("operation_cooldowns"), dict) else [],
                         "rate_per_sec": v.get("rate_per_sec"),
                         "sampled_roles": v.get("sampled_roles"),
+                        "counter_semantics": {
+                            "sent_5m": "rolling_5m_window",
+                            "http_429_total": "process_cumulative",
+                            "risk_blocks_total": "process_cumulative",
+                        },
                     }
                     for k, v in sh.items()
                     if isinstance(v, dict)
@@ -1179,13 +1222,23 @@ def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path]
     worker_unique_records: dict[tuple[str, str, str, str, str], dict[str, str]] = {}
     worker_raw_entries = 0
     worker_duplicates_removed = 0
+    api_unique_records: dict[tuple[str, str, str, str, str], dict[str, str]] = {}
+    api_raw_entries = 0
+    api_duplicates_removed = 0
+    seen_shard_event_ids: set[str] = set()
     files_scanned = 0
+    conflict_files_detected = 0
 
     for fp in candidate_files:
         fname = fp.name
         if fname.endswith(".manifest.json"):
             continue
+        if "shards" in fp.parts:
+            # shards/ 统一通过 read_merged_log_shards 按封片校验 + 尾半行跳过 + event_id 幂等合并
+            continue
         files_scanned += 1
+        if "RemoveLocalConflict" in fname:
+            conflict_files_detected += 1
         try:
             text_content = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -1265,13 +1318,146 @@ def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path]
                         "logger": w_key[3],
                         "message": w_key[4],
                     }
+        elif fname.startswith("warnings-errors-api") and fname.endswith(".jsonl"):
+            for ln in text_content.splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                api_raw_entries += 1
+                a_key = (
+                    str(obj.get("ts") or ""),
+                    str(obj.get("role") or "api"),
+                    str(obj.get("level") or ""),
+                    str(obj.get("logger") or ""),
+                    str(obj.get("message") or ""),
+                )
+                if a_key in api_unique_records:
+                    api_duplicates_removed += 1
+                else:
+                    api_unique_records[a_key] = {
+                        "ts": a_key[0],
+                        "role": a_key[1],
+                        "level": a_key[2],
+                        "logger": a_key[3],
+                        "message": a_key[4],
+                    }
+        elif fname.startswith("api") and ".log" in fname:
+            for ln in text_content.splitlines():
+                m = _TEXT_LOG_LINE_RE.match(ln.strip())
+                if not m:
+                    continue
+                api_raw_entries += 1
+                a_key = (
+                    m.group("ts"),
+                    m.group("role"),
+                    m.group("level"),
+                    m.group("logger"),
+                    m.group("msg"),
+                )
+                if a_key in api_unique_records:
+                    api_duplicates_removed += 1
+                else:
+                    api_unique_records[a_key] = {
+                        "ts": a_key[0],
+                        "role": a_key[1],
+                        "level": a_key[2],
+                        "logger": a_key[3],
+                        "message": a_key[4],
+                    }
+
+    # v1.2.15 P1-A：接入只追加分片（shards/）并幂等合并巡检帧、Worker 与 API 告警事件
+    shard_roots: list[Path] = [logs_dir]
+    for ep in extra_import_paths or []:
+        if ep.is_dir():
+            shard_roots.append(ep)
+    shard_summary = {
+        "events_merged": 0,
+        "sealed_verified": 0,
+        "sealed_corrupted": 0,
+        "active_files_read": 0,
+        "partial_lines_skipped": 0,
+        "duplicate_events_merged": 0,
+    }
+    seen_shard_roots: set[str] = set()
+    for sr in shard_roots:
+        r_key = str(sr.resolve()) if sr.exists() else str(sr)
+        if r_key in seen_shard_roots:
+            continue
+        seen_shard_roots.add(r_key)
+        sm = read_merged_log_shards(sr)
+        shard_summary["sealed_verified"] += int(sm["sealed_verified"])
+        shard_summary["sealed_corrupted"] += int(sm["sealed_corrupted"])
+        shard_summary["active_files_read"] += int(sm["active_files_read"])
+        shard_summary["partial_lines_skipped"] += int(sm["partial_lines_skipped"])
+        shard_summary["duplicate_events_merged"] += int(sm["duplicate_events_merged"])
+        for ev in sm["events"]:
+            ev_id = str(ev.get("event_id") or "")
+            if ev_id:
+                if ev_id in seen_shard_event_ids:
+                    shard_summary["duplicate_events_merged"] += 1
+                    continue
+                seen_shard_event_ids.add(ev_id)
+            shard_summary["events_merged"] += 1
+            ev_kind = str(ev.get("kind") or "")
+            ev_role = str(ev.get("role") or "")
+            ev_payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            if ev_kind == "patrol_frame" and isinstance(ev_payload.get("ts_cst"), str):
+                patrol_frames_by_ts.setdefault(ev_payload["ts_cst"], ev_payload)
+            elif ev_kind == "warn_error" and ev_payload:
+                rec_key = (
+                    str(ev_payload.get("ts") or ev.get("ts_cst") or ""),
+                    str(ev_payload.get("role") or ev_role),
+                    str(ev_payload.get("level") or "WARNING"),
+                    str(ev_payload.get("logger") or ""),
+                    str(ev_payload.get("message") or ""),
+                )
+                if ev_role.startswith("worker"):
+                    worker_raw_entries += 1
+                    if rec_key in worker_unique_records:
+                        worker_duplicates_removed += 1
+                    else:
+                        worker_unique_records[rec_key] = {
+                            "ts": rec_key[0],
+                            "role": rec_key[1],
+                            "level": rec_key[2],
+                            "logger": rec_key[3],
+                            "message": rec_key[4],
+                        }
+                elif ev_role.startswith("api"):
+                    api_raw_entries += 1
+                    if rec_key in api_unique_records:
+                        api_duplicates_removed += 1
+                    else:
+                        api_unique_records[rec_key] = {
+                            "ts": rec_key[0],
+                            "role": rec_key[1],
+                            "level": rec_key[2],
+                            "logger": rec_key[3],
+                            "message": rec_key[4],
+                        }
 
     hist_dts: list[tuple[str, datetime]] = []
+    runnable_bounds_violations_count = 0
     for ts_k in sorted(patrol_frames_by_ts.keys()):
+        frame_obj = patrol_frames_by_ts[ts_k]
         try:
             hist_dts.append((ts_k, datetime.fromisoformat(ts_k)))
         except ValueError:
             pass
+        due_v = frame_obj.get("due_recheck_works")
+        rn_v = frame_obj.get("runnable_now_works")
+        ru_v = frame_obj.get("runnable_unassigned_works")
+        due_inter_f = frame_obj.get("recheck_due_intersection") if isinstance(frame_obj.get("recheck_due_intersection"), dict) else {}
+        unassigned_v = due_inter_f.get("unassigned")
+        viol_rn = isinstance(rn_v, int) and isinstance(due_v, int) and rn_v > due_v
+        viol_ru = isinstance(ru_v, int) and isinstance(unassigned_v, int) and ru_v > unassigned_v
+        if viol_rn or viol_ru:
+            runnable_bounds_violations_count += 1
     scheduler_patrol_dts.sort(key=lambda x: x[1])
 
     # 双指针按 <= 2.0s 配对 scheduler.log 与 weekly-patrol-history.jsonl，统计单侧缺行点
@@ -1303,13 +1489,26 @@ def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path]
 
     return {
         "files_scanned": files_scanned,
+        "conflict_files_detected": conflict_files_detected,
         "patrol_frames_count": len(patrol_frames_by_ts),
         "scheduler_patrol_lines_count": len(scheduler_patrol_dts),
         "matched_patrol_pairs": matched_pairs,
         "one_sided_missing_points_count": len(only_in_scheduler) + len(only_in_history),
         "only_in_scheduler": only_in_scheduler,
         "only_in_history": only_in_history,
+        "runnable_bounds_violations_count": runnable_bounds_violations_count,
         "unique_worker_records_count": len(worker_unique_records),
         "worker_raw_entries": worker_raw_entries,
         "worker_duplicates_removed": worker_duplicates_removed,
+        "unique_api_records_count": len(api_unique_records),
+        "api_raw_entries": api_raw_entries,
+        "api_duplicates_removed": api_duplicates_removed,
+        "shards_summary": shard_summary,
+        "coverage_start": hist_dts[0][0] if hist_dts else None,
+        "coverage_end": hist_dts[-1][0] if hist_dts else None,
+        "role_coverage": {
+            "scheduler_patrol_frames": len(patrol_frames_by_ts),
+            "worker_unique_records": len(worker_unique_records),
+            "api_unique_records": len(api_unique_records),
+        },
     }

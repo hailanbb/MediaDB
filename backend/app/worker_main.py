@@ -68,6 +68,8 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                 pass
 
     await init_database(auto_migrate=False)
+    for _boot_src in ("douban", "tmdb", "bangumi", "neodb"):
+        await rate_circuit_manager.sync_shared_cooldown(_boot_src, force=True)
     await usage_buffer.start_auto_flush(interval_seconds=5.0)
     patrol_scheduler.register_queue_handlers()
     await task_queue.start(fast_workers=settings.fast_workers, bulk_workers=settings.bulk_workers)
@@ -79,6 +81,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
     applied_resets: dict[str, float] = {}
     await apply_pending_circuit_resets(applied_resets)
     started_at_iso = datetime.now(timezone.utc).isoformat()
+    ident = settings.effective_build_identity()
     _touch_heartbeat(hb_path)
     qst = task_queue.status()
     await upsert_service_heartbeat(
@@ -89,6 +92,8 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         in_flight_count=int(qst.get("in_flight_count", 0)),
         meta={
             "app_version": APP_VERSION,
+            "release_tag": ident["release_tag"],
+            "build_commit": ident["build_commit"],
             "started_at": started_at_iso,
             "fast_workers": settings.fast_workers,
             "bulk_workers": settings.bulk_workers,
@@ -131,6 +136,8 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                 last_error=poll_err,
                 meta={
                     "app_version": APP_VERSION,
+                    "release_tag": ident["release_tag"],
+                    "build_commit": ident["build_commit"],
                     "started_at": started_at_iso,
                     "stats": qst.get("stats", {}),
                     "queue_status": qst,
@@ -148,6 +155,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
         logger.info("MediaDB worker draining in-flight tasks...")
         await _wait_inflight_drain(drain_timeout)
         await task_queue.stop()
+        await rate_circuit_manager.flush_pending_shared_writes(timeout=3.0)
         await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
         await close_shared_source_clients()
@@ -170,7 +178,10 @@ async def run_scheduler_role() -> None:
                 pass
 
     applied_resets: dict[str, float] = {}
+    sched_ident = get_settings().effective_build_identity()
     await init_database(auto_migrate=False)
+    for _boot_src in ("douban", "tmdb", "bangumi", "neodb"):
+        await rate_circuit_manager.sync_shared_cooldown(_boot_src, force=True)
     await usage_buffer.start_auto_flush(interval_seconds=5.0)
     await patrol_scheduler.start()
     _touch_heartbeat(hb_path)
@@ -180,6 +191,9 @@ async def run_scheduler_role() -> None:
         role="scheduler",
         status="ok",
         meta={
+            "app_version": APP_VERSION,
+            "release_tag": sched_ident["release_tag"],
+            "build_commit": sched_ident["build_commit"],
             "last_patrol_at": init_st.get("last_patrol_at"),
             "oldest_overdue_seconds": init_st.get("oldest_overdue_seconds", 0),
             "scheduler_status": init_st,
@@ -204,6 +218,9 @@ async def run_scheduler_role() -> None:
                 status="error" if st.get("last_error") else "ok",
                 last_error=str(st.get("last_error") or ""),
                 meta={
+                    "app_version": APP_VERSION,
+                    "release_tag": sched_ident["release_tag"],
+                    "build_commit": sched_ident["build_commit"],
                     "last_patrol_at": st.get("last_patrol_at"),
                     "oldest_overdue_seconds": st.get("oldest_overdue_seconds", 0),
                     "scheduler_status": st,
@@ -217,6 +234,7 @@ async def run_scheduler_role() -> None:
                 continue
     finally:
         await patrol_scheduler.stop()
+        await rate_circuit_manager.flush_pending_shared_writes(timeout=3.0)
         await usage_buffer.stop_auto_flush()
         await usage_buffer.flush()
         await close_shared_source_clients()

@@ -148,14 +148,26 @@ async def test_h1_emby_gate_fail_closed_and_recheck_before_release(v1212_env, mo
     assert g_worker_off["gate"] == "hold" and g_worker_off["allowed_batch"] == 0
 
     # 2) caution 状态 allowed_batch 必须为 0
+    _full_trend_ok = {
+        "status": "estimated",
+        "windows": [{"hours": 6, "net_removed": 12, "net_per_hour": 2.0}, {"hours": 12, "net_removed": 24, "net_per_hour": 2.0}],
+        "tv_strict_ready_delta_24h": 5,
+    }
+    _full_base_ctx = {
+        "snapshot_generated_at": now.isoformat(),
+        "roles_freshness": {"worker": {"alive": True, "stale": False, "age_seconds": 3}},
+        "policy_sync": {"worker_alive": True, "scheduler_alive": True, "local_sync_error": "", "worker_sync_error": "", "scheduler_sync_error": ""},
+    }
     g_caution = evaluate_emby_expansion_gate(
         {
-            "sources_health": {"tmdb": {"enabled": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
+            **_full_base_ctx,
+            "sources_health": {"tmdb": {"enabled": True, "configured": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
             "adjudication_healing": {"due_recheck_works": 150, "oldest_overdue_recheck_seconds": 1800},
-            "queue": {"db_pending_unique_works": 50},
+            "queue": {"running": True, "db_pending_unique_works": 50},
             "missing_roles": [],
             "worker_online": True,
         },
+        _full_trend_ok,
         now=now,
     )
     assert g_caution["gate"] == "caution" and g_caution["allowed_batch"] == 0
@@ -165,12 +177,14 @@ async def test_h1_emby_gate_fail_closed_and_recheck_before_release(v1212_env, mo
     # 3) pilot_ready 默认允许 20 且 10 分钟后过期失效
     g_pilot = evaluate_emby_expansion_gate(
         {
-            "sources_health": {"tmdb": {"enabled": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
+            **_full_base_ctx,
+            "sources_health": {"tmdb": {"enabled": True, "configured": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
             "adjudication_healing": {"due_recheck_works": 10, "oldest_overdue_recheck_seconds": 120},
-            "queue": {"db_pending_unique_works": 5},
+            "queue": {"running": True, "db_pending_unique_works": 5},
             "missing_roles": [],
             "worker_online": True,
         },
+        _full_trend_ok,
         now=now,
     )
     assert g_pilot["gate"] == "pilot_ready" and g_pilot["allowed_batch"] == 20
@@ -248,14 +262,20 @@ async def test_h1_emby_gate_fail_closed_and_recheck_before_release(v1212_env, mo
     assert r_mid_hold["enqueued"] == 0 and r_mid_hold["gate"] == "hold"
 
     # 5d) pilot_ready 且未过期 -> 即使配置为 100，首批试点不得超过 20，且回执与决策同 decision_id
+    now_live_g = utcnow()
     g_pilot_live = evaluate_emby_expansion_gate(
         {
-            "sources_health": {"tmdb": {"enabled": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
+            "snapshot_generated_at": now_live_g.isoformat(),
+            "roles_freshness": {"worker": {"alive": True, "stale": False, "age_seconds": 2}},
+            "policy_sync": {"worker_alive": True, "scheduler_alive": True},
+            "sources_health": {"tmdb": {"enabled": True, "configured": True, "status": "closed"}, "douban": {"enabled": True, "status": "closed"}},
             "adjudication_healing": {"due_recheck_works": 5, "oldest_overdue_recheck_seconds": 60},
-            "queue": {"db_pending_unique_works": 3},
+            "queue": {"running": True, "db_pending_unique_works": 3},
             "missing_roles": [],
             "worker_online": True,
-        }
+        },
+        _full_trend_ok,
+        now=now_live_g,
     )
     async with get_session_factory()() as db:
         r_ok = await sync_from_emby_server(

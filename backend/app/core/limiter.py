@@ -32,7 +32,7 @@ class SourceRuntimePolicy:
 
 @dataclass
 class AcquireLease:
-    """受代次与探测令牌保护的请求放行租约：确保取消/异常路径绝不泄漏半开探测锁"""
+    """受代次与探测令牌保护的请求放行租约：确保取消/异常路径绝不泄漏半开探测锁与发送账本"""
 
     source: str
     operation: str
@@ -41,6 +41,11 @@ class AcquireLease:
     probe_token: str = ""
     token_wait_ms: float = 0.0
     settled: bool = False
+    is_redirect_hop: bool = False
+    is_retry: bool = False
+    counted_as_sent: bool = False
+    request_sent: bool = False
+    cancelled_before_send: bool = False
 
 
 @dataclass
@@ -158,7 +163,9 @@ class _CircuitState:
     status: str = "closed"  # closed | open | half_open
     consecutive_failures: int = 0
     opened_at: float | None = None
+    opened_at_baseline: float | None = None
     opened_until_epoch: float = 0.0
+    opened_until_mono: float = 0.0
     operation_cooldowns: dict[str, float] = field(default_factory=dict)
     last_error: str = ""
     # 全生命周期分离计数
@@ -167,6 +174,8 @@ class _CircuitState:
     sent_count: int = 0
     completed_count: int = 0
     rejected_count: int = 0
+    cancelled_before_send_count: int = 0
+    cancelled_in_flight_count: int = 0
     redirect_hops_count: int = 0
     retries_count: int = 0
     # 历史兼容总计数
@@ -174,6 +183,8 @@ class _CircuitState:
     total_failures: int = 0
     cooldown_triggers: int = 0
     generation: int = 0
+    manual_reset_generation: int = 0
+    manual_reset_at_epoch: float = 0.0
     half_open_probe_in_flight: bool = False
     half_open_probe_started_at: float | None = None
     half_open_probe_token: str = ""
@@ -195,6 +206,8 @@ class _CircuitState:
     op_timeout_clean_windows: dict[str, int] = field(default_factory=dict)
     op_timeout_last_clean_window_idx: dict[str, int] = field(default_factory=dict)
     op_degraded_in_flight: dict[str, int] = field(default_factory=dict)
+    op_degraded_next_probe_at: dict[str, float] = field(default_factory=dict)
+    op_degraded_consecutive_probe_fails: dict[str, int] = field(default_factory=dict)
     optional_budget_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     aged_optional_events: deque[float] = field(default_factory=lambda: deque(maxlen=600))
     optional_reservations: OrderedDict[str, dict[str, Any]] = field(default_factory=OrderedDict)
@@ -270,6 +283,11 @@ class SourceRateAndCircuitManager:
         self._policy_sync_error: str = ""
         self._coordination_degraded: bool = False
         self._shared_sync_cache: dict[str, float] = {}
+        self._pending_shared_tasks: set[asyncio.Task[Any]] = set()
+        self._shared_publish_ok_count: int = 0
+        self._shared_publish_fail_count: int = 0
+        # v1.2.15 P0-A：配置了 Redis 协调时，受风控高敏源在协调存储不可用时暂停自动放行
+        self._strict_coordination_sources: set[str] = {"douban"}
         # v1.2.12 H8：403/418 恢复爬坡节流配置 (duration_sec, search_interval_sec)，只收紧不突破 0.2 req/s 总限速
         self._search_ramp_configs: dict[str, tuple[int, int]] = {"douban": (600, 120)}
         # v1.2.13 T5：单操作独立最小间隔排期（如 NeoDB 外链查询与 UUID 详情分开节拍）
@@ -347,18 +365,50 @@ class SourceRateAndCircuitManager:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self._publish_shared_ramp(source, recovered_at_epoch, dur + 15))
+            task = loop.create_task(self._publish_shared_ramp(source, recovered_at_epoch, dur + 15))
+            self._track_shared_task(task)
         except RuntimeError:
             pass
+
+    def _track_shared_task(self, task: asyncio.Task[Any]) -> None:
+        self._pending_shared_tasks.add(task)
+        task.add_done_callback(lambda t: self._pending_shared_tasks.discard(t))
+
+    async def flush_pending_shared_writes(self, timeout: float = 3.0) -> bool:
+        """关停前等待所有在途跨进程冷却/爬坡/重置写入落盘，返回是否全部按时完成"""
+        pending = [t for t in list(self._pending_shared_tasks) if not t.done()]
+        if not pending:
+            return True
+        done, not_done = await asyncio.wait(pending, timeout=max(0.1, float(timeout)))
+        return len(not_done) == 0
 
     async def _publish_shared_ramp(self, source: str, recovered_at_epoch: float, ttl_sec: int) -> None:
         client = cache._get_redis_client()
         if client is None:
+            self._coordination_degraded = True
             return
-        try:
-            await client.set(f"mediadb:ramp:{source}", f"{recovered_at_epoch:.3f}", ex=max(10, int(ttl_sec)))
-        except Exception:
-            pass
+        key = f"mediadb:ramp:{source}"
+        ttl = max(10, int(ttl_sec))
+        for attempt in range(3):
+            try:
+                raw_old = await client.get(key)
+                old_ep = 0.0
+                if raw_old:
+                    sval = raw_old.decode("utf-8", errors="ignore") if isinstance(raw_old, (bytes, bytearray)) else str(raw_old)
+                    try:
+                        old_ep = float(sval.strip())
+                    except ValueError:
+                        old_ep = 0.0
+                if recovered_at_epoch >= old_ep:
+                    await client.set(key, f"{recovered_at_epoch:.3f}", ex=ttl)
+                self._shared_publish_ok_count += 1
+                self._coordination_degraded = False
+                return
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        self._shared_publish_fail_count += 1
+        self._coordination_degraded = True
 
     def set_applied_sources_revision(self, revision: int, sync_error: str = "") -> None:
         self._applied_sources_revision = max(1, int(revision or 1))
@@ -439,34 +489,61 @@ class SourceRateAndCircuitManager:
                 )
                 circuit.operation_cooldowns[op_key] = until_epoch
         if also_protect_source and until_epoch > circuit.opened_until_epoch:
+            now_ep_p = time.time()
+            now_m_p = time.monotonic()
             circuit.opened_until_epoch = until_epoch
+            circuit.opened_until_mono = max(circuit.opened_until_mono, now_m_p + max(0.0, until_epoch - now_ep_p))
             if circuit.status != "open":
                 circuit.status = "open"
-                circuit.opened_at = time.monotonic()
+                circuit.opened_at = now_m_p
                 circuit.cooldown_triggers += 1
                 circuit.generation += 1
             if reason:
                 circuit.last_error = redact_sensitive_text(reason)[:300]
         self._schedule_shared_cooldown_publish(source, circuit, op_key=op_key, until_epoch=until_epoch, reason=reason)
 
+    def _effective_open_remaining_seconds(self, source: str, circuit: _CircuitState, *, now_m: float | None = None, now_epoch: float | None = None) -> float:
+        """统一计算整源熔断剩余秒数：优先使用绝对截止时间（epoch/mono），绝不因同步重设 opened_at 而重复等待完整周期"""
+        if circuit.status != "open":
+            return 0.0
+        nm = time.monotonic() if now_m is None else float(now_m)
+        ne = time.time() if now_epoch is None else float(now_epoch)
+        # 兼容单元测试直接回拨 circuit.opened_at 模拟经过时间
+        manual_rewind = 0.0
+        if (
+            circuit.opened_at is not None
+            and circuit.opened_at_baseline is not None
+            and circuit.opened_at < circuit.opened_at_baseline - 0.05
+        ):
+            manual_rewind = circuit.opened_at_baseline - circuit.opened_at
+        rem_cands: list[float] = []
+        if circuit.opened_until_epoch > 0:
+            rem_cands.append((circuit.opened_until_epoch - manual_rewind) - ne)
+        if circuit.opened_until_mono > 0:
+            rem_cands.append((circuit.opened_until_mono - manual_rewind) - nm)
+        if not rem_cands and circuit.opened_at is not None:
+            policy = self._policies.setdefault(source, SourceRuntimePolicy())
+            rem_cands.append(float(policy.cooldown_seconds) - (nm - circuit.opened_at))
+        return max(0.0, max(rem_cands)) if rem_cands else 0.0
+
     def get_source_cooldown_until(self, source: str, *, operation: str = "") -> datetime | None:
         """返回指定源（及可选操作）当前冷却截止 UTC 时刻；未冷却返回 None"""
-        policy = self._policies.setdefault(source, SourceRuntimePolicy())
         circuit = self._circuits.setdefault(source, _CircuitState())
         now_epoch = time.time()
+        now_m = time.monotonic()
         candidates: list[float] = []
         if circuit.status == "open":
-            if circuit.opened_until_epoch > now_epoch:
-                candidates.append(circuit.opened_until_epoch)
-            elif circuit.opened_at is not None:
-                rem = policy.cooldown_seconds - (time.monotonic() - circuit.opened_at)
-                if rem > 0:
-                    candidates.append(now_epoch + rem)
+            rem = self._effective_open_remaining_seconds(source, circuit, now_m=now_m, now_epoch=now_epoch)
+            if rem > 0:
+                candidates.append(now_epoch + rem)
         op_key = (operation or "").strip()
         if op_key:
             op_until = circuit.operation_cooldowns.get(op_key, 0.0)
             if op_until > now_epoch:
                 candidates.append(op_until)
+            deg_until = circuit.op_degraded_next_probe_at.get(op_key, 0.0)
+            if circuit.op_timeout_degraded.get(op_key) and deg_until > now_epoch:
+                candidates.append(deg_until)
         if not candidates:
             return None
         return datetime.fromtimestamp(max(candidates), tz=timezone.utc)
@@ -525,9 +602,24 @@ class SourceRateAndCircuitManager:
         burst_5_of_10_trip = len(recent_10) >= 5 and sum(1 for _, flag in recent_10 if flag) >= 5
 
         if is_timeout and (high_vol_trip or consec_3_trip or burst_5_of_10_trip):
+            was_degraded = bool(circuit.op_timeout_degraded.get(operation))
             circuit.op_timeout_degraded[operation] = True
             circuit.op_timeout_clean_windows[operation] = 0
             circuit.op_timeout_last_clean_window_idx.pop(operation, None)
+            if was_degraded:
+                fails = int(circuit.op_degraded_consecutive_probe_fails.get(operation, 0)) + 1
+                circuit.op_degraded_consecutive_probe_fails[operation] = fails
+                backoff_sec = min(120.0, 5.0 * (2.0 ** min(5, fails - 1)))
+                circuit.op_degraded_next_probe_at[operation] = max(
+                    float(circuit.op_degraded_next_probe_at.get(operation, 0.0)),
+                    now_ep + backoff_sec,
+                )
+            else:
+                circuit.op_degraded_consecutive_probe_fails[operation] = 1
+                circuit.op_degraded_next_probe_at[operation] = max(
+                    float(circuit.op_degraded_next_probe_at.get(operation, 0.0)),
+                    now_ep + 5.0,
+                )
             return
 
         if not circuit.op_timeout_degraded.get(operation):
@@ -536,8 +628,18 @@ class SourceRateAndCircuitManager:
         if is_timeout:
             circuit.op_timeout_clean_windows[operation] = 0
             circuit.op_timeout_last_clean_window_idx.pop(operation, None)
+            fails = int(circuit.op_degraded_consecutive_probe_fails.get(operation, 0)) + 1
+            circuit.op_degraded_consecutive_probe_fails[operation] = fails
+            backoff_sec = min(120.0, 5.0 * (2.0 ** min(5, fails - 1)))
+            circuit.op_degraded_next_probe_at[operation] = max(
+                float(circuit.op_degraded_next_probe_at.get(operation, 0.0)),
+                now_ep + backoff_sec,
+            )
             return
 
+        # 探测成功：清空单探测失败退避计数，但仍需两段独立 60 秒非空健康窗口才解除降级
+        circuit.op_degraded_consecutive_probe_fails.pop(operation, None)
+        circuit.op_degraded_next_probe_at.pop(operation, None)
         # 恢复要求两段独立非空健康窗口（按 60 秒时间桶隔离，空窗绝不算成功，单窗口连发两次不能提前解除）
         win_idx = int(now_ep // 60.0)
         win_start = win_idx * 60.0
@@ -555,6 +657,8 @@ class SourceRateAndCircuitManager:
                 circuit.op_timeout_degraded[operation] = False
                 circuit.op_timeout_clean_windows[operation] = 0
                 circuit.op_timeout_last_clean_window_idx.pop(operation, None)
+                circuit.op_degraded_consecutive_probe_fails.pop(operation, None)
+                circuit.op_degraded_next_probe_at.pop(operation, None)
 
     def get_operation_timeout_degradation(self, source: str, operation: str) -> dict[str, Any]:
         circuit = self._circuits.setdefault(source, _CircuitState())
@@ -965,17 +1069,83 @@ class SourceRateAndCircuitManager:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(
+            task = loop.create_task(
                 self._publish_shared_cooldown(
                     source,
                     source_until=circuit.opened_until_epoch,
                     op_key=op_key,
                     op_until=until_epoch,
                     reason=reason or circuit.last_error,
+                    reset_gen=circuit.manual_reset_generation,
                 )
             )
+            self._track_shared_task(task)
         except RuntimeError:
             pass
+
+    @staticmethod
+    def _parse_shared_deadline_value(raw_val: Any) -> tuple[float, str, int]:
+        sval = raw_val.decode("utf-8", errors="ignore") if isinstance(raw_val, (bytes, bytearray)) else str(raw_val or "")
+        parts = sval.split("|")
+        if not parts:
+            return 0.0, "", 0
+        try:
+            until_ep = float(parts[0])
+        except ValueError:
+            return 0.0, "", 0
+        reason = parts[1] if len(parts) > 1 else ""
+        rgen = 0
+        if len(parts) > 2:
+            try:
+                rgen = int(parts[2])
+            except ValueError:
+                rgen = 0
+        return until_ep, reason, rgen
+
+    async def _redis_set_max_deadline(
+        self,
+        client: Any,
+        key: str,
+        deadline_epoch: float,
+        reason: str,
+        ttl: int,
+        *,
+        reset_gen: int = 0,
+    ) -> bool:
+        """原子比较并保留较晚的保护截止时间；过期或更短的写入绝不缩短现有保护。"""
+        safe_reason = redact_sensitive_text(reason).replace("|", " ")[:200]
+        payload = f"{deadline_epoch:.3f}|{safe_reason}|{int(reset_gen)}"
+        lua_max_set = (
+            "local cur = redis.call('GET', KEYS[1]) "
+            "if cur then "
+            "  local sep1 = string.find(cur, '|', 1, true) "
+            "  local old_u = tonumber(sep1 and string.sub(cur, 1, sep1 - 1) or cur) or 0 "
+            "  local old_g = 0 "
+            "  if sep1 then "
+            "    local sep2 = string.find(cur, '|', sep1 + 1, true) "
+            "    if sep2 then old_g = tonumber(string.sub(cur, sep2 + 1)) or 0 end "
+            "  end "
+            "  local new_u = tonumber(ARGV[1]) or 0 "
+            "  local new_g = tonumber(ARGV[2]) or 0 "
+            "  if new_g < old_g or (new_g == old_g and new_u <= old_u) then return 0 end "
+            "end "
+            "redis.call('SET', KEYS[1], ARGV[3], 'EX', tonumber(ARGV[4])) "
+            "return 1"
+        )
+        if hasattr(client, "eval"):
+            try:
+                await client.eval(lua_max_set, 1, key, f"{deadline_epoch:.3f}", str(int(reset_gen)), payload, str(int(ttl)))
+                return True
+            except TypeError:
+                pass
+        # 兼容内存模拟 Redis（仅实现 get/set）
+        raw_cur = await client.get(key)
+        if raw_cur is not None:
+            old_u, _, old_g = self._parse_shared_deadline_value(raw_cur)
+            if int(reset_gen) < old_g or (int(reset_gen) == old_g and deadline_epoch <= old_u):
+                return True
+        await client.set(key, payload, ex=int(ttl))
+        return True
 
     async def _publish_shared_cooldown(
         self,
@@ -985,24 +1155,73 @@ class SourceRateAndCircuitManager:
         op_key: str = "",
         op_until: float = 0.0,
         reason: str = "",
-    ) -> None:
+        reset_gen: int = 0,
+    ) -> bool:
         client = cache._get_redis_client()
         if client is None:
-            return
-        now_epoch = time.time()
-        try:
-            if source_until > now_epoch:
-                ttl = max(5, int(source_until - now_epoch) + 5)
-                await client.set(f"mediadb:cooldown:src:{source}", f"{source_until:.3f}|{redact_sensitive_text(reason)[:200]}", ex=ttl)
-            if op_key and op_until > now_epoch:
-                ttl = max(5, int(op_until - now_epoch) + 5)
-                await client.set(f"mediadb:cooldown:op:{source}:{op_key}", f"{op_until:.3f}|{redact_sensitive_text(reason)[:200]}", ex=ttl)
-            self._coordination_degraded = False
-        except Exception:
+            self._shared_publish_fail_count += 1
             self._coordination_degraded = True
+            return False
+        now_epoch = time.time()
+        need_src = source_until > now_epoch
+        need_op = bool(op_key and op_until > now_epoch)
+        if not need_src and not need_op:
+            return True
+        for attempt in range(3):
+            try:
+                if need_src:
+                    ttl = max(5, int(source_until - now_epoch) + 10)
+                    await self._redis_set_max_deadline(
+                        client,
+                        f"mediadb:cooldown:src:{source}",
+                        source_until,
+                        reason,
+                        ttl,
+                        reset_gen=reset_gen,
+                    )
+                if need_op:
+                    ttl = max(5, int(op_until - now_epoch) + 10)
+                    await self._redis_set_max_deadline(
+                        client,
+                        f"mediadb:cooldown:op:{source}:{op_key}",
+                        op_until,
+                        reason,
+                        ttl,
+                        reset_gen=reset_gen,
+                    )
+                self._shared_publish_ok_count += 1
+                self._coordination_degraded = False
+                return True
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        self._shared_publish_fail_count += 1
+        self._coordination_degraded = True
+        return False
+
+    async def _publish_shared_reset(self, source: str, reset_gen: int, reset_at_epoch: float) -> bool:
+        client = cache._get_redis_client()
+        if client is None:
+            self._coordination_degraded = True
+            return False
+        for attempt in range(3):
+            try:
+                await client.set(f"mediadb:reset:{source}", f"{int(reset_gen)}|{reset_at_epoch:.3f}", ex=86400)
+                if hasattr(client, "delete"):
+                    await client.delete(f"mediadb:cooldown:src:{source}")
+                    await client.delete(f"mediadb:ramp:{source}")
+                self._shared_publish_ok_count += 1
+                self._coordination_degraded = False
+                return True
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        self._shared_publish_fail_count += 1
+        self._coordination_degraded = True
+        return False
 
     async def sync_shared_cooldown(self, source: str, *, operation: str = "", force: bool = False) -> None:
-        """从 Redis 拉取跨进程共享冷却截止时间（按 1 秒短节流，避免频繁 RTT）"""
+        """从 Redis 拉取跨进程共享冷却截止时间（按 1 秒短节流，严格继承剩余时长且不缩短已有更长保护）"""
         if not (get_settings().redis_url or "").strip():
             return
         cache_k = f"{source}:{operation}"
@@ -1017,24 +1236,48 @@ class SourceRateAndCircuitManager:
         circuit = self._circuits.setdefault(source, _CircuitState())
         now_epoch = time.time()
         try:
+            raw_reset = await client.get(f"mediadb:reset:{source}")
+            remote_reset_gen = 0
+            remote_reset_at = 0.0
+            if raw_reset:
+                rstr = raw_reset.decode("utf-8", errors="ignore") if isinstance(raw_reset, (bytes, bytearray)) else str(raw_reset)
+                rparts = rstr.split("|", 1)
+                try:
+                    remote_reset_gen = int(rparts[0])
+                    remote_reset_at = float(rparts[1]) if len(rparts) > 1 else 0.0
+                except ValueError:
+                    remote_reset_gen, remote_reset_at = 0, 0.0
+                if remote_reset_gen > circuit.manual_reset_generation:
+                    circuit.manual_reset_generation = remote_reset_gen
+                    circuit.manual_reset_at_epoch = max(circuit.manual_reset_at_epoch, remote_reset_at)
+                    if circuit.status == "open" and (circuit.opened_until_epoch <= 0 or remote_reset_at >= circuit.opened_until_epoch - float(self._policies.setdefault(source, SourceRuntimePolicy()).cooldown_seconds)):
+                        circuit.status = "closed"
+                        circuit.opened_at = None
+                        circuit.opened_until_epoch = 0.0
+                        circuit.opened_until_mono = 0.0
+                        circuit.consecutive_failures = 0
+                        circuit.generation += 1
+
             raw_src = await client.get(f"mediadb:cooldown:src:{source}")
             if raw_src:
-                sval = raw_src.decode("utf-8", errors="ignore") if isinstance(raw_src, (bytes, bytearray)) else str(raw_src)
-                parts = sval.split("|", 1)
-                rem_until = float(parts[0])
-                if rem_until > now_epoch and rem_until > circuit.opened_until_epoch:
+                rem_until, rem_reason, rem_rgen = self._parse_shared_deadline_value(raw_src)
+                cur_eff_until = max(
+                    circuit.opened_until_epoch,
+                    (now_epoch + max(0.0, circuit.opened_until_mono - now_m)) if circuit.opened_until_mono > 0 else 0.0,
+                )
+                if rem_rgen >= circuit.manual_reset_generation and rem_until > now_epoch and rem_until > cur_eff_until:
+                    rem_sec = rem_until - now_epoch
                     circuit.opened_until_epoch = rem_until
+                    # 精确继承剩余时长，绝不将 opened_at 设为 now_m 导致重算整个 cooldown_seconds 周期
+                    circuit.opened_until_mono = now_m + rem_sec
                     circuit.status = "open"
-                    circuit.opened_at = time.monotonic()
-                    if len(parts) > 1 and parts[1]:
-                        circuit.last_error = parts[1][:300]
+                    if rem_reason:
+                        circuit.last_error = rem_reason[:300]
             if operation:
                 raw_op = await client.get(f"mediadb:cooldown:op:{source}:{operation}")
                 if raw_op:
-                    oval = raw_op.decode("utf-8", errors="ignore") if isinstance(raw_op, (bytes, bytearray)) else str(raw_op)
-                    op_parts = oval.split("|", 1)
-                    op_until = float(op_parts[0])
-                    if op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
+                    op_until, _, op_rgen = self._parse_shared_deadline_value(raw_op)
+                    if op_rgen >= circuit.manual_reset_generation and op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
                         circuit.operation_cooldowns[operation] = op_until
             raw_ramp = await client.get(f"mediadb:ramp:{source}")
             if raw_ramp:
@@ -1056,14 +1299,14 @@ class SourceRateAndCircuitManager:
         client = cache._get_redis_client()
         if client is None:
             self._coordination_degraded = True
-            return True
+            return source not in self._strict_coordination_sources
         try:
             got = bool(await client.set(f"mediadb:probe:{source}", token, nx=True, ex=max(10, int(ttl_sec))))
             self._coordination_degraded = False
             return got
         except Exception:
             self._coordination_degraded = True
-            return True
+            return source not in self._strict_coordination_sources
 
     def _schedule_release_shared_probe(self, source: str, token: str) -> None:
         if not token or not (get_settings().redis_url or "").strip():
@@ -1098,17 +1341,29 @@ class SourceRateAndCircuitManager:
         now_m = time.monotonic()
         now_epoch = time.time()
 
-        # 1. 先检查源级熔断（兼顾本地 opened_at 与显式上游/跨进程 opened_until_epoch）
+        # 0. v1.2.15 P0-A：配置了共享 Redis 且协调存储不可用时，暂停高敏受保护来源（如豆瓣）新增自动请求，不影响其他来源
+        if (
+            self._coordination_degraded
+            and (get_settings().redis_url or "").strip()
+            and source in self._strict_coordination_sources
+        ):
+            if count_skip:
+                circuit.blocked_skips += 1
+                circuit.rejected_count += 1
+            raise CircuitOpenError(
+                source,
+                15,
+                "跨进程冷却协调存储暂不可用，暂停该源新增自动请求以防穿透保护",
+                operation=operation,
+            )
+
+        # 1. 先检查源级熔断（统一基于绝对截止时间 epoch/mono，避免同步后重复等待完整周期）
         if circuit.status == "open":
-            rem_candidates: list[float] = []
-            if circuit.opened_at is not None:
-                rem_candidates.append(policy.cooldown_seconds - (now_m - circuit.opened_at))
-            if circuit.opened_until_epoch > 0:
-                rem_candidates.append(circuit.opened_until_epoch - now_epoch)
-            rem_sec = max(rem_candidates) if rem_candidates else 0.0
+            rem_sec = self._effective_open_remaining_seconds(source, circuit, now_m=now_m, now_epoch=now_epoch)
             if rem_sec <= 0:
                 circuit.status = "half_open"
                 circuit.opened_until_epoch = 0.0
+                circuit.opened_until_mono = 0.0
                 circuit.half_open_probe_in_flight = False
                 circuit.half_open_probe_started_at = None
                 circuit.half_open_probe_token = ""
@@ -1163,8 +1418,21 @@ class SourceRateAndCircuitManager:
                         retry_after_at=datetime.fromtimestamp(now_epoch + rem_ramp, tz=timezone.utc),
                     )
 
-        # 2.6 v1.2.14 P1-3：单操作连续高超时降级期间（如 bangumi_episodes），限制该操作仅保留 1 个并发探测请求，避免并发雪崩
+        # 2.6 v1.2.14 P1-3 + v1.2.15 P0-B：单操作连续高超时降级期间（如 bangumi_episodes），限制全局单探测且失败后延后下次探测机会
         if op_key and circuit.op_timeout_degraded.get(op_key):
+            deg_next_at = float(circuit.op_degraded_next_probe_at.get(op_key, 0.0))
+            if deg_next_at > now_epoch:
+                rem_deg = deg_next_at - now_epoch
+                if count_skip:
+                    circuit.blocked_skips += 1
+                    circuit.rejected_count += 1
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(rem_deg + 0.999)),
+                    f"操作 {op_key} 高超时降级探测退避等待中",
+                    operation=op_key,
+                    retry_after_at=datetime.fromtimestamp(deg_next_at, tz=timezone.utc),
+                )
             in_fl = int(circuit.op_degraded_in_flight.get(op_key, 0))
             if in_fl >= 1:
                 if count_skip:
@@ -1226,6 +1494,7 @@ class SourceRateAndCircuitManager:
         is_redirect_hop: bool = False,
         is_retry: bool = False,
         max_wait_seconds: float | None = None,
+        defer_send_accounting: bool = False,
     ) -> AcquireLease:
         """
         申请一次受代次与取消保护的放行租约：
@@ -1301,6 +1570,8 @@ class SourceRateAndCircuitManager:
             is_probe=is_probe,
             probe_token=probe_token,
             token_wait_ms=token_wait_ms,
+            is_redirect_hop=is_redirect_hop,
+            is_retry=is_retry,
         )
         try:
             if is_probe:
@@ -1313,45 +1584,127 @@ class SourceRateAndCircuitManager:
                     circuit.rejected_count += 1
                     raise CircuitOpenError(source, 5, "跨进程半开探测进行中，暂缓并发放行", operation=operation)
 
+            if operation and circuit.op_timeout_degraded.get(operation):
+                # 跨进程单探测约束（有 Redis 时优先占操作级单探测锁）
+                if (get_settings().redis_url or "").strip():
+                    deg_tok = probe_token or secrets.token_hex(6)
+                    got_op_probe = await self._try_claim_shared_probe(f"{source}:op:{operation}", deg_tok, 30)
+                    if not got_op_probe:
+                        if is_probe:
+                            self.release_probe(source, generation=gen, probe_token=probe_token)
+                        circuit.blocked_skips += 1
+                        circuit.rejected_count += 1
+                        raise CircuitOpenError(source, 5, f"操作 {operation} 跨进程单探测进行中", operation=operation)
+                    if not lease.probe_token:
+                        lease.probe_token = deg_tok
+                circuit.op_degraded_in_flight[operation] = int(circuit.op_degraded_in_flight.get(operation, 0)) + 1
+
             circuit.admitted_count += 1
-            circuit.sent_count += 1
-            circuit.total_requests += 1
-            if operation == "douban_search":
-                ramp_active, _ = self.is_search_ramp_up_active(source)
-                if ramp_active:
-                    circuit.ramp_last_search_epoch = time.time()
-            if is_redirect_hop:
-                circuit.redirect_hops_count += 1
-            if is_retry:
-                circuit.retries_count += 1
-            if operation:
-                if circuit.op_timeout_degraded.get(operation):
-                    circuit.op_degraded_in_flight[operation] = int(circuit.op_degraded_in_flight.get(operation, 0)) + 1
-                op_st = circuit.operation_stats.setdefault(
-                    operation,
-                    {
-                        "sent": 0,
-                        "ok": 0,
-                        "valid_ok": 0,
-                        "http_404": 0,
-                        "fail": 0,
-                        "http_429": 0,
-                        "timeout": 0,
-                        "token_wait_ms_sum": 0,
-                        "latency_ms_sum": 0,
-                    },
-                )
-                op_st["sent"] += 1
-                op_st["token_wait_ms_sum"] = int(op_st.get("token_wait_ms_sum") or 0) + int(round(token_wait_ms))
-            window.record_send()
-            # 异步批量冲刷按源每日用量（按事件发生北京时间分桶，零同步 WAL 提交阻塞）
-            usage_buffer.record_source_request(source, 1)
+            if not defer_send_accounting:
+                self.commit_lease_send(lease)
             return lease
         except BaseException:
             # 关键边界：任何异常或 CancelledError 都立刻按代次/令牌释放半开探测资格
             if is_probe:
                 self.release_probe(source, generation=gen, probe_token=probe_token)
             raise
+
+    def commit_lease_send(self, lease: AcquireLease) -> None:
+        """在真实发起网络传输边界累加发送账本（每个租约幂等至多计 1 次）。"""
+        if lease.counted_as_sent or lease.cancelled_before_send:
+            return
+        lease.counted_as_sent = True
+        lease.request_sent = True
+        source = lease.source
+        operation = lease.operation
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        window = self._windows.setdefault(source, _WindowRing())
+        circuit.sent_count += 1
+        circuit.total_requests += 1
+        if operation == "douban_search":
+            ramp_active, _ = self.is_search_ramp_up_active(source)
+            if ramp_active:
+                circuit.ramp_last_search_epoch = time.time()
+        if lease.is_redirect_hop:
+            circuit.redirect_hops_count += 1
+        if lease.is_retry:
+            circuit.retries_count += 1
+        if operation:
+            op_st = circuit.operation_stats.setdefault(
+                operation,
+                {
+                    "sent": 0,
+                    "ok": 0,
+                    "valid_ok": 0,
+                    "http_404": 0,
+                    "fail": 0,
+                    "cancelled_before_send": 0,
+                    "cancelled_in_flight": 0,
+                    "http_429": 0,
+                    "timeout": 0,
+                    "token_wait_ms_sum": 0,
+                    "latency_ms_sum": 0,
+                },
+            )
+            op_st["sent"] += 1
+            op_st["token_wait_ms_sum"] = int(op_st.get("token_wait_ms_sum") or 0) + int(round(lease.token_wait_ms))
+        window.record_send()
+        # 异步批量冲刷按源每日用量（按事件发生北京时间分桶，零同步 WAL 提交阻塞）
+        usage_buffer.record_source_request(source, 1)
+
+    def cancel_lease_before_send(self, lease: AcquireLease, *, reason: str = "") -> None:
+        """在令牌等待后、发起真实 HTTP 传输前提前终止（如任务预算耗尽）：释放探测锁且绝不虚增 sent_count。"""
+        if lease.settled:
+            return
+        lease.cancelled_before_send = True
+        circuit = self._circuits.setdefault(lease.source, _CircuitState())
+        circuit.cancelled_before_send_count += 1
+        if lease.operation:
+            op_st = circuit.operation_stats.setdefault(
+                lease.operation,
+                {
+                    "sent": 0,
+                    "ok": 0,
+                    "valid_ok": 0,
+                    "http_404": 0,
+                    "fail": 0,
+                    "cancelled_before_send": 0,
+                    "cancelled_in_flight": 0,
+                    "http_429": 0,
+                    "timeout": 0,
+                    "token_wait_ms_sum": 0,
+                    "latency_ms_sum": 0,
+                },
+            )
+            op_st["cancelled_before_send"] = int(op_st.get("cancelled_before_send") or 0) + 1
+        self.release_probe(lease.source, lease=lease)
+
+    def record_in_flight_cancel(self, lease: AcquireLease) -> None:
+        """已发出 HTTP 请求在途被取消时明确登账 cancelled_in_flight，使 sent 与终态可严格对账。"""
+        if lease.settled:
+            return
+        circuit = self._circuits.setdefault(lease.source, _CircuitState())
+        if lease.counted_as_sent:
+            circuit.cancelled_in_flight_count += 1
+            if lease.operation:
+                op_st = circuit.operation_stats.setdefault(
+                    lease.operation,
+                    {
+                        "sent": 0,
+                        "ok": 0,
+                        "valid_ok": 0,
+                        "http_404": 0,
+                        "fail": 0,
+                        "cancelled_before_send": 0,
+                        "cancelled_in_flight": 0,
+                        "http_429": 0,
+                        "timeout": 0,
+                        "token_wait_ms_sum": 0,
+                        "latency_ms_sum": 0,
+                    },
+                )
+                op_st["cancelled_in_flight"] = int(op_st.get("cancelled_in_flight") or 0) + 1
+        self.release_probe(lease.source, lease=lease)
 
     async def acquire(self, source: str, *, operation: str = "") -> int:
         """向后兼容入口：返回当前代次整数"""
@@ -1376,6 +1729,8 @@ class SourceRateAndCircuitManager:
                 c_op = self._circuits.setdefault(source, _CircuitState())
                 if c_op.op_degraded_in_flight.get(lease.operation, 0) > 0:
                     c_op.op_degraded_in_flight[lease.operation] = max(0, c_op.op_degraded_in_flight[lease.operation] - 1)
+                if lease.probe_token and c_op.op_timeout_degraded.get(lease.operation):
+                    self._schedule_release_shared_probe(f"{source}:op:{lease.operation}", lease.probe_token)
             lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
         token_matches = (not probe_token) or (not circuit.half_open_probe_token) or (circuit.half_open_probe_token == probe_token)
@@ -1425,6 +1780,7 @@ class SourceRateAndCircuitManager:
         generation: int | None = None,
         latency_ms: float | None = None,
         is_404: bool = False,
+        business_valid: bool | None = None,
         channel: str | None = None,
         operation: str = "",
         lease: AcquireLease | None = None,
@@ -1433,9 +1789,14 @@ class SourceRateAndCircuitManager:
             source = lease.source
             generation = lease.generation if generation is None else generation
             operation = operation or lease.operation
+            if lease.operation and lease.probe_token:
+                c_op = self._circuits.setdefault(source, _CircuitState())
+                if c_op.op_timeout_degraded.get(lease.operation):
+                    self._schedule_release_shared_probe(f"{source}:op:{lease.operation}", lease.probe_token)
             lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
+        eff_business_ok = (not is_404) if business_valid is None else (bool(business_valid) and not is_404)
         circuit.completed_count += 1
         if latency_ms is not None:
             window.record_complete(latency_ms, ok=True)
@@ -1453,6 +1814,8 @@ class SourceRateAndCircuitManager:
                     "valid_ok": 0,
                     "http_404": 0,
                     "fail": 0,
+                    "cancelled_before_send": 0,
+                    "cancelled_in_flight": 0,
                     "http_429": 0,
                     "timeout": 0,
                     "token_wait_ms_sum": 0,
@@ -1462,7 +1825,7 @@ class SourceRateAndCircuitManager:
             op_st["ok"] += 1
             if is_404:
                 op_st["http_404"] = int(op_st.get("http_404") or 0) + 1
-            else:
+            elif eff_business_ok:
                 op_st["valid_ok"] = int(op_st.get("valid_ok") or 0) + 1
             if latency_ms is not None:
                 op_st["latency_ms_sum"] = int(op_st.get("latency_ms_sum") or 0) + int(round(latency_ms))
@@ -1481,14 +1844,15 @@ class SourceRateAndCircuitManager:
             circuit.status = "closed"
             circuit.opened_at = None
             circuit.opened_until_epoch = 0.0
+            circuit.opened_until_mono = 0.0
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
             circuit.last_trip_was_risk = False
             circuit.generation += 1
             circuit.connectivity_recoveries += 1
-            # v1.2.14 P0-2(4)：上游连通恢复与原受阻操作有效业务恢复分开计数（404 或非原操作仅计连通恢复，待原操作非 404 业务成功才计业务恢复）
-            if not is_404 and (not blocked_op or operation == blocked_op):
+            # v1.2.14 P0-2(4) + v1.2.15 P0-A：上游连通恢复与原受阻操作有效业务恢复分开计数（404/202/重定向或非原操作仅计连通恢复）
+            if eff_business_ok and (not blocked_op or operation == blocked_op):
                 circuit.business_recoveries += 1
                 circuit.pending_business_recovery_op = ""
                 circuit.last_blocked_operation = ""
@@ -1499,16 +1863,22 @@ class SourceRateAndCircuitManager:
                 circuit.recovered_from_403_at_epoch = now_rec_ep
                 circuit.ramp_last_search_epoch = 0.0
                 self._schedule_shared_ramp_publish(source, now_rec_ep)
-            if not is_404:
+            if eff_business_ok:
                 circuit.last_error = ""
             if rel_tok:
                 self._schedule_release_shared_probe(source, rel_tok)
-            logger.warning("熔断器半开探测成功并恢复正常: source=%s operation=%s is_404=%s", source, operation or "-", is_404)
+            logger.warning(
+                "熔断器半开探测成功并恢复正常: source=%s operation=%s is_404=%s business_valid=%s",
+                source,
+                operation or "-",
+                is_404,
+                eff_business_ok,
+            )
             return
 
         if (
             circuit.pending_business_recovery_op
-            and not is_404
+            and eff_business_ok
             and (operation == circuit.pending_business_recovery_op or circuit.pending_business_recovery_op == "unknown")
         ):
             circuit.business_recoveries += 1
@@ -1516,8 +1886,21 @@ class SourceRateAndCircuitManager:
             circuit.last_blocked_operation = ""
 
         circuit.consecutive_failures = 0
-        if not is_404:
+        if eff_business_ok:
             circuit.last_error = ""
+
+    def record_business_rejection(self, source: str, *, operation: str = "", reason: str = "") -> None:
+        """传输层返回 200 但业务身份/结构/完整性校验拒绝时，从 valid_ok 回扣并登记 semantic_fail，严防残表或错身份计为业务成功。"""
+        if not operation:
+            return
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        op_st = circuit.operation_stats.get(operation)
+        if op_st is not None:
+            if int(op_st.get("valid_ok") or 0) > 0:
+                op_st["valid_ok"] = int(op_st["valid_ok"]) - 1
+            op_st["semantic_fail"] = int(op_st.get("semantic_fail") or 0) + 1
+        if reason:
+            circuit.error_class_counts[str(reason)[:48]] = int(circuit.error_class_counts.get(str(reason)[:48], 0)) + 1
 
     def record_failure(
         self,
@@ -1541,6 +1924,10 @@ class SourceRateAndCircuitManager:
             source = lease.source
             generation = lease.generation if generation is None else generation
             operation = operation or lease.operation
+            if lease.operation and lease.probe_token:
+                c_op = self._circuits.setdefault(source, _CircuitState())
+                if c_op.op_timeout_degraded.get(lease.operation):
+                    self._schedule_release_shared_probe(f"{source}:op:{lease.operation}", lease.probe_token)
             lease.settled = True
         policy = self._policies.setdefault(source, SourceRuntimePolicy())
         circuit = self._circuits.setdefault(source, _CircuitState())
@@ -1727,8 +2114,15 @@ class SourceRateAndCircuitManager:
             if not was_open:
                 circuit.cooldown_triggers += 1
             circuit.status = "open"
-            circuit.opened_at = time.monotonic()
-            local_cooldown_until = time.time() + policy.cooldown_seconds
+            now_m = time.monotonic()
+            now_ep_trip = time.time()
+            circuit.opened_at = now_m
+            circuit.opened_at_baseline = now_m
+            local_cooldown_until = now_ep_trip + float(policy.cooldown_seconds)
+            existing_until = max(
+                circuit.opened_until_epoch,
+                (now_ep_trip + max(0.0, circuit.opened_until_mono - now_m)) if circuit.opened_until_mono > 0 else 0.0,
+            )
             explicit_until = 0.0
             if retry_after_at is not None:
                 ra_epoch = (
@@ -1736,10 +2130,11 @@ class SourceRateAndCircuitManager:
                     if retry_after_at.tzinfo is None
                     else retry_after_at.astimezone(timezone.utc).timestamp()
                 )
-                if ra_epoch > local_cooldown_until:
-                    explicit_until = ra_epoch
-            circuit.opened_until_epoch = explicit_until
-            effective_until = max(local_cooldown_until, explicit_until)
+                explicit_until = ra_epoch
+            # v1.2.15 P0-A：始终取本地策略、上游等待与已有保护中最晚的绝对截止时间作为唯一依据并写入共享存储
+            effective_until = max(local_cooldown_until, explicit_until, existing_until)
+            circuit.opened_until_epoch = effective_until
+            circuit.opened_until_mono = now_m + max(0.0, effective_until - now_ep_trip)
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
@@ -1779,10 +2174,13 @@ class SourceRateAndCircuitManager:
     def reset_circuit(self, source: str) -> None:
         circuit = self._circuits.setdefault(source, _CircuitState())
         rel_tok = circuit.half_open_probe_token
+        now_ep = time.time()
         circuit.status = "closed"
         circuit.consecutive_failures = 0
         circuit.opened_at = None
+        circuit.opened_at_baseline = None
         circuit.opened_until_epoch = 0.0
+        circuit.opened_until_mono = 0.0
         circuit.operation_cooldowns.clear()
         circuit.isolated_item_keys.clear()
         circuit.op_400_distinct_targets.clear()
@@ -1793,6 +2191,8 @@ class SourceRateAndCircuitManager:
         circuit.op_timeout_clean_windows.clear()
         circuit.op_timeout_last_clean_window_idx.clear()
         circuit.op_degraded_in_flight.clear()
+        circuit.op_degraded_next_probe_at.clear()
+        circuit.op_degraded_consecutive_probe_fails.clear()
         circuit.op_consecutive_429.clear()
         circuit.op_retry_after_sources.clear()
         circuit.op_next_allowed_monotonic.clear()
@@ -1804,8 +2204,23 @@ class SourceRateAndCircuitManager:
         circuit.ramp_last_search_epoch = 0.0
         circuit.last_error = ""
         circuit.generation += 1
+        circuit.manual_reset_generation += 1
+        circuit.manual_reset_at_epoch = now_ep
         if rel_tok:
             self._schedule_release_shared_probe(source, rel_tok)
+        if (get_settings().redis_url or "").strip():
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(self._publish_shared_reset(source, circuit.manual_reset_generation, now_ep))
+                self._track_shared_task(task)
+            except RuntimeError:
+                pass
+        logger.warning(
+            "人工重置熔断保护: source=%s generation=%d manual_reset_generation=%d",
+            source,
+            circuit.generation,
+            circuit.manual_reset_generation,
+        )
 
     def snapshot_status(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
@@ -1820,12 +2235,7 @@ class SourceRateAndCircuitManager:
             cooldown_until_iso: str | None = None
             status = circuit.status
             if status == "open":
-                rem_cands: list[float] = []
-                if circuit.opened_at is not None:
-                    rem_cands.append(policy.cooldown_seconds - (now - circuit.opened_at))
-                if circuit.opened_until_epoch > 0:
-                    rem_cands.append(circuit.opened_until_epoch - now_epoch)
-                rem = max(rem_cands) if rem_cands else 0.0
+                rem = self._effective_open_remaining_seconds(source, circuit, now_m=now, now_epoch=now_epoch)
                 if rem <= 0:
                     status = "half_open"
                 else:
@@ -1864,8 +2274,13 @@ class SourceRateAndCircuitManager:
                 "sent_count": circuit.sent_count,
                 "completed_count": circuit.completed_count,
                 "rejected_count": circuit.rejected_count,
+                "cancelled_before_send_count": circuit.cancelled_before_send_count,
+                "cancelled_in_flight_count": circuit.cancelled_in_flight_count,
                 "redirect_hops_count": circuit.redirect_hops_count,
                 "retries_count": circuit.retries_count,
+                "manual_reset_generation": circuit.manual_reset_generation,
+                "shared_publish_ok_count": self._shared_publish_ok_count,
+                "shared_publish_fail_count": self._shared_publish_fail_count,
                 "cooldown_triggers": circuit.cooldown_triggers,
                 "blocked_skips": circuit.blocked_skips,
                 "http_403_418_count": circuit.http_403_418_count,

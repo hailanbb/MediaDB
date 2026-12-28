@@ -1284,17 +1284,16 @@ def is_emby_gate_decision_valid_for_auto_release(
     if exp_dt is None or exp_dt <= ref_now:
         return False, [f"门槛决策 {decision_id} 已过期或有效期非法，拒绝自动放行"], 0
     raw_sampled = decision.get("sampled_at")
-    if raw_sampled is not None:
-        s_dt = None
-        if isinstance(raw_sampled, str) and raw_sampled.strip():
-            try:
-                sp = datetime.fromisoformat(raw_sampled.replace("Z", "+00:00"))
-                if sp.tzinfo is not None:
-                    s_dt = sp.astimezone(timezone.utc)
-            except ValueError:
-                s_dt = None
-        if s_dt is None or s_dt > ref_now + timedelta(seconds=60):
-            return False, [f"门槛决策 {decision_id} 采样时间非法，拒绝自动放行"], 0
+    s_dt: datetime | None = None
+    if isinstance(raw_sampled, str) and raw_sampled.strip():
+        try:
+            sp = datetime.fromisoformat(raw_sampled.replace("Z", "+00:00"))
+            if sp.tzinfo is not None:
+                s_dt = sp.astimezone(timezone.utc)
+        except ValueError:
+            s_dt = None
+    if s_dt is None or s_dt > ref_now + timedelta(seconds=60):
+        return False, [f"门槛决策 {decision_id} 缺少采样时间 sampled_at 或采样时间非法，拒绝自动放行"], 0
     gate = str(decision.get("gate") or "hold").strip().lower()
     raw_ab = decision.get("allowed_batch")
     if isinstance(raw_ab, bool) or not isinstance(raw_ab, int):
@@ -1349,24 +1348,23 @@ def evaluate_emby_expansion_gate(
         hold_reasons.append("缺少关键指标 queue")
         q = {}
 
-    if "snapshot_generated_at" in telemetry:
-        raw_snap_at = telemetry.get("snapshot_generated_at")
-        snap_dt: datetime | None = None
-        if isinstance(raw_snap_at, str) and raw_snap_at.strip():
-            try:
-                p_dt = datetime.fromisoformat(raw_snap_at.replace("Z", "+00:00"))
-                if p_dt.tzinfo is not None:
-                    snap_dt = p_dt.astimezone(timezone.utc)
-            except ValueError:
-                snap_dt = None
-        if snap_dt is None:
-            hold_reasons.append("遥测采样时间 snapshot_generated_at 非法或缺少时区")
-        else:
-            snap_age = (ref_now - snap_dt).total_seconds()
-            if snap_age < -60:
-                hold_reasons.append("遥测采样时间处于未来，拒绝放行")
-            elif snap_age > max(30, int(max_telemetry_age_seconds)):
-                hold_reasons.append(f"遥测快照已陈旧 ({int(snap_age)}s)")
+    raw_snap_at = telemetry.get("snapshot_generated_at")
+    snap_dt: datetime | None = None
+    if isinstance(raw_snap_at, str) and raw_snap_at.strip():
+        try:
+            p_dt = datetime.fromisoformat(raw_snap_at.replace("Z", "+00:00"))
+            if p_dt.tzinfo is not None:
+                snap_dt = p_dt.astimezone(timezone.utc)
+        except ValueError:
+            snap_dt = None
+    if snap_dt is None:
+        hold_reasons.append("缺少遥测采样时间 snapshot_generated_at 或格式非法")
+    else:
+        snap_age = (ref_now - snap_dt).total_seconds()
+        if snap_age < -60:
+            hold_reasons.append("遥测采样时间处于未来，拒绝放行")
+        elif snap_age > max(30, int(max_telemetry_age_seconds)):
+            hold_reasons.append(f"遥测快照已陈旧 ({int(snap_age)}s)")
 
     if "missing_roles" not in telemetry or not isinstance(telemetry.get("missing_roles"), list):
         hold_reasons.append("缺少角色心跳完整性字段 missing_roles")
@@ -1384,34 +1382,31 @@ def evaluate_emby_expansion_gate(
     if "telemetry_incomplete" in telemetry and telemetry.get("telemetry_incomplete") is not False:
         hold_reasons.append("跨进程遥测不完整 (telemetry_incomplete!=false)")
 
-    if "policy_sync" in telemetry:
-        policy_sync = telemetry.get("policy_sync")
-        if not isinstance(policy_sync, dict):
-            hold_reasons.append("策略同步状态 policy_sync 格式非法")
-        else:
-            if "worker_alive" in policy_sync and policy_sync.get("worker_alive") is not True:
-                hold_reasons.append("Worker 进程心跳离线 (policy_sync.worker_alive!=true)")
-            if "scheduler_alive" in policy_sync and policy_sync.get("scheduler_alive") is not True:
-                hold_reasons.append("Scheduler 进程心跳离线 (policy_sync.scheduler_alive!=true)")
-            if bool(policy_sync.get("local_sync_error")) or bool(policy_sync.get("worker_sync_error")) or bool(policy_sync.get("scheduler_sync_error")):
-                hold_reasons.append("数据源限流策略同步存在错误")
+    policy_sync = telemetry.get("policy_sync")
+    if not isinstance(policy_sync, dict) or not policy_sync:
+        hold_reasons.append("缺少策略同步状态 policy_sync")
+    else:
+        if policy_sync.get("worker_alive") is not True:
+            hold_reasons.append("Worker 进程心跳离线 (policy_sync.worker_alive!=true)")
+        if policy_sync.get("scheduler_alive") is not True:
+            hold_reasons.append("Scheduler 进程心跳离线 (policy_sync.scheduler_alive!=true)")
+        if bool(policy_sync.get("local_sync_error")) or bool(policy_sync.get("worker_sync_error")) or bool(policy_sync.get("scheduler_sync_error")):
+            hold_reasons.append("数据源限流策略同步存在错误")
 
-    if "roles_freshness" in telemetry:
-        roles_freshness = telemetry.get("roles_freshness")
-        if not isinstance(roles_freshness, dict):
-            hold_reasons.append("角色心跳新鲜度 roles_freshness 格式非法")
-        else:
-            w_fresh = roles_freshness.get("worker")
-            if w_fresh is not None:
-                if not isinstance(w_fresh, dict) or w_fresh.get("alive") is not True or w_fresh.get("stale") is True:
-                    hold_reasons.append("Worker 角色心跳超时或异常")
-                elif "age_seconds" in w_fresh:
-                    ok_age, _, age_err = _strict_nonneg_int(w_fresh, "age_seconds")
-                    if not ok_age:
-                        hold_reasons.append(f"Worker 心跳年龄非法: {age_err}")
+    roles_freshness = telemetry.get("roles_freshness")
+    if not isinstance(roles_freshness, dict) or not roles_freshness:
+        hold_reasons.append("缺少角色心跳新鲜度 roles_freshness")
+    else:
+        w_fresh = roles_freshness.get("worker")
+        if not isinstance(w_fresh, dict) or w_fresh.get("alive") is not True or w_fresh.get("stale") is True:
+            hold_reasons.append("Worker 角色心跳缺失、超时或异常")
+        elif "age_seconds" in w_fresh:
+            ok_age, _, age_err = _strict_nonneg_int(w_fresh, "age_seconds")
+            if not ok_age:
+                hold_reasons.append(f"Worker 心跳年龄非法: {age_err}")
 
-    if "running" in q and q.get("running") is not True:
-        hold_reasons.append("消费队列未运行 (queue.running!=true)")
+    if q.get("running") is not True:
+        hold_reasons.append("消费队列运行态缺失或未运行 (queue.running!=true)")
 
     ok_pending, db_pending, pending_err = _strict_nonneg_int(q, "db_pending_unique_works")
     if not ok_pending:
@@ -1491,8 +1486,8 @@ def evaluate_emby_expansion_gate(
         else:
             recheck_oldest_sec = old_val
 
-    if recheck_trend is not None and not isinstance(recheck_trend, dict):
-        hold_reasons.append("巡检趋势 recheck_trend 类型非法")
+    if recheck_trend is None or not isinstance(recheck_trend, dict):
+        hold_reasons.append("缺少巡检趋势证据 recheck_trend，拒绝自动扩库")
     trend = recheck_trend if isinstance(recheck_trend, dict) else {}
     due_pressure = trend.get("due_pressure")
     if due_pressure is not None and not isinstance(due_pressure, dict):
@@ -1503,6 +1498,31 @@ def evaluate_emby_expansion_gate(
 
     two_30m_rising = bool(due_pressure.get("recent_two_30m_due_rising"))
 
+    # v1.2.15 P0-D：严格落实 6h 净减、12h 净减、24h 电视剧严格完成不降三大趋势条件（无待复核存量 status=='empty' 除外）
+    trend_status = str(trend.get("status") or "").strip().lower()
+    if isinstance(recheck_trend, dict) and trend_status != "empty":
+        wins = trend.get("windows") if isinstance(trend.get("windows"), list) else []
+        w6 = next((w for w in wins if isinstance(w, dict) and w.get("hours") == 6), None)
+        w12 = next((w for w in wins if isinstance(w, dict) and w.get("hours") == 12), None)
+        if w6 is None or w12 is None:
+            hold_reasons.append("缺少完整的 6 小时与 12 小时巡检趋势窗口，暂缓扩库")
+        else:
+            r6 = w6.get("net_removed")
+            r12 = w12.get("net_removed")
+            if isinstance(r6, bool) or not isinstance(r6, (int, float)) or float(r6) <= 0:
+                hold_reasons.append(f"近 6 小时待复核未净减 ({r6!r})，暂缓扩库")
+            if isinstance(r12, bool) or not isinstance(r12, (int, float)) or float(r12) <= 0:
+                hold_reasons.append(f"近 12 小时待复核未净减 ({r12!r})，暂缓扩库")
+        tv_d24 = trend.get("tv_strict_ready_delta_24h")
+        if tv_d24 is None or isinstance(tv_d24, bool) or not isinstance(tv_d24, (int, float)):
+            hold_reasons.append("缺少近 24 小时电视剧严格完成趋势 (tv_strict_ready_delta_24h)，暂缓扩库")
+        elif float(tv_d24) < 0:
+            hold_reasons.append(f"近 24 小时电视剧严格完成下降 ({tv_d24})，暂缓扩库")
+    elif isinstance(recheck_trend, dict) and trend_status == "empty":
+        tv_d24 = trend.get("tv_strict_ready_delta_24h")
+        if tv_d24 is not None and not isinstance(tv_d24, bool) and isinstance(tv_d24, (int, float)) and float(tv_d24) < 0:
+            hold_reasons.append(f"近 24 小时电视剧严格完成下降 ({tv_d24})，暂缓扩库")
+
     if ok_due and recheck_oldest_sec > 3600:
         hold_reasons.append(f"复核最老等待约 {recheck_oldest_sec // 60} 分钟（超过 60 分钟门槛）")
     if ok_due and due_works > 300 and (two_30m_rising or trend.get("status") == "stalled"):
@@ -1511,7 +1531,7 @@ def evaluate_emby_expansion_gate(
         hold_reasons.append("近期队列突降伴随冷却延后，禁止误判达标")
 
     if isinstance(max_pilot_batch, bool) or not isinstance(max_pilot_batch, int) or max_pilot_batch <= 0:
-        hold_reasons.append(f"试点单批上限非法 ({max_pilot_batch!r})")
+        hold_reasons.append(f"试点单批上限非法或为零 ({max_pilot_batch!r})")
 
     if hold_reasons:
         return {
@@ -1559,6 +1579,157 @@ def evaluate_emby_expansion_gate(
         "due_recheck_works": due_works,
         "db_pending_unique_works": db_pending,
         "recheck_oldest_overdue_seconds": recheck_oldest_sec,
+    }
+
+
+async def compute_emby_effective_release_allowance(
+    session: AsyncSession,
+    *,
+    emby_cfg: dict[str, Any],
+    gate_decision: dict[str, Any] | None,
+    eligible_count: int,
+    gate_enforced: bool,
+    triggered_by: str = "scheduler",
+    batch_limit_override: int | None = None,
+    auto_hold_reasons: list[str] | None = None,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    v1.2.15 P0-D 统一资格与额度计算（例行自动同步、仅放待发、独立建议模式共用同一规则）：
+    - 绝不将 daily_release_cap 向上抬升至 approved_pilot_stage_cap；
+    - 自动路径下零批量配置（batch_release_limit<=0 / approved_pilot_stage_cap<=0 / daily_release_cap<=0）或人工暂停绝不可被正数 override 绕过；
+    - 放行量严格取 min(配置单批上限, 批准阶段上限, 决策上限, 近 24h 滚动实际余额, 有效候选数)，且遵守上一批观察期。
+    """
+    ref_now = now_dt or utcnow()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cfg = emby_cfg if isinstance(emby_cfg, dict) else {}
+    paused = bool(cfg.get("pause_new_batches", False))
+    staged_enabled = bool(cfg.get("staged_batch_enabled", True))
+    cfg_batch_limit = int(cfg.get("batch_release_limit", 100) if cfg.get("batch_release_limit") is not None else 100)
+    raw_stage_cap = cfg.get("approved_pilot_stage_cap", DEFAULT_EMBY_PILOT_MAX_BATCH)
+    approved_stage_cap = max(0, min(100, int(raw_stage_cap if raw_stage_cap is not None else DEFAULT_EMBY_PILOT_MAX_BATCH)))
+    raw_observe_h = cfg.get("post_release_observe_hours", 24)
+    post_release_observe_hours = max(0, min(168, int(raw_observe_h if raw_observe_h is not None else 24)))
+    raw_daily_cap = cfg.get("daily_release_cap", 40)
+    daily_release_cap = max(0, min(500, int(raw_daily_cap if raw_daily_cap is not None else 40)))
+
+    hold_list = [str(r) for r in (auto_hold_reasons or []) if str(r).strip()]
+    is_auto = triggered_by == "scheduler" or gate_enforced
+
+    # 滚动 24 小时已放行量与最近一次实际放行时刻（供观察期与日余额统一核算）
+    day_cutoff = ref_now - timedelta(hours=24)
+    released_24h = int(
+        await session.scalar(
+            select(func.coalesce(func.sum(EmbyGateDecisionReceipt.enqueued_count), 0)).where(
+                EmbyGateDecisionReceipt.consumed_at >= day_cutoff,
+            )
+        )
+        or 0
+    )
+    remaining_24h = max(0, daily_release_cap - released_24h)
+
+    observe_rem_minutes = 0
+    if post_release_observe_hours > 0:
+        last_rel_rcpt = await session.scalar(
+            select(EmbyGateDecisionReceipt)
+            .where(EmbyGateDecisionReceipt.enqueued_count > 0)
+            .order_by(EmbyGateDecisionReceipt.consumed_at.desc())
+            .limit(1)
+        )
+        if last_rel_rcpt is not None and last_rel_rcpt.consumed_at is not None:
+            last_rel_dt = (
+                last_rel_rcpt.consumed_at.replace(tzinfo=timezone.utc)
+                if last_rel_rcpt.consumed_at.tzinfo is None
+                else last_rel_rcpt.consumed_at.astimezone(timezone.utc)
+            )
+            obs_rem_sec = (last_rel_dt + timedelta(hours=post_release_observe_hours) - ref_now).total_seconds()
+            if obs_rem_sec > 0:
+                observe_rem_minutes = max(1, int(obs_rem_sec // 60))
+
+    if paused:
+        return {
+            "allowed_count": 0,
+            "hold_reason": "manual_paused",
+            "hold_reasons": hold_list or ["已人工勾选暂停新批次放行"],
+            "paused": True,
+            "approved_stage_cap": approved_stage_cap,
+            "daily_release_cap": daily_release_cap,
+            "released_24h": released_24h,
+            "remaining_24h": remaining_24h,
+            "observe_remaining_minutes": observe_rem_minutes,
+        }
+
+    # 零配置保护：配置项为 0 时绝不允许通过正数 override 绕过（自动与默认分批均生效）
+    zero_cfg_guard = (cfg_batch_limit <= 0) or (is_auto and (approved_stage_cap <= 0 or daily_release_cap <= 0))
+    if zero_cfg_guard:
+        if is_auto or cfg_batch_limit <= 0:
+            return {
+                "allowed_count": 0,
+                "hold_reason": "batch_release_limit_zero_guard",
+                "hold_reasons": hold_list or ["放行上限或日限额配置为 0，已保护性暂停放行"],
+                "paused": False,
+                "approved_stage_cap": approved_stage_cap,
+                "daily_release_cap": daily_release_cap,
+                "released_24h": released_24h,
+                "remaining_24h": remaining_24h,
+                "observe_remaining_minutes": observe_rem_minutes,
+            }
+
+    gate_cap: int | None = None
+    if gate_enforced:
+        gate_ok, gate_reasons, g_cap = is_emby_gate_decision_valid_for_auto_release(gate_decision, now=ref_now)
+        if not gate_ok:
+            for gr in gate_reasons:
+                if gr not in hold_list:
+                    hold_list.append(gr)
+        else:
+            gate_cap = g_cap
+        if observe_rem_minutes > 0 and eligible_count > 0:
+            hold_list.append(f"处于前一批自动放行后 {post_release_observe_hours}h 观察期（剩余约 {observe_rem_minutes} 分钟）")
+        if remaining_24h <= 0 and eligible_count > 0:
+            hold_list.append(f"近 24 小时自动放行已达单日上限 ({released_24h}/{daily_release_cap} 部)")
+
+    if gate_enforced and hold_list:
+        return {
+            "allowed_count": 0,
+            "hold_reason": "health_gate_hold",
+            "hold_reasons": hold_list,
+            "paused": False,
+            "approved_stage_cap": approved_stage_cap,
+            "daily_release_cap": daily_release_cap,
+            "released_24h": released_24h,
+            "remaining_24h": remaining_24h,
+            "observe_remaining_minutes": observe_rem_minutes,
+        }
+
+    if batch_limit_override is not None and int(batch_limit_override) > 0:
+        eff_cap = int(batch_limit_override)
+        if is_auto and cfg_batch_limit > 0:
+            eff_cap = min(eff_cap, cfg_batch_limit)
+    elif staged_enabled and cfg_batch_limit > 0:
+        eff_cap = cfg_batch_limit
+    else:
+        eff_cap = 100
+
+    if gate_enforced:
+        caps = [eff_cap, approved_stage_cap, remaining_24h, max(0, int(eligible_count))]
+        if gate_cap is not None:
+            caps.append(gate_cap)
+        allowed_count = max(0, min(caps))
+    else:
+        allowed_count = max(0, min(eff_cap, max(0, int(eligible_count))))
+
+    return {
+        "allowed_count": allowed_count,
+        "hold_reason": "",
+        "hold_reasons": hold_list,
+        "paused": False,
+        "approved_stage_cap": approved_stage_cap,
+        "daily_release_cap": daily_release_cap,
+        "released_24h": released_24h,
+        "remaining_24h": remaining_24h,
+        "observe_remaining_minutes": observe_rem_minutes,
     }
 
 
@@ -1745,17 +1916,15 @@ async def sync_from_emby_server(
             if isinstance(latest_emby_cfg, dict):
                 paused = bool(latest_emby_cfg.get("pause_new_batches", paused))
                 staged_enabled = bool(latest_emby_cfg.get("staged_batch_enabled", staged_enabled))
-                cfg_batch_limit = int(latest_emby_cfg.get("batch_release_limit", cfg_batch_limit))
-                approved_stage_cap = max(
-                    1,
-                    min(
-                        100,
-                        int(latest_emby_cfg.get("approved_pilot_stage_cap", approved_stage_cap) or DEFAULT_EMBY_PILOT_MAX_BATCH),
-                    ),
-                )
+                cfg_batch_limit = int(latest_emby_cfg.get("batch_release_limit", cfg_batch_limit) if latest_emby_cfg.get("batch_release_limit") is not None else cfg_batch_limit)
+                raw_apc = latest_emby_cfg.get("approved_pilot_stage_cap", approved_stage_cap)
+                approved_stage_cap = max(0, min(100, int(raw_apc if raw_apc is not None else DEFAULT_EMBY_PILOT_MAX_BATCH)))
                 reeval_interval_min = max(5, min(360, int(latest_emby_cfg.get("staged_reeval_interval_minutes", 30) or 30)))
-                post_release_observe_hours = max(0, min(168, int(latest_emby_cfg.get("post_release_observe_hours", 24) or 0)))
-                daily_release_cap = max(approved_stage_cap, int(latest_emby_cfg.get("daily_release_cap", 40) or 40))
+                raw_obs = latest_emby_cfg.get("post_release_observe_hours", 24)
+                post_release_observe_hours = max(0, min(168, int(raw_obs if raw_obs is not None else 24)))
+                # v1.2.15 P0-D：严禁将 daily_release_cap 向上抬升至 approved_stage_cap（例如日额 5 不得被单批 20 放大为 20）
+                raw_drc = latest_emby_cfg.get("daily_release_cap", 40)
+                daily_release_cap = max(0, min(500, int(raw_drc if raw_drc is not None else 40)))
 
             gate_dec_id = str((effective_gate or {}).get("decision_id") or "").strip()
             existing_dec_rcpt: EmbyGateDecisionReceipt | None = None
@@ -1878,91 +2047,25 @@ async def sync_from_emby_server(
                     else:
                         eligible_rows.append(s_row)
 
-                # v1.2.14 P0-5 + P2-2 统一护栏：
-                # 1) 人工 pause_new_batches 绝对优先，绝不可被自动同步或 batch_limit_override 绕过；
-                # 2) batch_release_limit <= 0 时严禁放出全部候选，改为保护性暂停并保留待发清单；
-                # 3) 自动同步受不可变门槛约束：过期、缺关键指标、hold、caution 均放行 0；
-                # 4) 真实放行取 min(配置上限, 决策上限, 批准阶段上限, 单日剩余配额, 有效候选数)，且遵守上一批自动放行后的观察窗口。
-                gate_allowed_cap: int | None = None
-                if gate_enforced:
-                    gate_ok, gate_reasons, gate_cap = is_emby_gate_decision_valid_for_auto_release(effective_gate, now=now_dt)
-                    if not gate_ok:
-                        for gr in gate_reasons:
-                            if gr not in hold_list:
-                                hold_list.append(gr)
-                    else:
-                        gate_allowed_cap = min(gate_cap, approved_stage_cap)
-
-                    # P2-2：若存在待放行候选，核验前一批自动放行观察期与单日自动放行总量上限
-                    if gate_allowed_cap is not None and eligible_rows and post_release_observe_hours > 0:
-                        last_rel_rcpt = await session.scalar(
-                            select(EmbyGateDecisionReceipt)
-                            .where(EmbyGateDecisionReceipt.enqueued_count > 0)
-                            .order_by(EmbyGateDecisionReceipt.consumed_at.desc())
-                            .limit(1)
-                        )
-                        if last_rel_rcpt is not None and last_rel_rcpt.consumed_at is not None:
-                            last_rel_dt = (
-                                last_rel_rcpt.consumed_at.replace(tzinfo=timezone.utc)
-                                if last_rel_rcpt.consumed_at.tzinfo is None
-                                else last_rel_rcpt.consumed_at.astimezone(timezone.utc)
-                            )
-                            obs_rem_sec = (last_rel_dt + timedelta(hours=post_release_observe_hours) - now_dt).total_seconds()
-                            if obs_rem_sec > 0:
-                                hold_list.append(
-                                    f"处于前一批自动放行后 {post_release_observe_hours}h 观察期（剩余约 {max(1, int(obs_rem_sec // 60))} 分钟）"
-                                )
-                                gate_allowed_cap = 0
-
-                    if gate_allowed_cap and eligible_rows and daily_release_cap > 0:
-                        day_cutoff = now_dt - timedelta(hours=24)
-                        released_24h = int(
-                            await session.scalar(
-                                select(func.coalesce(func.sum(EmbyGateDecisionReceipt.enqueued_count), 0)).where(
-                                    EmbyGateDecisionReceipt.consumed_at >= day_cutoff,
-                                )
-                            )
-                            or 0
-                        )
-                        rem_daily = max(0, daily_release_cap - released_24h)
-                        if rem_daily <= 0:
-                            hold_list.append(f"近 24 小时自动放行已达单日上限 ({released_24h}/{daily_release_cap} 部)")
-                            gate_allowed_cap = 0
-                        else:
-                            gate_allowed_cap = min(gate_allowed_cap, rem_daily)
-
-                auto_held = bool(gate_enforced and hold_list)
-                zero_limit_guard = bool(
-                    (staged_enabled or cfg_batch_limit <= 0)
-                    and cfg_batch_limit <= 0
-                    and not (batch_limit_override is not None and int(batch_limit_override) > 0)
+                # v1.2.15 P0-D：与建议模式共用同一资格与额度计算函数 compute_emby_effective_release_allowance
+                allowance = await compute_emby_effective_release_allowance(
+                    session,
+                    emby_cfg=latest_emby_cfg if isinstance(latest_emby_cfg, dict) else emby_cfg,
+                    gate_decision=effective_gate,
+                    eligible_count=len(eligible_rows),
+                    gate_enforced=gate_enforced,
+                    triggered_by=triggered_by,
+                    batch_limit_override=batch_limit_override,
+                    auto_hold_reasons=hold_list,
+                    now_dt=now_dt,
                 )
-                effective_hold_reason = ""
-                if paused:
-                    effective_hold_reason = "manual_paused"
+                hold_list = list(allowance["hold_reasons"])
+                effective_hold_reason = str(allowance["hold_reason"] or "")
+                eff_limit_applied = int(allowance["allowed_count"])
+                if eff_limit_applied <= 0:
                     staged_remaining_count = len(eligible_rows)
                     target_items = []
-                    eff_limit_applied = 0
-                elif zero_limit_guard:
-                    effective_hold_reason = "batch_release_limit_zero_guard"
-                    staged_remaining_count = len(eligible_rows)
-                    target_items = []
-                    eff_limit_applied = 0
-                elif auto_held:
-                    effective_hold_reason = "health_gate_hold"
-                    staged_remaining_count = len(eligible_rows)
-                    target_items = []
-                    eff_limit_applied = 0
                 else:
-                    if batch_limit_override is not None and int(batch_limit_override) > 0:
-                        eff_limit_applied = int(batch_limit_override)
-                    elif staged_enabled and cfg_batch_limit > 0:
-                        eff_limit_applied = cfg_batch_limit
-                    else:
-                        eff_limit_applied = 100
-                    if gate_allowed_cap is not None:
-                        eff_limit_applied = min(eff_limit_applied, gate_allowed_cap, approved_stage_cap)
-
                     staged_rows_to_mark = eligible_rows[:eff_limit_applied]
                     staged_remaining_count = max(0, len(eligible_rows) - len(staged_rows_to_mark))
                     target_items = [
@@ -2245,8 +2348,19 @@ async def reevaluate_emby_staged_candidates(
             needs_rescan_reason = "scan_result_expired"
 
     eff_gate = dict(gate_decision) if isinstance(gate_decision, dict) else await _evaluate_live_emby_gate(session, max_pilot_batch=approved_cap)
-    gate_ok, gate_reasons, gate_cap = is_emby_gate_decision_valid_for_auto_release(eff_gate, now=ref_now)
-    recommended = min(staged_cnt, approved_cap, gate_cap) if (gate_ok and not paused and not needs_rescan_reason) else 0
+    # v1.2.15 P0-D：建议模式与自动执行路径共用同一资格与额度计算（纳入 24h 余额、前批观察期与配置上限）
+    allowance = await compute_emby_effective_release_allowance(
+        session,
+        emby_cfg=emby_cfg,
+        gate_decision=eff_gate,
+        eligible_count=staged_cnt,
+        gate_enforced=True,
+        triggered_by="scheduler",
+        now_dt=ref_now,
+    )
+    recommended = 0 if needs_rescan_reason else int(allowance["allowed_count"])
+    gate_reasons = list(allowance["hold_reasons"])
+    gate_ok = recommended > 0
 
     if needs_rescan_reason or reeval_mode == "suggest_only" or paused or not gate_ok:
         rel_status = (
@@ -2266,7 +2380,11 @@ async def reevaluate_emby_staged_candidates(
             "needs_rescan_first": bool(needs_rescan_reason),
             "needs_rescan_reason": needs_rescan_reason,
             "recommended_batch": recommended,
-            "approved_pilot_stage_cap": approved_cap,
+            "approved_pilot_stage_cap": int(allowance["approved_stage_cap"]),
+            "daily_release_cap": int(allowance["daily_release_cap"]),
+            "released_24h": int(allowance["released_24h"]),
+            "remaining_24h": int(allowance["remaining_24h"]),
+            "observe_remaining_minutes": int(allowance["observe_remaining_minutes"]),
             "enqueued": 0,
             "staged_remaining_count": staged_cnt,
             "release_status": rel_status,

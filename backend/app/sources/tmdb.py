@@ -4,6 +4,7 @@ import asyncio
 import re
 from typing import Any
 
+from app.core.limiter import rate_circuit_manager
 from app.core.text_utils import classify_episode_regularity, parse_date_safe, parse_datetime_cst, to_simplified
 from app.sources.base import BaseSourceClient, SourceFetchError
 
@@ -30,6 +31,10 @@ TMDB_EP_GROUP_TYPE_MAP = {
 
 class TMDBClient(BaseSourceClient):
     source_name = "tmdb"
+
+    def __init__(self, sources_cfg: dict[str, Any] | None = None, *, timeout: float = 20.0) -> None:
+        super().__init__(sources_cfg, timeout=timeout)
+        self.last_season_fetch_meta: dict[int, dict[str, Any]] = {}
 
     def _auth_params_and_headers(self) -> tuple[dict[str, str], dict[str, str]]:
         key = (self.cfg.get("api_key") or "").strip()
@@ -170,8 +175,38 @@ class TMDBClient(BaseSourceClient):
         expected_episode_count: int | None = None,
         expected_season_id: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        meta_map: dict[int, dict[str, Any]] = getattr(self, "last_season_fetch_meta", None) or {}
-        self.last_season_fetch_meta = meta_map
+        zh_raw, en_raw, _ = await self.fetch_tv_season_with_meta(
+            tmdb_id,
+            season_number,
+            existing_en_raw=existing_en_raw,
+            existing_zh_raw=existing_zh_raw,
+            reuse_en_if_unchanged=reuse_en_if_unchanged,
+            expected_episode_count=expected_episode_count,
+            expected_season_id=expected_season_id,
+        )
+        return zh_raw, en_raw
+
+    fetch_tv_season._is_native_tmdb_fetch = True  # type: ignore[attr-defined]
+
+    async def fetch_tv_season_with_meta(
+        self,
+        tmdb_id: int,
+        season_number: int,
+        *,
+        existing_en_raw: dict[str, Any] | None = None,
+        existing_zh_raw: dict[str, Any] | None = None,
+        reuse_en_if_unchanged: bool = False,
+        expected_episode_count: int | None = None,
+        expected_season_id: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+        """
+        v1.2.15 P0-B：将当季请求状态、语言结果、季 ID 校验与实发请求数随当季数据一起返回，
+        彻底杜绝并发取多季时因空 dict 被 `or {}` 替换导致的跨季状态丢失。
+        """
+        meta_map = getattr(self, "last_season_fetch_meta", None)
+        if not isinstance(meta_map, dict):
+            meta_map = {}
+            self.last_season_fetch_meta = meta_map
         params, headers = self._auth_params_and_headers()
         zh_raw = await self.request_json(
             "GET",
@@ -181,8 +216,10 @@ class TMDBClient(BaseSourceClient):
             operation="tmdb_season_zh",
         )
         if not isinstance(zh_raw, dict):
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_zh", reason="invalid_payload")
             raise SourceFetchError("tmdb", f"TMDB S{season_number} 中文详情结构异常", operation="tmdb_season_zh", error_kind="invalid_payload")
         if zh_raw.get("season_number") is not None and int(zh_raw.get("season_number")) != int(season_number):
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_zh", reason="season_mismatch")
             raise SourceFetchError(
                 "tmdb",
                 f"TMDB 季号错配 (expected={season_number}, got={zh_raw.get('season_number')})",
@@ -190,11 +227,14 @@ class TMDBClient(BaseSourceClient):
                 retryable=False,
                 error_kind="season_mismatch",
             )
-        if expected_season_id is not None and zh_raw.get("id") is not None and int(zh_raw["id"]) != int(expected_season_id):
+        zh_sid = int(zh_raw["id"]) if isinstance(zh_raw.get("id"), int) and not isinstance(zh_raw.get("id"), bool) else None
+        zh_id_conflict = bool(expected_season_id is not None and zh_sid is not None and zh_sid != int(expected_season_id))
+        if zh_id_conflict:
             reuse_en_if_unchanged = False
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_zh", reason="season_id_mismatch")
 
-        # v1.2.14 P0-3：在请求层提前传入 expected_episode_count 与 expected_season_id，杜绝先漏发英文后复判记假账
-        if reuse_en_if_unchanged and self._can_reuse_en_season_snapshot(
+        # v1.2.14 P0-3 + v1.2.15 P0-B：在请求层提前校验 expected_episode_count 与 expected_season_id
+        if not zh_id_conflict and reuse_en_if_unchanged and self._can_reuse_en_season_snapshot(
             zh_raw,
             existing_zh_raw,
             existing_en_raw,
@@ -202,16 +242,27 @@ class TMDBClient(BaseSourceClient):
             expected_season_number=season_number,
             expected_season_id=expected_season_id,
         ):
-            meta_map[int(season_number)] = {
+            s_meta: dict[str, Any] = {
+                "season_number": int(season_number),
                 "status": "reused_valid",
+                "zh_ok": True,
+                "en_ok": True,
                 "http_requests_sent": 1,
                 "en_reused": True,
                 "en_fallback": False,
+                "zh_id_conflict": False,
+                "en_id_conflict": False,
+                "season_id": zh_sid,
+                "expected_season_id": expected_season_id,
+                "expected_episode_count": expected_episode_count,
             }
-            return zh_raw, existing_en_raw
+            meta_map[int(season_number)] = dict(s_meta)
+            return zh_raw, existing_en_raw, s_meta
 
         en_raw: dict[str, Any] | None = None
         en_fallback = False
+        en_id_conflict = False
+        en_error = ""
         try:
             en_data = await self.request_json(
                 "GET",
@@ -222,18 +273,72 @@ class TMDBClient(BaseSourceClient):
                 operation="tmdb_season_en",
             )
             if isinstance(en_data, dict):
-                en_raw = en_data
-        except Exception:
-            if isinstance(existing_en_raw, dict):
-                en_raw = existing_en_raw
-                en_fallback = True
-        meta_map[int(season_number)] = {
-            "status": "fallback_failed" if (en_raw is None or en_fallback) else "fetched",
+                en_snum = en_data.get("season_number")
+                en_sid = int(en_data["id"]) if isinstance(en_data.get("id"), int) and not isinstance(en_data.get("id"), bool) else None
+                if en_snum is not None and int(en_snum) != int(season_number):
+                    en_id_conflict = True
+                    en_error = f"en_season_number_mismatch:{en_snum}!={season_number}"
+                    rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_en", reason="en_season_mismatch")
+                elif zh_sid is not None and en_sid is not None and en_sid != zh_sid:
+                    en_id_conflict = True
+                    en_error = f"en_season_id_mismatch:{en_sid}!={zh_sid}"
+                    rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_en", reason="en_season_id_mismatch")
+                elif expected_season_id is not None and en_sid is not None and en_sid != int(expected_season_id):
+                    en_id_conflict = True
+                    en_error = f"en_expected_season_id_mismatch:{en_sid}!={expected_season_id}"
+                    rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_en", reason="en_season_id_mismatch")
+                else:
+                    # 校验同集号逐集 episode_id 是否与中文冲突
+                    zh_ep_ids = {
+                        int(e["episode_number"]): int(e["id"])
+                        for e in (zh_raw.get("episodes") or [])
+                        if isinstance(e, dict) and e.get("episode_number") is not None and isinstance(e.get("id"), int)
+                    }
+                    for e_en in (en_data.get("episodes") or []):
+                        if not isinstance(e_en, dict) or e_en.get("episode_number") is None:
+                            continue
+                        ep_no = int(e_en["episode_number"])
+                        en_eid = e_en.get("id")
+                        if ep_no in zh_ep_ids and isinstance(en_eid, int) and en_eid != zh_ep_ids[ep_no]:
+                            en_id_conflict = True
+                            en_error = f"en_episode_id_mismatch:E{ep_no}:{en_eid}!={zh_ep_ids[ep_no]}"
+                            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_en", reason="en_episode_id_mismatch")
+                            break
+                    if not en_id_conflict:
+                        en_raw = en_data
+        except Exception as exc:
+            en_error = str(exc)[:200]
+            # 仅当旧英文快照季 ID 与当季一致且不冲突时才允许作为只读回退展示，且状态仍为 fallback_failed
+            if isinstance(existing_en_raw, dict) and not zh_id_conflict:
+                prev_en_sid = existing_en_raw.get("id")
+                if zh_sid is None or prev_en_sid is None or int(prev_en_sid) == int(zh_sid):
+                    en_raw = existing_en_raw
+                    en_fallback = True
+        if zh_id_conflict:
+            s_status = "season_id_mismatch"
+        elif en_id_conflict:
+            s_status = "en_id_mismatch"
+        elif en_raw is None or en_fallback:
+            s_status = "fallback_failed"
+        else:
+            s_status = "fetched"
+        s_meta = {
+            "season_number": int(season_number),
+            "status": s_status,
+            "zh_ok": not zh_id_conflict,
+            "en_ok": (en_raw is not None and not en_fallback and not en_id_conflict),
             "http_requests_sent": 2,
             "en_reused": False,
             "en_fallback": en_fallback,
+            "zh_id_conflict": zh_id_conflict,
+            "en_id_conflict": en_id_conflict,
+            "en_error": en_error,
+            "season_id": zh_sid,
+            "expected_season_id": expected_season_id,
+            "expected_episode_count": expected_episode_count,
         }
-        return zh_raw, en_raw
+        meta_map[int(season_number)] = dict(s_meta)
+        return zh_raw, en_raw, s_meta
 
     @staticmethod
     def _can_reuse_en_season_snapshot(
@@ -326,17 +431,38 @@ class TMDBClient(BaseSourceClient):
         en_raw: dict[str, Any] | None,
         *,
         expected_episode_count: int | None = None,
-        en_fetch_status: str = "fetched",
+        expected_season_id: int | None = None,
+        en_fetch_status: str = "unknown",
+        season_air_date: str | None = None,
+        today_iso: str | None = None,
+        zh_id_conflict: bool = False,
+        en_id_conflict: bool = False,
     ) -> tuple[bool, str]:
         """
-        v1.2.14 P0-3：校验 TMDB 单季集表完整边界，禁止仅凭非空列表标 complete=True：
-        - 分集列表非空且无重复集号；
-        - 若总览有 expected_episode_count > 0，原始中文集表条数不得少于 expected_episode_count（在播未播集 TMDB 亦返回条目占位，缺条目即残缺）；
-        - 英文请求失败回退（fallback_failed）且缺英文快照时不标完整。
+        v1.2.14 P0-3 + v1.2.15 P0-B：校验 TMDB 单季集表完整边界，禁止缺状态默认成功或残表充完整：
+        - 校验季 ID / 集 ID 冲突，冲突即拒绝标完整；
+        - 区分未播空季（预期 0 且尚未首播）与其他空季，两者均保持待确认不标完整；
+        - 若总览有 expected_episode_count > 0，原始中文集表条数不得少于 expected_episode_count；
+        - 未知/未校验状态、英文冲突、英文缺失或回退失败均不标完整。
         """
+        if zh_id_conflict:
+            return False, "tmdb_season_id_mismatch"
+        if isinstance(zh_raw, dict) and expected_season_id is not None and zh_raw.get("id") is not None:
+            if int(zh_raw["id"]) != int(expected_season_id):
+                return False, "tmdb_season_id_mismatch"
+        if en_id_conflict or en_fetch_status == "en_id_mismatch":
+            return False, "tmdb_en_identity_mismatch"
+        if en_fetch_status == "season_id_mismatch":
+            return False, "tmdb_season_id_mismatch"
+
         norm_eps = list((normalized_season or {}).get("episodes") or [])
         raw_zh_eps = list((zh_raw or {}).get("episodes") or [])
         if not norm_eps or not raw_zh_eps:
+            eff_air = str(season_air_date or (zh_raw or {}).get("air_date") or "").strip()[:10]
+            eff_today = str(today_iso or "").strip()[:10]
+            is_unbroadcast = (expected_episode_count == 0) and (not eff_air or (eff_today and eff_air > eff_today))
+            if is_unbroadcast:
+                return False, "tmdb_unbroadcast_empty_season"
             return False, "tmdb_empty"
         ep_nums = [e.get("episode_number") for e in raw_zh_eps if isinstance(e, dict) and e.get("episode_number") is not None]
         if len(ep_nums) != len(set(ep_nums)):
@@ -344,8 +470,25 @@ class TMDBClient(BaseSourceClient):
         if expected_episode_count is not None and int(expected_episode_count) > 0:
             if len(raw_zh_eps) < int(expected_episode_count):
                 return False, f"tmdb_episode_count_short:{len(raw_zh_eps)}<{int(expected_episode_count)}"
+        if isinstance(en_raw, dict) and isinstance(zh_raw, dict):
+            zh_eids = {
+                int(e["episode_number"]): int(e["id"])
+                for e in raw_zh_eps
+                if isinstance(e, dict) and e.get("episode_number") is not None and isinstance(e.get("id"), int)
+            }
+            for e_en in (en_raw.get("episodes") or []):
+                if not isinstance(e_en, dict) or e_en.get("episode_number") is None:
+                    continue
+                eno = int(e_en["episode_number"])
+                if eno in zh_eids and isinstance(e_en.get("id"), int) and int(e_en["id"]) != zh_eids[eno]:
+                    return False, "tmdb_en_identity_mismatch"
+        if en_fetch_status in ("unknown", "unverified", ""):
+            return False, "tmdb_status_unverified"
         if en_fetch_status == "fallback_failed" and not isinstance(en_raw, dict):
             return False, "tmdb_en_missing"
+        if en_fetch_status == "fallback_failed":
+            # 英文拉取失败仅回退旧英文时，仍需单列英文状态以便复核（但可独立保存可信中文）
+            return False, "tmdb_en_fallback_stale"
         return True, "ok"
 
     async def fetch_episode_group_detail(self, group_id: str) -> dict[str, Any] | None:
@@ -653,7 +796,10 @@ class TMDBClient(BaseSourceClient):
         for s in raw.get("seasons") or []:
             snum = int(s.get("season_number", 0))
             seasons_present.append(snum)
+            sid_val = int(s["id"]) if isinstance(s.get("id"), int) and not isinstance(s.get("id"), bool) else None
             seasons_list.append({
+                "id": sid_val,
+                "season_id": sid_val,
                 "season_number": snum,
                 "season_name": to_simplified(s.get("name") or ""),
                 "season_overview": to_simplified(s.get("overview") or ""),
@@ -738,7 +884,9 @@ class TMDBClient(BaseSourceClient):
             raw_air = ep.get("air_date")
             raw_ts = ep.get("air_timestamp") or raw_air
             parsed_ts = parse_datetime_cst(raw_ts)
+            ep_id_val = int(ep["id"]) if isinstance(ep.get("id"), int) and not isinstance(ep.get("id"), bool) else None
             episodes_out.append({
+                "episode_id": ep_id_val,
                 "episode_number": ep_num,
                 "episode_title": ep_title,
                 "episode_en_title": ep_en_title,
@@ -750,7 +898,9 @@ class TMDBClient(BaseSourceClient):
                 "episode_runtime": int(ep["runtime"]) if ep.get("runtime") else None,
             })
 
+        norm_sid = int(zh_raw["id"]) if isinstance(zh_raw.get("id"), int) and not isinstance(zh_raw.get("id"), bool) else None
         return {
+            "season_id": norm_sid,
             "season_number": season_number,
             "season_name": to_simplified(zh_raw.get("name") or ""),
             "season_overview": to_simplified(zh_raw.get("overview") or ""),

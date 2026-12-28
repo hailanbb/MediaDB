@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 import weakref
 
+from app.core.limiter import rate_circuit_manager
 from app.core.text_utils import to_simplified
 from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
 
@@ -51,9 +52,12 @@ _NEODB_REDUCTION_STATS: dict[str, int] = {
     "uuid_singleflight_merged": 0,
     "external_positive_cache_hits": 0,
     "external_negative_cache_hits": 0,
+    "external_cache_expired": 0,
     "uuid_route_cache_hits": 0,
     "accepted_202_count": 0,
+    "same_key_recheck_202": 0,
     "promoted_202_to_200": 0,
+    "promoted_202_to_200_ms_sum": 0,
     "rejected_mismatch_200": 0,
 }
 
@@ -102,6 +106,7 @@ def _get_positive_external_url_cached(key: tuple[str, str]) -> dict[str, Any] | 
     exp, payload = entry
     if time.monotonic() >= exp:
         _NEODB_POSITIVE_URL_CACHE.pop(key, None)
+        _NEODB_REDUCTION_STATS["external_cache_expired"] += 1
         return None
     return copy.deepcopy(payload)
 
@@ -138,15 +143,57 @@ def clear_neodb_route_cache() -> None:
     reset_neodb_reduction_stats()
 
 
+def _extract_canonical_neodb_ids(raw: dict[str, Any], final_url: str = "") -> set[str]:
+    """从 NeoDB 响应中的 uuid / id / url 字段提取规范化主体主键集合，用于校验响应归属。"""
+    ids: set[str] = set()
+    raw_uuid = str(raw.get("uuid") or "").strip()
+    if raw_uuid:
+        ids.add(raw_uuid)
+    for field_name in ("id", "url"):
+        raw_v = str(raw.get(field_name) or "").strip()
+        if not raw_v:
+            continue
+        p = (urlsplit(raw_v).path or raw_v).strip("/")
+        if not p:
+            continue
+        seg = p.split("/")[-1].strip()
+        if seg:
+            ids.add(seg)
+    return ids
+
+
 def _infer_resource_kind(raw: dict[str, Any], final_url: str = "", default_media_type: str = "tv") -> str:
+    """
+    v1.2.15 P0-B：严格按响应显式 category/type 与规范路径判定条目类型，
+    严禁因 default_media_type=='movie' 掩盖响应体中明确的 tv/book/music 等跨类型返回！
+    """
     cat = str(raw.get("category") or raw.get("type") or "").strip().lower()
+    url_field = str(raw.get("url") or raw.get("id") or "").strip().lower()
     path = (urlsplit(final_url).path or "").lower() if final_url else ""
-    url_field = str(raw.get("url") or "").lower()
-    if "season" in cat or "/tv/season/" in path or "/tv/season/" in url_field or raw.get("season_number") is not None:
+
+    if cat in ("book", "music", "game", "podcast", "performance"):
+        return cat
+    if "season" in cat or "/tv/season/" in url_field or raw.get("season_number") is not None:
         return "tv_season"
-    if cat == "movie" or "/movie/" in path or "/movie/" in url_field or default_media_type == "movie":
+    if cat in ("tv", "tvshow", "tv_show", "series", "episode"):
+        return "tv"
+    if cat == "movie":
         return "movie"
-    return "tv"
+
+    for seg_src in (url_field, path):
+        if not seg_src:
+            continue
+        if "/tv/season/" in seg_src:
+            return "tv_season"
+        if "/tv/" in seg_src:
+            return "tv"
+        if "/movie/" in seg_src:
+            return "movie"
+        for non_vid in ("/book/", "/music/", "/game/", "/podcast/"):
+            if non_vid in seg_src:
+                return non_vid.strip("/")
+
+    return "movie" if default_media_type == "movie" else "tv"
 
 
 class NeoDBClient(BaseSourceClient):
@@ -239,7 +286,11 @@ class NeoDBClient(BaseSourceClient):
             if res.status_code == 202:
                 # v1.2.14 P0-3：先判状态码！202 无论载荷是否携带 uuid/id 均一律走 accepted_pending，绝不写正负缓存、绝不直接验真
                 _NEODB_REDUCTION_STATS["accepted_202_count"] += 1
-                _NEODB_SEEN_202_KEYS[f"ext:{external_url}"] = time.monotonic()
+                ext_202_k = f"ext:{external_url}"
+                if ext_202_k in _NEODB_SEEN_202_KEYS:
+                    _NEODB_REDUCTION_STATS["same_key_recheck_202"] += 1
+                else:
+                    _NEODB_SEEN_202_KEYS[ext_202_k] = time.monotonic()
                 while len(_NEODB_SEEN_202_KEYS) > 2048:
                     _NEODB_SEEN_202_KEYS.popitem(last=False)
                 msg = str(data.get("message") or "NeoDB 已受理外部链接抓取，处理中") if isinstance(data, dict) else "NeoDB 202 处理中"
@@ -252,11 +303,25 @@ class NeoDBClient(BaseSourceClient):
                     "status_code": 202,
                 }
             if res.status_code == 200 and isinstance(data, dict) and (data.get("uuid") or data.get("id")):
+                rkind_ext = _infer_resource_kind(data, res.final_url)
+                if rkind_ext not in ("movie", "tv", "tv_season"):
+                    _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
+                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_external", reason="media_type_mismatch")
+                    raise SourceFetchError(
+                        self.source_name,
+                        f"NeoDB 外链返回非影视类别 ({rkind_ext})",
+                        status_code=res.status_code,
+                        operation="neodb_fetch_external",
+                        retryable=False,
+                        error_kind="media_type_mismatch",
+                    )
                 if f"ext:{external_url}" in _NEODB_SEEN_202_KEYS:
-                    _NEODB_SEEN_202_KEYS.pop(f"ext:{external_url}", None)
+                    seen_m = _NEODB_SEEN_202_KEYS.pop(f"ext:{external_url}", None)
                     _NEODB_REDUCTION_STATS["promoted_202_to_200"] += 1
+                    if seen_m is not None:
+                        _NEODB_REDUCTION_STATS["promoted_202_to_200_ms_sum"] += int(max(0.0, (time.monotonic() - seen_m) * 1000.0))
                 out = dict(data)
-                out["_neodb_resource_kind"] = _infer_resource_kind(out, res.final_url)
+                out["_neodb_resource_kind"] = rkind_ext
                 out["_neodb_final_path"] = urlsplit(res.final_url).path
                 pos_ttl = float(self.cfg.get("external_url_cache_ttl_seconds") or _NEODB_POSITIVE_URL_TTL_SEC)
                 _cache_positive_external_url(cache_key, out, ttl_sec=pos_ttl)
@@ -280,17 +345,24 @@ class NeoDBClient(BaseSourceClient):
         except CircuitOpenError:
             raise
 
-    async def fetch_by_uuid(self, uuid: str, media_type: str = "tv", is_season: bool = False) -> dict[str, Any] | None:
+    async def fetch_by_uuid(
+        self,
+        uuid: str,
+        media_type: str = "tv",
+        is_season: bool = False,
+        *,
+        expected_season_number: int | None = None,
+    ) -> dict[str, Any] | None:
         """
-        按 UUID 拉取 NeoDB 条目（v1.2.14 P0-3/P1-3）：
-        - 按规范化 UUID 并发单飞合并（singleflight）；
+        按 UUID 拉取 NeoDB 条目（v1.2.14 P0-3/P1-3 + v1.2.15 P0-B）：
+        - 按规范化 (media_type, is_season, expected_season_number, uuid) 并发单飞合并；
         - 先判状态码：202 有无 ID 均返回 accepted_pending，绝不直接落库验真；
-        - 200 校验主键 uuid、媒体类型归属与路由，拒绝错类型写入。
+        - 200 严格校验 uuid / id / url 规范主键、媒体类型与季归属，冲突一律拒绝且绝不写缓存。
         """
         norm_uuid = str(uuid or "").strip()
         if not norm_uuid:
             return None
-        sf_key = (self.base_url, media_type, bool(is_season), norm_uuid)
+        sf_key = (self.base_url, media_type, bool(is_season), f"{norm_uuid}:{expected_season_number if expected_season_number is not None else ''}")
         loop = asyncio.get_running_loop()
         inflight_map = _NEODB_INFLIGHT_UUID_LOOKUPS.setdefault(loop, {})
         existing_fut = inflight_map.get(sf_key)
@@ -302,7 +374,12 @@ class NeoDBClient(BaseSourceClient):
         fut: asyncio.Future[dict[str, Any] | None] = loop.create_future()
         inflight_map[sf_key] = fut
         try:
-            res_out = await self._fetch_by_uuid_once(norm_uuid, media_type=media_type, is_season=is_season)
+            res_out = await self._fetch_by_uuid_once(
+                norm_uuid,
+                media_type=media_type,
+                is_season=is_season,
+                expected_season_number=expected_season_number,
+            )
             if not fut.done():
                 fut.set_result(res_out)
             return copy.deepcopy(res_out) if res_out is not None else None
@@ -315,7 +392,14 @@ class NeoDBClient(BaseSourceClient):
             if inflight_map.get(sf_key) is fut:
                 inflight_map.pop(sf_key, None)
 
-    async def _fetch_by_uuid_once(self, norm_uuid: str, *, media_type: str = "tv", is_season: bool = False) -> dict[str, Any] | None:
+    async def _fetch_by_uuid_once(
+        self,
+        norm_uuid: str,
+        *,
+        media_type: str = "tv",
+        is_season: bool = False,
+        expected_season_number: int | None = None,
+    ) -> dict[str, Any] | None:
         cache_key = (self.base_url, media_type, bool(is_season), norm_uuid)
         default_path = (
             f"/api/movie/{norm_uuid}"
@@ -341,7 +425,11 @@ class NeoDBClient(BaseSourceClient):
                 )
                 if res.status_code == 202:
                     _NEODB_REDUCTION_STATS["accepted_202_count"] += 1
-                    _NEODB_SEEN_202_KEYS[f"uuid:{norm_uuid}"] = time.monotonic()
+                    u202_k = f"uuid:{norm_uuid}"
+                    if u202_k in _NEODB_SEEN_202_KEYS:
+                        _NEODB_REDUCTION_STATS["same_key_recheck_202"] += 1
+                    else:
+                        _NEODB_SEEN_202_KEYS[u202_k] = time.monotonic()
                     while len(_NEODB_SEEN_202_KEYS) > 2048:
                         _NEODB_SEEN_202_KEYS.popitem(last=False)
                     msg = str(res.data.get("message") or "NeoDB UUID 202 处理中") if isinstance(res.data, dict) else "NeoDB 202 处理中"
@@ -357,13 +445,14 @@ class NeoDBClient(BaseSourceClient):
                         continue
                     return None
                 out = dict(res.data)
-                ret_uuid = str(out.get("uuid") or "").strip()
-                if ret_uuid and ret_uuid != norm_uuid:
+                canon_ids = _extract_canonical_neodb_ids(out, res.final_url)
+                if canon_ids and norm_uuid not in canon_ids:
                     _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
                     _NEODB_ROUTE_CACHE.pop(cache_key, None)
+                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="uuid_mismatch")
                     raise SourceFetchError(
                         self.source_name,
-                        f"NeoDB UUID 主键错配 (请求={norm_uuid}, 返回={ret_uuid})",
+                        f"NeoDB UUID 主键错配 (请求={norm_uuid}, 返回={sorted(canon_ids)})",
                         status_code=res.status_code,
                         operation="neodb_fetch_uuid",
                         retryable=False,
@@ -371,11 +460,17 @@ class NeoDBClient(BaseSourceClient):
                     )
                 rkind = _infer_resource_kind(out, res.final_url, default_media_type=media_type)
                 final_path = urlsplit(res.final_url).path or path
-                if (media_type == "movie" and rkind != "movie") or (media_type == "tv" and rkind == "movie"):
+                type_conflict = (
+                    (media_type == "movie" and rkind != "movie")
+                    or (media_type == "tv" and rkind not in ("tv", "tv_season"))
+                    or (is_season and rkind == "movie")
+                )
+                if type_conflict:
                     _NEODB_ROUTE_CACHE.pop(cache_key, None)
                     if used_cache:
                         continue
                     _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
+                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="media_type_mismatch")
                     raise SourceFetchError(
                         self.source_name,
                         f"NeoDB 条目类型与作品不匹配 (expected={media_type}, got={rkind})",
@@ -384,9 +479,28 @@ class NeoDBClient(BaseSourceClient):
                         retryable=False,
                         error_kind="media_type_mismatch",
                     )
+                if expected_season_number is not None and out.get("season_number") is not None:
+                    try:
+                        ret_sn = int(out["season_number"])
+                        if ret_sn != int(expected_season_number):
+                            _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
+                            _NEODB_ROUTE_CACHE.pop(cache_key, None)
+                            rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="season_mismatch")
+                            raise SourceFetchError(
+                                self.source_name,
+                                f"NeoDB 季归属错配 (expected=S{expected_season_number}, got=S{ret_sn})",
+                                status_code=res.status_code,
+                                operation="neodb_fetch_uuid",
+                                retryable=False,
+                                error_kind="season_mismatch",
+                            )
+                    except (TypeError, ValueError):
+                        pass
                 if f"uuid:{norm_uuid}" in _NEODB_SEEN_202_KEYS:
-                    _NEODB_SEEN_202_KEYS.pop(f"uuid:{norm_uuid}", None)
+                    seen_u = _NEODB_SEEN_202_KEYS.pop(f"uuid:{norm_uuid}", None)
                     _NEODB_REDUCTION_STATS["promoted_202_to_200"] += 1
+                    if seen_u is not None:
+                        _NEODB_REDUCTION_STATS["promoted_202_to_200_ms_sum"] += int(max(0.0, (time.monotonic() - seen_u) * 1000.0))
                 if final_path.startswith("/api/"):
                     _cache_route(cache_key, final_path, rkind)
                 out["_neodb_resource_kind"] = rkind

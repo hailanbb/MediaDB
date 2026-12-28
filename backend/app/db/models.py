@@ -577,17 +577,21 @@ class WorkVerificationFact(Base):
 
 
 class DailyHealingStats(Base):
-    """按北京时间自然日原子累加的缺口净消化与作品状态守恒计数表（D5 + v1.2.14 P1-1）"""
+    """按北京时间自然日原子累加的缺口净消化与作品状态守恒计数表（D5 + v1.2.14 P1-1 + v1.2.15 独立期初）"""
 
     __tablename__ = "daily_healing_stats"
 
     day_cst: Mapped[str] = mapped_column(String(16), primary_key=True)
+    opening_recheck_works: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    opening_captured_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True, default=None)
     opened_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     resolved_gaps: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     recovered_works_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    recovered_events_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     first_entered_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     reopened_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     scope_delta_works: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    stats_schema_version: Mapped[str] = mapped_column(String(24), nullable=False, default="v1.2.15")
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False, default=utcnow)
 
 

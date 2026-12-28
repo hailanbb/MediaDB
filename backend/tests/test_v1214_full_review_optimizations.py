@@ -158,7 +158,7 @@ async def v1214_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_p0_1_strict_scope_covers_matrix():
-    assert APP_VERSION == "1.2.14"
+    assert tuple(int(p) for p in APP_VERSION.split(".")[:3]) >= (1, 2, 14)
 
     # 1. -1 仅表示作品级，绝不通配 S01 / S02 / S00
     done_work_level = normalize_target_scope(
@@ -759,8 +759,18 @@ async def test_p0_5_and_p2_2_emby_gate_partial_payload_rejected_single_use_decis
     assert g_repro["gate"] == "hold" and g_repro["allowed_batch"] == 0
 
     # 2. 逐字段替换为 None、负数、字符串、布尔、恢复爬坡中、陈旧快照：全部必须返回 hold / 0
+    valid_trend = {
+        "status": "estimated",
+        "windows": [
+            {"hours": 6, "net_removed": 10, "net_per_hour": 1.7},
+            {"hours": 12, "net_removed": 24, "net_per_hour": 2.0},
+        ],
+        "tv_strict_ready_delta_24h": 4,
+    }
     valid_base = {
         "snapshot_generated_at": now.isoformat(),
+        "roles_freshness": {"worker": {"alive": True, "stale": False, "age_seconds": 4}},
+        "policy_sync": {"worker_alive": True, "scheduler_alive": True, "local_sync_error": "", "worker_sync_error": "", "scheduler_sync_error": ""},
         "sources_health": {
             "tmdb": {"enabled": True, "configured": True, "status": "closed", "coordination_degraded": False, "search_ramp_active": False, "ramp_rate_multiplier": 1.0},
             "douban": {"enabled": True, "status": "closed", "coordination_degraded": False, "search_ramp_active": False, "ramp_rate_multiplier": 1.0},
@@ -771,7 +781,7 @@ async def test_p0_5_and_p2_2_emby_gate_partial_payload_rejected_single_use_decis
         "worker_online": True,
         "telemetry_incomplete": False,
     }
-    g_good = evaluate_emby_expansion_gate(valid_base, now=now)
+    g_good = evaluate_emby_expansion_gate(valid_base, valid_trend, now=now)
     assert g_good["gate"] == "pilot_ready" and g_good["allowed_batch"] == 20
 
     bad_mutations: list[dict[str, Any]] = [
@@ -800,7 +810,7 @@ async def test_p0_5_and_p2_2_emby_gate_partial_payload_rejected_single_use_decis
         },
     ]
     for mut in bad_mutations:
-        gm = evaluate_emby_expansion_gate(mut, now=now)
+        gm = evaluate_emby_expansion_gate(mut, valid_trend, now=now)
         assert gm["gate"] == "hold" and gm["allowed_batch"] == 0, f"非法或残缺输入必须暂缓: {mut}"
 
     # 3. 自动路径未传门槛时强制评估（当前测试进程 queue 未启动 -> 自动评估为 hold，放行 0）；且同一 decision_id 只能消费一次
@@ -836,7 +846,7 @@ async def test_p0_5_and_p2_2_emby_gate_partial_payload_rejected_single_use_decis
 
     # P2-2 默认 suggest_only 影子复评：即使传入有效 pilot_ready 决策也仅生成建议，绝不实际入队
     live_now = utcnow()
-    g_live = evaluate_emby_expansion_gate({**valid_base, "snapshot_generated_at": live_now.isoformat()}, now=live_now)
+    g_live = evaluate_emby_expansion_gate({**valid_base, "snapshot_generated_at": live_now.isoformat()}, valid_trend, now=live_now)
     async with factory() as db:
         r_shadow = await reevaluate_emby_staged_candidates(db, gate_decision=g_live, now=live_now)
     assert r_shadow["mode"] == "suggest_only"
@@ -872,7 +882,7 @@ async def test_p0_5_and_p2_2_emby_gate_partial_payload_rejected_single_use_decis
     assert rcpt_cnt >= 1
 
     # 紧接着用新决策再跑自动放行：因处于 24h 批后观察期，必须自动暂缓入队 0！
-    g_live_2 = evaluate_emby_expansion_gate({**valid_base, "snapshot_generated_at": utcnow().isoformat()}, now=utcnow())
+    g_live_2 = evaluate_emby_expansion_gate({**valid_base, "snapshot_generated_at": utcnow().isoformat()}, valid_trend, now=utcnow())
     async with factory() as db:
         r_obs_hold = await sync_from_emby_server(
             db,
@@ -1040,19 +1050,71 @@ async def test_p1_1_state_event_conservation_log_shards_and_8_files_replay(v1214
     assert merged_shards["duplicate_events_merged"] >= 1
     assert [e["event_id"] for e in merged_shards["events"]] == ["ev_unique_001", "ev_unique_002"]
 
-    # 3. 复播真实 logs 目录 8 份输入（若本地存在）：精确还原 1459 帧、1201 条独立 Worker 记录、3 个单侧缺行点，且重复导入不翻倍
+    # 3. 固定脱敏合成夹具：精确验证 8 文件、1459 帧、1201 条独立 Worker 记录、3 个单侧缺行点及重复导入零翻倍
+    fixture_dir = tmp_path / "fixed_8file_fixture"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    base_cst = datetime(2026, 12, 22, 3, 2, 32, tzinfo=timezone(timedelta(hours=8)))
+    hist_lines: list[str] = []
+    sched_lines: list[str] = []
+    for idx in range(1459):
+        t_cur = base_cst + timedelta(minutes=5 * idx)
+        ts_h = t_cur.isoformat()
+        ts_s = t_cur.strftime("%Y-%m-%d %H:%M:%S.000+08:00")
+        hist_lines.append(json.dumps({"ts_cst": ts_h, "recheck_works_total": 1400, "due_recheck_works": 20}, ensure_ascii=False))
+        # 2 个仅在 history、1 个仅在 scheduler -> 恰好 3 个单侧缺行点
+        if idx not in (100, 200):
+            sched_lines.append(f"{ts_s} INFO    [scheduler:mediadb.scheduler] Patrol cycle finished: dispatched=10")
+    extra_sched_t = (base_cst + timedelta(minutes=5 * 1500)).strftime("%Y-%m-%d %H:%M:%S.000+08:00")
+    sched_lines.append(f"{extra_sched_t} INFO    [scheduler:mediadb.scheduler] Patrol cycle finished: dispatched=1")
+
+    worker_log_lines: list[str] = []
+    worker_jsonl_lines: list[str] = []
+    for w_idx in range(1201):
+        tw = (base_cst + timedelta(seconds=10 * w_idx)).strftime("%Y-%m-%d %H:%M:%S.000+08:00")
+        msg = f"合成任务告警 #{w_idx}"
+        if w_idx < 700:
+            worker_log_lines.append(f"{tw} WARNING [worker:mediadb.worker] {msg}")
+        if w_idx >= 500:
+            worker_jsonl_lines.append(json.dumps({"ts": tw, "role": "worker", "level": "WARNING", "logger": "mediadb.worker", "message": msg}, ensure_ascii=False))
+
+    (fixture_dir / "weekly-patrol-history.jsonl").write_text("\n".join(hist_lines) + "\n", encoding="utf-8")
+    (fixture_dir / "scheduler.log").write_text("\n".join(sched_lines) + "\n", encoding="utf-8")
+    (fixture_dir / "worker.log").write_text("\n".join(worker_log_lines) + "\n", encoding="utf-8")
+    (fixture_dir / "worker_DiskStation_RemoveLocalConflict.log").write_text("\n".join(worker_log_lines[:100]) + "\n", encoding="utf-8")
+    (fixture_dir / "warnings-errors-worker.jsonl").write_text("\n".join(worker_jsonl_lines) + "\n", encoding="utf-8")
+    (fixture_dir / "api-blue.log").write_text(f"{extra_sched_t} WARNING [api-blue:mediadb.admin] 合成慢请求告警\n", encoding="utf-8")
+    (fixture_dir / "warnings-errors-api-blue.jsonl").write_text(
+        json.dumps({"ts": extra_sched_t, "role": "api-blue", "level": "WARNING", "logger": "mediadb.admin", "message": "合成慢请求告警"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (fixture_dir / "weekly-diagnostic-summary.json").write_text("{}", encoding="utf-8")
+
+    fix_once = replay_log_directory_audit(fixture_dir)
+    assert fix_once["files_scanned"] == 8
+    assert fix_once["patrol_frames_count"] == 1459
+    assert fix_once["unique_worker_records_count"] == 1201
+    assert fix_once["unique_api_records_count"] == 1
+    assert fix_once["one_sided_missing_points_count"] == 3
+
+    fix_twice = replay_log_directory_audit(fixture_dir, extra_import_paths=[fixture_dir])
+    assert fix_twice["patrol_frames_count"] == 1459
+    assert fix_twice["unique_worker_records_count"] == 1201
+    assert fix_twice["unique_api_records_count"] == 1
+    assert fix_twice["one_sided_missing_points_count"] == 3
+
+    # 4. 实时工作区 logs/ 目录仅验不变量（不写死动态变化的文件数/帧数，重复导入绝不翻倍）
     real_logs_dir = PROJECT_ROOT / "logs"
     if (real_logs_dir / "weekly-patrol-history.jsonl").is_file() and (real_logs_dir / "scheduler.log").is_file():
         audit_once = replay_log_directory_audit(real_logs_dir)
-        assert audit_once["files_scanned"] == 8
-        assert audit_once["patrol_frames_count"] == 1459
-        assert audit_once["unique_worker_records_count"] == 1201
-        assert audit_once["one_sided_missing_points_count"] == 3
+        assert audit_once["files_scanned"] >= 2
+        assert audit_once["patrol_frames_count"] >= 1
+        assert audit_once["matched_patrol_pairs"] <= audit_once["patrol_frames_count"]
 
         audit_twice = replay_log_directory_audit(real_logs_dir, extra_import_paths=[real_logs_dir])
-        assert audit_twice["patrol_frames_count"] == 1459
-        assert audit_twice["unique_worker_records_count"] == 1201
-        assert audit_twice["one_sided_missing_points_count"] == 3
+        assert audit_twice["patrol_frames_count"] == audit_once["patrol_frames_count"]
+        assert audit_twice["unique_worker_records_count"] == audit_once["unique_worker_records_count"]
+        assert audit_twice["unique_api_records_count"] == audit_once["unique_api_records_count"]
+        assert audit_twice["one_sided_missing_points_count"] == audit_once["one_sided_missing_points_count"]
 
 
 # ==================== P1-4：四类 partial 完成口径、多窗口波动隐藏 ETA、失败对账与 <=22 SELECT 预算 ====================

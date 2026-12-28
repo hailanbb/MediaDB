@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import time
 from typing import Any, Literal
@@ -141,6 +141,7 @@ from app.sources.tmdb import TMDBClient
 router = APIRouter(prefix="/api/admin", tags=["Admin Console API"])
 admin_logger = logging.getLogger("mediadb.admin")
 _DASHBOARD_INVENTORY_FLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
+_DASHBOARD_TELEMETRY_FLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
 
 # ==================== 请求模型 ====================
@@ -485,34 +486,87 @@ async def get_dashboard(
     config_ms = round((time.perf_counter() - t_cfg0) * 1000.0, 2)
 
     t_tel0 = time.perf_counter()
-    telemetry = await build_aggregated_runtime_telemetry(
-        session,
-        ALLOWED_SOURCES,
-        local_scheduler_status=patrol_scheduler.status(),
-    )
+    # 2. 运行态遥测层（生产模式启用 8s 共享快照缓存 + singleflight 防并发穿透；支持 ?refresh=1 强制重算，管理决策/Emby 闸门仍走直连实时查询）
+    tel_ttl = 8 if settings.env_mode == "production" else 0
+    tel_cache_key = "dashboard:telemetry:v1"
+    telemetry: dict[str, Any] | None = None
+    tel_cache_hit = False
+    if tel_ttl > 0 and not refresh:
+        cached_tel = await cache.get(tel_cache_key)
+        if isinstance(cached_tel, dict) and cached_tel.get("snapshot_generated_at"):
+            telemetry = cached_tel
+            tel_cache_hit = True
+    if telemetry is None:
+        if tel_ttl > 0:
+            flight_key = f"{tel_cache_key}:refresh" if refresh else tel_cache_key
+            flight = _DASHBOARD_TELEMETRY_FLIGHT.get(flight_key)
+            if flight is None or flight.done():
+                async def _compute_and_store_telemetry() -> dict[str, Any]:
+                    from app.db.session import get_session_factory
+
+                    async with get_session_factory()() as tel_sess:
+                        res = await build_aggregated_runtime_telemetry(
+                            tel_sess,
+                            ALLOWED_SOURCES,
+                            local_scheduler_status=patrol_scheduler.status(),
+                        )
+                    await cache.set(tel_cache_key, res, ttl_seconds=tel_ttl)
+                    return res
+
+                flight = asyncio.create_task(_compute_and_store_telemetry())
+                _DASHBOARD_TELEMETRY_FLIGHT[flight_key] = flight
+            try:
+                telemetry = await flight
+            finally:
+                if _DASHBOARD_TELEMETRY_FLIGHT.get(flight_key) is flight:
+                    _DASHBOARD_TELEMETRY_FLIGHT.pop(flight_key, None)
+        else:
+            telemetry = await build_aggregated_runtime_telemetry(
+                session,
+                ALLOWED_SOURCES,
+                local_scheduler_status=patrol_scheduler.status(),
+            )
     telemetry_ms = round((time.perf_counter() - t_tel0) * 1000.0, 2)
+
+    snap_age_sec = 0.0
+    try:
+        snap_dt = datetime.fromisoformat(str(telemetry.get("snapshot_generated_at") or ""))
+        if snap_dt.tzinfo is None:
+            snap_dt = snap_dt.replace(tzinfo=timezone.utc)
+        snap_age_sec = round(max(0.0, (utcnow() - snap_dt).total_seconds()), 2)
+    except (TypeError, ValueError):
+        snap_age_sec = 0.0
 
     t_sto0 = time.perf_counter()
     storage_stats = get_storage_stats()
     storage_ms = round((time.perf_counter() - t_sto0) * 1000.0, 2)
 
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+    tel_breakdown = telemetry.get("telemetry_timings_ms") if isinstance(telemetry.get("telemetry_timings_ms"), dict) else {}
     timing = {
         "inventory_ms": inventory_ms,
         "inventory_cache_hit": inv_cache_hit,
         "config_ms": config_ms,
         "telemetry_ms": telemetry_ms,
+        "telemetry_cache_hit": tel_cache_hit,
+        "snapshot_age_seconds": snap_age_sec,
+        "telemetry_breakdown_ms": tel_breakdown,
         "storage_ms": storage_ms,
         "total_ms": total_ms,
     }
     if total_ms >= 1000.0:
         admin_logger.warning(
-            "Dashboard 分段耗时告警: total=%.1fms inventory=%.1fms(hit=%s) config=%.1fms telemetry=%.1fms storage=%.1fms",
+            "Dashboard 分段耗时告警: total=%.1fms inventory=%.1fms(hit=%s) config=%.1fms telemetry=%.1fms(hit=%s,rd=%.1f,rc=%.1f,q=%.1f,gap=%.1f) storage=%.1fms",
             total_ms,
             inventory_ms,
             inv_cache_hit,
             config_ms,
             telemetry_ms,
+            tel_cache_hit,
+            float(tel_breakdown.get("readiness_ms") or 0.0),
+            float(tel_breakdown.get("recheck_agg_ms") or 0.0),
+            float(tel_breakdown.get("queue_agg_ms") or 0.0),
+            float(tel_breakdown.get("gaps_ms") or 0.0),
             storage_ms,
         )
 
@@ -529,6 +583,13 @@ async def get_dashboard(
         "emby_last_auto_sync": emby_auto_state if isinstance(emby_auto_state, dict) else (telemetry.get("emby_last_auto_sync") or {}),
         "emby_staged_reeval": telemetry.get("emby_staged_reeval") or {},
         "snapshot_generated_at": telemetry["snapshot_generated_at"],
+        "snapshot_cache": {
+            "telemetry_cache_hit": tel_cache_hit,
+            "inventory_cache_hit": inv_cache_hit,
+            "telemetry_ttl_seconds": tel_ttl,
+            "inventory_ttl_seconds": inv_ttl,
+            "snapshot_age_seconds": snap_age_sec,
+        },
         "roles_freshness": telemetry["roles_freshness"],
         "missing_roles": telemetry["missing_roles"],
         "policy_sync": telemetry["policy_sync"],
@@ -3027,8 +3088,8 @@ async def admin_update_runtime_settings(
                 apc = int(emby_sec["approved_pilot_stage_cap"])
             except (TypeError, ValueError):
                 raise HTTPException(status_code=422, detail="emby.approved_pilot_stage_cap 必须为整数")
-            if apc < 1 or apc > 100 or isinstance(emby_sec["approved_pilot_stage_cap"], bool):
-                raise HTTPException(status_code=422, detail="emby.approved_pilot_stage_cap 必须在 1~100 之间")
+            if apc < 0 or apc > 100 or isinstance(emby_sec["approved_pilot_stage_cap"], bool):
+                raise HTTPException(status_code=422, detail="emby.approved_pilot_stage_cap 必须在 0~100 之间")
             emby_sec["approved_pilot_stage_cap"] = apc
         if "post_release_observe_hours" in emby_sec:
             try:
@@ -3043,8 +3104,8 @@ async def admin_update_runtime_settings(
                 drc = int(emby_sec["daily_release_cap"])
             except (TypeError, ValueError):
                 raise HTTPException(status_code=422, detail="emby.daily_release_cap 必须为整数")
-            if drc < 1 or drc > 500 or isinstance(emby_sec["daily_release_cap"], bool):
-                raise HTTPException(status_code=422, detail="emby.daily_release_cap 必须在 1~500 之间")
+            if drc < 0 or drc > 500 or isinstance(emby_sec["daily_release_cap"], bool):
+                raise HTTPException(status_code=422, detail="emby.daily_release_cap 必须在 0~500 之间")
             emby_sec["daily_release_cap"] = drc
     await set_setting_value(session, "runtime_config", merged)
     await session.commit()
