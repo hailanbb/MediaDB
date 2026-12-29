@@ -452,6 +452,7 @@ def plan_work_gap_schedule(
     recheck_stagger_max_minutes: int = 60,
     protection_defer_max_minutes: int = 120,
     evaluated_gap_keys: set[tuple[str, str, int]] | None = None,
+    preserve_unevaluated_due: bool = True,
 ) -> dict[str, Any]:
     """
     调度器、入队前停放、领取后检查与采集后排期四路共用的统一计划函数（v1.2.14 P0-4）：
@@ -517,9 +518,15 @@ def plan_work_gap_schedule(
         if post_ingest_recheck_hours is not None:
             was_evaluated = (evaluated_gap_keys is None) or (g_key in evaluated_gap_keys)
             if not was_evaluated:
-                # v1.2.15 P0-D：本轮未执行的独立事项严禁重算完整周期（如 12h）：
-                # 若原已有未来 next_allowed_at 则保留；若原本已到期（eff_na 为 None），保留原到期 ref_now（若受保护阻塞再由下方保护截止时间决定）
-                cands.append(eff_na if eff_na is not None else ref_now)
+                # v1.2.15 P0-D + v1.2.16 P0-2：
+                # - 显式定向模式（preserve_unevaluated_due=True）下未执行的独立已到期项保留原到期 ref_now；
+                # - 全量模式（preserve_unevaluated_due=False）下兜底最小重试下界（>= 15 分钟 + 错峰），严防未触达附属缺口触发 5 分钟热循环。
+                if eff_na is not None:
+                    cands.append(eff_na)
+                elif preserve_unevaluated_due:
+                    cands.append(ref_now)
+                else:
+                    cands.append(ref_now + timedelta(minutes=15) + short_stagger)
             else:
                 recheck_h = max(1, int(post_ingest_recheck_hours))
                 if rk == "accepted_pending":
@@ -1423,7 +1430,10 @@ async def reconcile_work_gaps_after_enrich(
     protection_deferred_seasons: dict[str, dict[int, dict[str, Any]]] | None = None,
     existing_valid_sources: set[str] | None = None,
     valid_old_subresources_by_season: dict[int, set[str]] | None = None,
+    existing_subresource_fields_by_season: dict[int, set[str]] | None = None,
     no_match_cache_reused_sources: set[str] | None = None,
+    douban_double_404_facts: list[dict[str, Any]] | None = None,
+    tmdb_unbroadcast_seasons: dict[int, datetime] | None = None,
     protection_defer_max_minutes: int = 120,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
@@ -1471,6 +1481,17 @@ async def reconcile_work_gaps_after_enrich(
     valid_old_sub_map: dict[int, set[str]] = {
         int(k): {str(x) for x in (v or set())}
         for k, v in (valid_old_subresources_by_season or {}).items()
+    }
+    existing_sub_map: dict[int, set[str]] = {
+        int(k): {str(x) for x in (v or set())}
+        for k, v in (existing_subresource_fields_by_season or {}).items()
+    }
+    double_404_facts_list: list[dict[str, Any]] = list(douban_double_404_facts or [])
+    double_404_work_level_persisted = any(
+        int(item.get("season_number", -1)) == -1 for item in double_404_facts_list if isinstance(item, dict)
+    )
+    unbroadcast_tmdb_map: dict[int, datetime] = {
+        int(k): v for k, v in (tmdb_unbroadcast_seasons or {}).items() if isinstance(v, datetime)
     }
     no_match_reused_set = {str(s) for s in (no_match_cache_reused_sources or set())}
     prot_deferred_srcs = dict(protection_deferred_sources or {})
@@ -1637,7 +1658,7 @@ async def reconcile_work_gaps_after_enrich(
         )
         if opened:
             opened_cnt += 1
-        if not is_prot_err:
+        if not is_prot_err and not (src == "douban" and double_404_work_level_persisted):
             await upsert_verification_fact(
                 session,
                 work_id=work.id,
@@ -1651,6 +1672,58 @@ async def reconcile_work_gaps_after_enrich(
                 detail=err_str,
                 now=ts,
             )
+
+    # v1.2.16 P1-2：持久化豆瓣双 404 阶梯退避（24h -> 72h -> 7d），重启后免重放且绝不自动解绑原绑定
+    for d404 in double_404_facts_list:
+        if not isinstance(d404, dict):
+            continue
+        d_sn = int(d404.get("season_number", -1))
+        d_did = str(d404.get("douban_id") or "").strip()
+        d_until = d404.get("until")
+        d_hits = max(1, int(d404.get("hits", 1)))
+        if not d_did or not isinstance(d_until, datetime):
+            continue
+        await upsert_verification_fact(
+            session,
+            work_id=work.id,
+            source="douban",
+            resource_kind="work_meta" if d_sn == -1 else "season",
+            season_number=d_sn,
+            outcome="double_404_backoff",
+            bound_external_id=d_did,
+            content_sig=title_year_sig,
+            valid_until=d_until,
+            next_allowed_at=d_until,
+            detail=f"double_404_hits={d_hits}",
+            now=ts,
+        )
+
+    # v1.2.16 P1-2：TMDB 未播空季不作为 season_fetch_failed 故障，清理遗留故障缺口并写入待播预约事实
+    for unb_sn, unb_next_dt in sorted(unbroadcast_tmdb_map.items()):
+        if await resolve_work_gap(
+            session,
+            work_id=work.id,
+            source="tmdb",
+            resource_kind="season",
+            season_number=unb_sn,
+            resolve_reason="unbroadcast_season_pending",
+            now=ts,
+        ):
+            resolved_cnt += 1
+        await upsert_verification_fact(
+            session,
+            work_id=work.id,
+            source="tmdb",
+            resource_kind="season",
+            season_number=unb_sn,
+            outcome="unbroadcast_season_pending",
+            bound_external_id=f"{work.tmdb_id}:S{unb_sn}",
+            content_sig=title_year_sig,
+            valid_until=unb_next_dt,
+            next_allowed_at=unb_next_dt,
+            detail="tmdb_unbroadcast_empty_season",
+            now=ts,
+        )
 
     for src, snums in failed_seasons.items():
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
@@ -1808,6 +1881,13 @@ async def reconcile_work_gaps_after_enrich(
             ex_sub_gap = existing_gap_by_key.get(("douban", "subresources", sub_sn))
             had_open_sub_gap = ex_sub_gap is not None and ex_sub_gap.status == GAP_STATUS_OPEN
             valid_old_fields = valid_old_sub_map.get(int(sub_sn), set())
+            existing_sub_fields = existing_sub_map.get(int(sub_sn), set())
+            is_ready_airing_routine = (
+                trigger_type == "patrol_airing"
+                and not prior_needs_recheck
+                and before_sync_status == "ready"
+                and not had_open_sub_gap
+            )
             filtered_sub_fields: list[str] = []
             for sf in sub_fields:
                 fld_k = str(sf).split(":", 1)[0].strip()
@@ -1823,8 +1903,14 @@ async def reconcile_work_gaps_after_enrich(
                         ":429",
                     )
                 )
-                # v1.2.13 T1：同一绑定已有未过期的有效旧子资源且此前无开放子资源缺口时，单次保护或预算暂缓不开新缺口，仅记录下次复验时间
-                if is_prot_or_budget_tag and (fld_k in valid_old_fields) and not had_open_sub_gap:
+                # v1.2.13 T1 + v1.2.16 P0-2：
+                # - 同一绑定已有未过期的有效旧子资源且此前无开放缺口时，保护/预算暂缓不开新缺口；
+                # - 已完成在播作品例行追更（patrol_airing）若同绑定快照已存该非空子资源，遇保护/预算暂缓同样保 ready 不打回重开，下轮健康期再自然刷新。
+                if (
+                    is_prot_or_budget_tag
+                    and not had_open_sub_gap
+                    and ((fld_k in valid_old_fields) or (is_ready_airing_routine and fld_k in existing_sub_fields))
+                ):
                     preserved_subresource_fields.append(f"S{sub_sn}:{sf}" if sub_sn >= 1 else sf)
                 else:
                     filtered_sub_fields.append(sf)
@@ -2251,6 +2337,9 @@ def compute_effective_next_check_at(
     bound_work_sources: set[str] | None = None,
     bound_season_sources: set[tuple[int, str]] | None = None,
     evaluated_gap_keys: set[tuple[str, str, int]] | None = None,
+    preserve_unevaluated_due: bool = True,
+    op_cooling_map: dict[tuple[str, str], bool] | None = None,
+    search_ramp_throttled: bool = False,
 ) -> datetime:
     """
     分开排期（v1.2.14 P0-4 共用 plan_work_gap_schedule）：
@@ -2289,6 +2378,8 @@ def compute_effective_next_check_at(
         bound_work_sources=bound_work_sources or set(),
         bound_season_sources=bound_season_sources or set(),
         cooling_sources=cooling_now,
+        op_cooling_map=op_cooling_map,
+        search_ramp_throttled=search_ramp_throttled,
         current_title_year_sig=w_ty_sig,
         now=ref_now,
         post_ingest_recheck_hours=recheck_h,
@@ -2296,6 +2387,7 @@ def compute_effective_next_check_at(
         recheck_stagger_max_minutes=max_stagger_min,
         protection_defer_max_minutes=prot_max_min,
         evaluated_gap_keys=evaluated_gap_keys,
+        preserve_unevaluated_due=preserve_unevaluated_due,
     )
     earliest_gap_dt = plan["earliest_next_at"] or base_next
     if is_airing_or_returning:

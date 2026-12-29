@@ -166,7 +166,10 @@ class _CircuitState:
     opened_at_baseline: float | None = None
     opened_until_epoch: float = 0.0
     opened_until_mono: float = 0.0
+    last_open_deadline_epoch: float = 0.0
+    last_recovered_at_epoch: float = 0.0
     operation_cooldowns: dict[str, float] = field(default_factory=dict)
+    op_429_ramp_until_epoch: dict[str, float] = field(default_factory=dict)
     last_error: str = ""
     # 全生命周期分离计数
     queued_count: int = 0
@@ -324,23 +327,43 @@ class SourceRateAndCircuitManager:
             return False, 0.0
         return True, rem
 
-    def get_recovery_ramp_rate_multiplier(self, source: str = "douban", *, now_epoch: float | None = None) -> float:
+    def get_recovery_ramp_rate_multiplier(
+        self,
+        source: str = "douban",
+        *,
+        operation: str = "",
+        now_epoch: float | None = None,
+    ) -> float:
         """
-        v1.2.13 T4/H8：403/418 恢复后整源阶梯爬坡倍率（只收紧不放宽）：
-        - 前半窗口（默认前 5 分钟）最多使用允许速率的 25%；
-        - 后半窗口（默认 5~10 分钟）最多使用允许速率的 50%；
-        - 连续健康满窗口后恢复 100% 配置速率。
+        v1.2.13 T4/H8 + v1.2.16 P1-1：保护/429 恢复后阶梯爬坡倍率（只收紧不放宽）：
+        - 403/418 整源恢复后：前半窗口 25%，后半窗口 50%，满窗口恢复 100%；
+        - NeoDB 429 操作冷却结束后 180 秒内施加 0.5x 平滑恢复爬坡，消除冷却解除瞬间二次撞限。
         """
-        ramp_active, rem = self.is_search_ramp_up_active(source, now_epoch=now_epoch)
-        if not ramp_active:
-            return 1.0
-        dur, _ = self._search_ramp_configs.get(source, (0, 120))
-        if dur <= 0:
-            return 1.0
-        elapsed = max(0.0, float(dur) - float(rem))
-        if elapsed < (float(dur) * 0.5):
-            return 0.25
-        return 0.50
+        ref_ep = time.time() if now_epoch is None else float(now_epoch)
+        mult = 1.0
+        ramp_active, rem = self.is_search_ramp_up_active(source, now_epoch=ref_ep)
+        if ramp_active:
+            dur, _ = self._search_ramp_configs.get(source, (0, 120))
+            if dur > 0:
+                elapsed = max(0.0, float(dur) - float(rem))
+                mult = 0.25 if elapsed < (float(dur) * 0.5) else 0.50
+
+        circuit = self._circuits.get(source)
+        if circuit is not None and circuit.op_429_ramp_until_epoch:
+            op_k = (operation or "").strip()
+            if op_k:
+                ramp_u = float(circuit.op_429_ramp_until_epoch.get(op_k, 0.0))
+                if ramp_u > ref_ep:
+                    mult = min(mult, 0.50)
+                elif ramp_u > 0.0:
+                    circuit.op_429_ramp_until_epoch.pop(op_k, None)
+            elif source == "neodb":
+                expired_ops = [k for k, v in circuit.op_429_ramp_until_epoch.items() if v <= ref_ep]
+                for ek in expired_ops:
+                    circuit.op_429_ramp_until_epoch.pop(ek, None)
+                if circuit.op_429_ramp_until_epoch:
+                    mult = min(mult, 0.50)
+        return mult
 
     def is_search_ramp_throttled(self, source: str = "douban", *, now_epoch: float | None = None) -> tuple[bool, float]:
         """无副作用检查当前是否处于恢复爬坡期的搜索间隔退避窗口内（供调度器与 Worker 派发/唤醒前共用）"""
@@ -369,6 +392,124 @@ class SourceRateAndCircuitManager:
             self._track_shared_task(task)
         except RuntimeError:
             pass
+
+    def _schedule_shared_recovery_publish(
+        self,
+        source: str,
+        recovered_at_epoch: float,
+        *,
+        reset_gen: int = 0,
+        generation: int = 0,
+    ) -> None:
+        """v1.2.16 P0-1：半开探测实现有效业务恢复闭合时，向 Redis 原子广播恢复时刻与代次供非发包角色同步回 closed"""
+        if recovered_at_epoch <= 0 or not (get_settings().redis_url or "").strip():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(
+                self._publish_shared_recovery(
+                    source,
+                    recovered_at_epoch,
+                    reset_gen=reset_gen,
+                    generation=generation,
+                )
+            )
+            self._track_shared_task(task)
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _parse_shared_recovery_value(raw_val: Any) -> tuple[float, int, int]:
+        sval = raw_val.decode("utf-8", errors="ignore") if isinstance(raw_val, (bytes, bytearray)) else str(raw_val or "")
+        parts = sval.split("|")
+        if not parts:
+            return 0.0, 0, 0
+        try:
+            rec_ep = float(parts[0])
+        except ValueError:
+            return 0.0, 0, 0
+        rgen = 0
+        gen = 0
+        if len(parts) > 1:
+            try:
+                rgen = int(parts[1])
+            except ValueError:
+                rgen = 0
+        if len(parts) > 2:
+            try:
+                gen = int(parts[2])
+            except ValueError:
+                gen = 0
+        return rec_ep, rgen, gen
+
+    async def _publish_shared_recovery(
+        self,
+        source: str,
+        recovered_at_epoch: float,
+        *,
+        reset_gen: int = 0,
+        generation: int = 0,
+    ) -> bool:
+        client = cache._get_redis_client()
+        if client is None:
+            self._shared_publish_fail_count += 1
+            self._coordination_degraded = True
+            return False
+        key = f"mediadb:recovered:src:{source}"
+        payload = f"{recovered_at_epoch:.3f}|{int(reset_gen)}|{int(generation)}"
+        ttl = 86400
+        lua_max_rec = (
+            "local cur = redis.call('GET', KEYS[1]) "
+            "if cur then "
+            "  local sep1 = string.find(cur, '|', 1, true) "
+            "  local old_t = tonumber(sep1 and string.sub(cur, 1, sep1 - 1) or cur) or 0 "
+            "  local old_g = 0 "
+            "  if sep1 then "
+            "    local sep2 = string.find(cur, '|', sep1 + 1, true) "
+            "    old_g = tonumber(sep2 and string.sub(cur, sep1 + 1, sep2 - 1) or string.sub(cur, sep1 + 1)) or 0 "
+            "  end "
+            "  local new_t = tonumber(ARGV[1]) or 0 "
+            "  local new_g = tonumber(ARGV[2]) or 0 "
+            "  if new_g < old_g or (new_g == old_g and new_t <= old_t) then return 0 end "
+            "end "
+            "redis.call('SET', KEYS[1], ARGV[3], 'EX', tonumber(ARGV[4])) "
+            "return 1"
+        )
+        for attempt in range(3):
+            try:
+                written = False
+                if hasattr(client, "eval"):
+                    try:
+                        await client.eval(
+                            lua_max_rec,
+                            1,
+                            key,
+                            f"{recovered_at_epoch:.3f}",
+                            str(int(reset_gen)),
+                            payload,
+                            str(ttl),
+                        )
+                        written = True
+                    except TypeError:
+                        written = False
+                if not written:
+                    raw_cur = await client.get(key)
+                    if raw_cur is not None:
+                        old_t, old_g, _ = self._parse_shared_recovery_value(raw_cur)
+                        if int(reset_gen) < old_g or (int(reset_gen) == old_g and recovered_at_epoch <= old_t):
+                            self._shared_publish_ok_count += 1
+                            self._coordination_degraded = False
+                            return True
+                    await client.set(key, payload, ex=ttl)
+                self._shared_publish_ok_count += 1
+                self._coordination_degraded = False
+                return True
+            except Exception:
+                if attempt < 2:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+        self._shared_publish_fail_count += 1
+        self._coordination_degraded = True
+        return False
 
     def _track_shared_task(self, task: asyncio.Task[Any]) -> None:
         self._pending_shared_tasks.add(task)
@@ -1210,6 +1351,7 @@ class SourceRateAndCircuitManager:
                 if hasattr(client, "delete"):
                     await client.delete(f"mediadb:cooldown:src:{source}")
                     await client.delete(f"mediadb:ramp:{source}")
+                    await client.delete(f"mediadb:recovered:src:{source}")
                 self._shared_publish_ok_count += 1
                 self._coordination_degraded = False
                 return True
@@ -1259,20 +1401,55 @@ class SourceRateAndCircuitManager:
                         circuit.generation += 1
 
             raw_src = await client.get(f"mediadb:cooldown:src:{source}")
+            active_remote_cooldown = False
             if raw_src:
                 rem_until, rem_reason, rem_rgen = self._parse_shared_deadline_value(raw_src)
+                if rem_rgen >= circuit.manual_reset_generation and rem_until > 0:
+                    circuit.last_open_deadline_epoch = max(circuit.last_open_deadline_epoch, rem_until)
                 cur_eff_until = max(
                     circuit.opened_until_epoch,
                     (now_epoch + max(0.0, circuit.opened_until_mono - now_m)) if circuit.opened_until_mono > 0 else 0.0,
                 )
-                if rem_rgen >= circuit.manual_reset_generation and rem_until > now_epoch and rem_until > cur_eff_until:
-                    rem_sec = rem_until - now_epoch
-                    circuit.opened_until_epoch = rem_until
-                    # 精确继承剩余时长，绝不将 opened_at 设为 now_m 导致重算整个 cooldown_seconds 周期
-                    circuit.opened_until_mono = now_m + rem_sec
-                    circuit.status = "open"
-                    if rem_reason:
-                        circuit.last_error = rem_reason[:300]
+                if rem_rgen >= circuit.manual_reset_generation and rem_until > now_epoch:
+                    active_remote_cooldown = True
+                    if rem_until > cur_eff_until:
+                        rem_sec = rem_until - now_epoch
+                        circuit.opened_until_epoch = rem_until
+                        # 精确继承剩余时长，绝不将 opened_at 设为 now_m 导致重算整个 cooldown_seconds 周期
+                        circuit.opened_until_mono = now_m + rem_sec
+                        circuit.status = "open"
+                        if rem_reason:
+                            circuit.last_error = rem_reason[:300]
+            # v1.2.16 P0-1：无活跃远端冷却时检查有效业务恢复闭合信号，防止不发包角色永久滞留 half_open
+            if not active_remote_cooldown:
+                raw_rec = await client.get(f"mediadb:recovered:src:{source}")
+                if raw_rec:
+                    rec_at, rec_rgen, _rec_gen = self._parse_shared_recovery_value(raw_rec)
+                    deadline_ref = max(circuit.opened_until_epoch, circuit.last_open_deadline_epoch)
+                    local_open_expired = (
+                        circuit.status == "open"
+                        and self._effective_open_remaining_seconds(source, circuit, now_m=now_m, now_epoch=now_epoch) <= 0
+                    )
+                    if (
+                        rec_at > 0
+                        and rec_rgen >= circuit.manual_reset_generation
+                        and rec_at > circuit.last_recovered_at_epoch
+                        and rec_at >= (deadline_ref - 1.0)
+                        and not circuit.half_open_probe_in_flight
+                        and (circuit.status == "half_open" or local_open_expired)
+                    ):
+                        circuit.status = "closed"
+                        circuit.consecutive_failures = 0
+                        circuit.opened_at = None
+                        circuit.opened_at_baseline = None
+                        circuit.opened_until_epoch = 0.0
+                        circuit.opened_until_mono = 0.0
+                        circuit.half_open_probe_in_flight = False
+                        circuit.half_open_probe_started_at = None
+                        circuit.half_open_probe_token = ""
+                        circuit.last_error = ""
+                        circuit.last_recovered_at_epoch = rec_at
+                        circuit.generation += 1
             if operation:
                 raw_op = await client.get(f"mediadb:cooldown:op:{source}:{operation}")
                 if raw_op:
@@ -1361,6 +1538,8 @@ class SourceRateAndCircuitManager:
         if circuit.status == "open":
             rem_sec = self._effective_open_remaining_seconds(source, circuit, now_m=now_m, now_epoch=now_epoch)
             if rem_sec <= 0:
+                if circuit.opened_until_epoch > 0:
+                    circuit.last_open_deadline_epoch = max(circuit.last_open_deadline_epoch, circuit.opened_until_epoch)
                 circuit.status = "half_open"
                 circuit.opened_until_epoch = 0.0
                 circuit.opened_until_mono = 0.0
@@ -1513,9 +1692,10 @@ class SourceRateAndCircuitManager:
         jitter_sec = random.uniform(0.0, policy.jitter_max_sec) if policy.jitter_max_sec > 0 else 0.0
         t_wait_start = time.perf_counter()
         wait_sec = 0.0
-        ramp_mult = self.get_recovery_ramp_rate_multiplier(source)
+        ramp_mult = self.get_recovery_ramp_rate_multiplier(source, operation=operation)
         eff_rate = max(0.01, float(policy.rate_per_sec) * ramp_mult)
-        eff_burst = min(float(policy.burst), 1.0) if ramp_mult < 1.0 else float(policy.burst)
+        # v1.2.16 P1-1：NeoDB 限制单令牌匀速发放（eff_burst <= 1.0），彻底消除并发突发打穿 429
+        eff_burst = min(float(policy.burst), 1.0) if (ramp_mult < 1.0 or source == "neodb") else float(policy.burst)
         op_min_itv = self.get_operation_min_interval(source, operation) if operation else 0.0
 
         async with bucket.get_lock():
@@ -1865,6 +2045,14 @@ class SourceRateAndCircuitManager:
                 self._schedule_shared_ramp_publish(source, now_rec_ep)
             if eff_business_ok:
                 circuit.last_error = ""
+                now_rec_close_ep = time.time()
+                circuit.last_recovered_at_epoch = max(circuit.last_recovered_at_epoch, now_rec_close_ep)
+                self._schedule_shared_recovery_publish(
+                    source,
+                    now_rec_close_ep,
+                    reset_gen=circuit.manual_reset_generation,
+                    generation=circuit.generation,
+                )
             if rel_tok:
                 self._schedule_release_shared_probe(source, rel_tok)
             logger.warning(
@@ -1884,6 +2072,14 @@ class SourceRateAndCircuitManager:
             circuit.business_recoveries += 1
             circuit.pending_business_recovery_op = ""
             circuit.last_blocked_operation = ""
+            now_rec_biz_ep = time.time()
+            circuit.last_recovered_at_epoch = max(circuit.last_recovered_at_epoch, now_rec_biz_ep)
+            self._schedule_shared_recovery_publish(
+                source,
+                now_rec_biz_ep,
+                reset_gen=circuit.manual_reset_generation,
+                generation=circuit.generation,
+            )
 
         circuit.consecutive_failures = 0
         if eff_business_ok:
@@ -2007,6 +2203,17 @@ class SourceRateAndCircuitManager:
 
         if eff_op_retry_after is not None and operation:
             self.record_operation_cooldown(source, operation, eff_op_retry_after, reason=safe_err, also_protect_source=False)
+            if status_code == 429 and source == "neodb":
+                ra_u_ep = (
+                    eff_op_retry_after.replace(tzinfo=timezone.utc).timestamp()
+                    if eff_op_retry_after.tzinfo is None
+                    else eff_op_retry_after.astimezone(timezone.utc).timestamp()
+                )
+                # v1.2.16 P1-1：NeoDB 429 冷却结束后附加 180 秒 0.5x 平滑恢复爬坡，防止冷却解除瞬间再次撞限
+                circuit.op_429_ramp_until_epoch[operation] = max(
+                    float(circuit.op_429_ramp_until_epoch.get(operation, 0.0)),
+                    ra_u_ep + 180.0,
+                )
 
         # 确定性单条 400 参数/条目异常精细分类（2.3 节）：
         # - 单条已标识 target_key 的非风控 400：隔离该 (operation, target_key)，不累加整源连续失败、不触发整源 900s 熔断；
@@ -2135,6 +2342,7 @@ class SourceRateAndCircuitManager:
             effective_until = max(local_cooldown_until, explicit_until, existing_until)
             circuit.opened_until_epoch = effective_until
             circuit.opened_until_mono = now_m + max(0.0, effective_until - now_ep_trip)
+            circuit.last_open_deadline_epoch = max(circuit.last_open_deadline_epoch, effective_until)
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
@@ -2181,7 +2389,10 @@ class SourceRateAndCircuitManager:
         circuit.opened_at_baseline = None
         circuit.opened_until_epoch = 0.0
         circuit.opened_until_mono = 0.0
+        circuit.last_open_deadline_epoch = 0.0
+        circuit.last_recovered_at_epoch = now_ep
         circuit.operation_cooldowns.clear()
+        circuit.op_429_ramp_until_epoch.clear()
         circuit.isolated_item_keys.clear()
         circuit.op_400_distinct_targets.clear()
         circuit.optional_budget_events.clear()

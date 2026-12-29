@@ -1,4 +1,14 @@
 const TOKEN_KEY = 'mediadb_admin_jwt'
+export const AUTH_UNAUTHORIZED_EVENT = 'mediadb:unauthorized'
+
+export type ApiFetchOptions = RequestInit & {
+  priority?: 'high' | 'low' | 'auto'
+}
+
+function notifyUnauthorized(path: string): void {
+  if (typeof window === 'undefined' || path === '/api/admin/auth/login') return
+  window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT, { detail: { path } }))
+}
 
 export const CATEGORY_CONFIG: Record<string, { label: string; subs: string[] }> = {
   movie: {
@@ -24,7 +34,7 @@ export function setToken(token: string): void {
   else localStorage.removeItem(TOKEN_KEY)
 }
 
-export async function apiFetch<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+export async function apiFetch<T = any>(path: string, options: ApiFetchOptions = {}): Promise<T> {
   const headers = new Headers(options.headers || {})
   const token = getToken()
   if (token && !headers.has('Authorization')) {
@@ -34,9 +44,10 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
     headers.set('Content-Type', 'application/json')
   }
 
-  const resp = await fetch(path, { ...options, headers })
+  const resp = await fetch(path, { ...options, headers } as RequestInit)
   if (resp.status === 401) {
     setToken('')
+    notifyUnauthorized(path)
     throw new Error('UNAUTHORIZED')
   }
   const text = await resp.text()
@@ -61,6 +72,7 @@ export async function apiDownloadFile(path: string, fallbackFilename: string): P
   const resp = await fetch(path, { headers })
   if (resp.status === 401) {
     setToken('')
+    notifyUnauthorized(path)
     throw new Error('UNAUTHORIZED')
   }
   if (!resp.ok) {

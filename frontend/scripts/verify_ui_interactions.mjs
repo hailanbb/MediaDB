@@ -266,4 +266,18 @@ assert.ok(
   'v1.2.15 总览可见性轮询控制、派发前后口径分离、独立期初守恒与四源业务有效响应明细必须完整接线'
 )
 
+// 18. 验证 v1.2.16 P1-3 前端 401 静默轮询即停、全局退出登录事件广播与低优先级后台轮询
+assert.ok(
+  apiTs.includes('AUTH_UNAUTHORIZED_EVENT') &&
+    apiTs.includes('new CustomEvent(AUTH_UNAUTHORIZED_EVENT') &&
+    appVue.includes('AUTH_UNAUTHORIZED_EVENT') &&
+    appVue.includes('handleUnauthorizedEvent') &&
+    dashRawVue.includes('stopPolling') &&
+    dashRawVue.includes("e?.message === 'UNAUTHORIZED'") &&
+    dashRawVue.includes("priority: silent ? 'low' : 'auto'") &&
+    importVue.includes('stopJobsPolling') &&
+    importVue.includes("e?.message === 'UNAUTHORIZED'"),
+  'v1.2.16 前端必须实现 401 全局事件通知、静默轮询即刻停表退登与低优先级后台轮询'
+)
+
 console.log('UI_INTERACTION_REGRESSIONS_OK')

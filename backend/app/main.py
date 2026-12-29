@@ -149,6 +149,9 @@ app.include_router(v1_router)
 app.include_router(admin_router)
 
 
+_UNAUTH_EMPTY_401_AGG: dict[tuple[str, str], dict[str, Any]] = {}
+
+
 @app.middleware("http")
 async def weekly_audit_log_middleware(request: Request, call_next):
     """记录 HTTP 异常响应（>=400）与慢请求（>=1500ms）到按周脱敏日志，方便后续排障分析"""
@@ -166,8 +169,34 @@ async def weekly_audit_log_middleware(request: Request, call_next):
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     status_code = response.status_code
     is_routine_unauth_probe = status_code == 401 and path == "/api/admin/auth/me"
+    has_auth_credential = bool(
+        (request.headers.get("authorization") or "").strip()
+        or (request.headers.get("x-api-key") or "").strip()
+    )
     if status_code >= 500:
         logger.error("HTTP %d: %s %s (%.1fms)", status_code, request.method, safe_target, elapsed_ms)
+    elif status_code == 401 and not is_routine_unauth_probe and not has_auth_credential:
+        # v1.2.16 P1-3：无 Authorization/X-API-Key 头的空凭据 401 按路径 60s 窗口聚合记 INFO，防过期前端轮询刷屏 WARNING；
+        # 携带无效/伪造凭据的 401 仍逐条保留 WARNING 安全审计。
+        now_m = time.monotonic()
+        agg_k = (request.method, path)
+        bucket = _UNAUTH_EMPTY_401_AGG.get(agg_k)
+        if bucket is None or (now_m - float(bucket["window_start"])) >= 60.0:
+            if bucket is not None and int(bucket["count"]) > 1:
+                logger.info(
+                    "HTTP 401 (no_credentials, 60s_agg=%d): %s %s (%.1fms)",
+                    int(bucket["count"]),
+                    request.method,
+                    safe_target,
+                    elapsed_ms,
+                )
+            else:
+                logger.info("HTTP 401 (no_credentials): %s %s (%.1fms)", request.method, safe_target, elapsed_ms)
+            _UNAUTH_EMPTY_401_AGG[agg_k] = {"window_start": now_m, "count": 1}
+            if len(_UNAUTH_EMPTY_401_AGG) > 256:
+                _UNAUTH_EMPTY_401_AGG.pop(next(iter(_UNAUTH_EMPTY_401_AGG)))
+        else:
+            bucket["count"] = int(bucket["count"]) + 1
     elif status_code >= 400 and not is_routine_unauth_probe:
         logger.warning("HTTP %d: %s %s (%.1fms)", status_code, request.method, safe_target, elapsed_ms)
     elif elapsed_ms >= 1500.0 and not path.startswith("/posters/"):

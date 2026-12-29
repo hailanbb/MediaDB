@@ -507,9 +507,15 @@ class DoubanClient(BaseSourceClient):
             # 若 Frodo 已双 404 且近期 Web 回退持续 0% 命中（连续 >=5 次 404），非强刷时暂缓无效 Web 回退
             if frodo_404_kinds >= len(kinds_order) and not force_refresh and not force_optional and time.time() < _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL:
                 _DOUBAN_REDUCTION_STATS["web_fallback_throttled_404"] += 1
-                if last_err is not None and isinstance(last_err, SourceFetchError):
-                    raise last_err
-                raise SourceFetchError("douban", f"豆瓣条目 {expected_did} 双 404 且 Web 回退命中率保护中", status_code=404, operation="douban_web_subject", retryable=False, error_kind="not_found", request_sent=False)
+                raise SourceFetchError(
+                    "douban",
+                    f"豆瓣条目 {expected_did} 双 404 且 Web 回退命中率保护中",
+                    status_code=404,
+                    operation="douban_web_subject",
+                    retryable=False,
+                    error_kind="double_404_confirmed",
+                    request_sent=True,
+                )
             try:
                 _, final_web_url, html = await self.request_text(
                     f"https://movie.douban.com/subject/{expected_did}/",
@@ -523,6 +529,16 @@ class DoubanClient(BaseSourceClient):
                     recent_5 = list(_DOUBAN_WEB_FALLBACK_RESULTS)[-5:]
                     if len(recent_5) >= 5 and not any(ok for _, ok in recent_5):
                         _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL = time.time() + 1800.0
+                    if frodo_404_kinds >= len(kinds_order):
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣条目 {expected_did} Frodo 双类型及 Web 回退均返回 404",
+                            status_code=404,
+                            operation="douban_web_subject",
+                            retryable=False,
+                            error_kind="double_404_confirmed",
+                            request_sent=bool(wexc.request_sent),
+                        ) from wexc
                 raise
             html_str = str(html or "")
             low_html = html_str.lower()
@@ -647,6 +663,16 @@ class DoubanClient(BaseSourceClient):
                 "normalized": norm,
             }
 
+        if frodo_404_kinds >= len(kinds_order):
+            raise SourceFetchError(
+                "douban",
+                f"豆瓣条目 {expected_did} Frodo 双类型均返回 404",
+                status_code=404,
+                operation="douban_subject",
+                retryable=False,
+                error_kind="double_404_confirmed",
+                request_sent=True,
+            )
         if last_err is not None and isinstance(last_err, SourceFetchError):
             raise last_err
         raise SourceFetchError("douban", f"豆瓣条目 {expected_did} 获取失败: {last_err}", operation="douban_subject")

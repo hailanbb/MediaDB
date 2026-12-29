@@ -532,6 +532,23 @@ def _compute_valid_unexpired_douban_subresources(
     return valid_fields
 
 
+def _extract_present_douban_subresources(existing_raw: dict[str, Any]) -> set[str]:
+    """提取同绑定豆瓣快照中已实际抓取并落盘的非空子资源字段（用于已完成在播剧遇保护/预算暂缓时保 ready，不续期）"""
+    if not isinstance(existing_raw, dict) or not existing_raw:
+        return set()
+    present: set[str] = set()
+    celeb_obj = existing_raw.get("_celebrities_detail")
+    if isinstance(celeb_obj, dict) and (celeb_obj.get("actors") or celeb_obj.get("directors") or celeb_obj.get("writers")):
+        present.add("celebrities")
+    desc_obj = existing_raw.get("_desc_map")
+    if isinstance(desc_obj, dict) and desc_obj:
+        present.add("desc_html")
+    rating_obj = existing_raw.get("_rating_detail")
+    if isinstance(rating_obj, dict) and isinstance(rating_obj.get("stats"), list) and len(rating_obj["stats"]) == 5:
+        present.add("rating")
+    return present
+
+
 def _is_douban_subject_valid_unexpired(
     *,
     existing_raw: dict[str, Any],
@@ -747,6 +764,8 @@ async def enrich_work_full(
                 "bound_external_id": str(f.bound_external_id or ""),
                 "content_sig": str(f.content_sig or ""),
                 "valid_until": f.valid_until,
+                "next_allowed_at": f.next_allowed_at,
+                "detail": str(f.detail or ""),
             }
             for f in verif_fact_rows
         ]
@@ -1031,7 +1050,23 @@ async def enrich_work_full(
         and not open_gaps_ctx
     ):
         for _aux in ("douban", "neodb", "bangumi"):
-            if _aux in allowed and _aux in cooling_now:
+            if _aux not in allowed:
+                continue
+            aux_op_cooled = False
+            if _aux == "neodb":
+                aux_op_cooled = bool(
+                    op_cooling_now.get(("neodb", "neodb_fetch_uuid"))
+                    or (not ext_map_work.get("neodb") and op_cooling_now.get(("neodb", "neodb_fetch_external")))
+                )
+            elif _aux == "douban":
+                has_db_bind = bool(ext_map_work.get("douban") or ext_map_season.get((1, "douban")))
+                aux_op_cooled = bool(
+                    (not has_db_bind and (search_ramp_throttled_now or op_cooling_now.get(("douban", "douban_search"))))
+                    or (has_db_bind and op_cooling_now.get(("douban", "douban_subject")))
+                )
+            elif _aux == "bangumi":
+                aux_op_cooled = bool(op_cooling_now.get(("bangumi", "bangumi_subject")))
+            if _aux in cooling_now or aux_op_cooled:
                 allowed.discard(_aux)
                 if _aux not in cooling_aux_skipped:
                     cooling_aux_skipped.append(_aux)
@@ -1064,6 +1099,10 @@ async def enrich_work_full(
     protection_deferred_sources: dict[str, dict[str, Any]] = {}
     protection_deferred_seasons: dict[str, dict[int, dict[str, Any]]] = {}
     valid_old_subresources_by_season: dict[int, set[str]] = {}
+    existing_subresource_fields_by_season: dict[int, set[str]] = {}
+    douban_double_404_facts: list[dict[str, Any]] = []
+    tmdb_unbroadcast_seasons: dict[int, datetime] = {}
+    tmdb_new_seasons_detected = False
     no_match_cache_reused_sources: set[str] = set()
     mapping_backoff_skipped_sources: set[str] = set()
     work_title_year_sig = hashlib.sha256(
@@ -1071,6 +1110,9 @@ async def enrich_work_full(
     ).hexdigest()[:24]
 
     existing_valid_sources: set[str] = set()
+    is_already_ready_work = bool(
+        not is_first_ingest and not work_ctx["needs_recheck"] and work_ctx["sync_status"] == "ready"
+    )
     for _vsrc in ("douban", "neodb", "bangumi"):
         has_v_bind = bool(ext_map_work.get(_vsrc)) or any(bs_src == _vsrc for _, bs_src in ext_map_season)
         has_v_snap = bool(existing_snaps_ctx.get((_vsrc, -1))) or bool(existing_snaps_ctx.get((_vsrc, 1)))
@@ -1078,7 +1120,18 @@ async def enrich_work_full(
             g["source"] == _vsrc and g["resource_kind"] in ("work_meta", "mapping", "legacy_unclassified")
             for g in open_gaps_ctx
         )
-        if has_v_bind and has_v_snap and not has_v_open:
+        has_v_no_match = any(
+            vf["source"] == _vsrc
+            and vf["resource_kind"] == "work_meta"
+            and vf["season_number"] == -1
+            and vf["outcome"] == "no_match_confirmed"
+            and not vf["bound_external_id"]
+            for vf in verif_facts_ctx
+        )
+        if not has_v_open and (
+            (has_v_bind and has_v_snap)
+            or (is_already_ready_work and (_vsrc in reusable_verified_sources or has_v_no_match))
+        ):
             existing_valid_sources.add(_vsrc)
 
     def _should_skip_mapping_backoff(src_name: str) -> bool:
@@ -1135,6 +1188,43 @@ async def enrich_work_full(
             if v_dt_u > now_utc:
                 return True
         return False
+
+    def _find_persisted_douban_double_404(
+        target_douban_id: str,
+        season_num: int,
+        live_ty_sig: str,
+    ) -> tuple[datetime | None, int]:
+        """v1.2.16 P1-2：从数据库 WorkVerificationFact 检索可失效豆瓣双 404 阶梯退避（换绑/改片名年份/强刷立即失效）"""
+        t_did = str(target_douban_id or "").strip()
+        if not t_did:
+            return None, 0
+        want_rk = "work_meta" if int(season_num) == -1 else "season"
+        prev_hits = 0
+        active_until: datetime | None = None
+        for vf in verif_facts_ctx:
+            if (
+                vf["source"] != "douban"
+                or vf["resource_kind"] != want_rk
+                or int(vf["season_number"]) != int(season_num)
+                or vf["outcome"] != "double_404_backoff"
+            ):
+                continue
+            if str(vf.get("bound_external_id") or "").strip() != t_did:
+                continue
+            if vf.get("content_sig") and live_ty_sig and vf["content_sig"] != live_ty_sig:
+                continue
+            m_hits = re.search(r"double_404_hits=(\d+)", str(vf.get("detail") or ""))
+            if m_hits:
+                prev_hits = max(prev_hits, int(m_hits.group(1)))
+            else:
+                prev_hits = max(prev_hits, 1)
+            na_dt = vf.get("next_allowed_at") or vf.get("valid_until")
+            if na_dt is not None:
+                na_u = na_dt.replace(tzinfo=timezone.utc) if na_dt.tzinfo is None else na_dt.astimezone(timezone.utc)
+                if na_u > now_utc and not is_first_ingest and not is_explicit_manual_call:
+                    if active_until is None or na_u > active_until:
+                        active_until = na_u
+        return active_until, prev_hits
 
     def _is_subresource_gap_aged(src_name: str, snums: tuple[int, ...], min_hours: float = 6.0) -> bool:
         """v1.2.13 T4 + v1.2.14 P0-4：优先按子资源缺口本轮打开时间 opened_at（重开即重置）判断可选超龄保底"""
@@ -1523,6 +1613,25 @@ async def enrich_work_full(
                             "last_complete_sync_at": now_iso,
                             "tmdb_overview_sig": ov_sig,
                         }
+                    elif s_comp_reason == "tmdb_unbroadcast_empty_season":
+                        # v1.2.16 P1-2：未来未播空季按首播日或 24h 待播预约，绝不归入 failed_seasons / season_fetch_failed 故障
+                        unb_next_dt = now_utc + timedelta(hours=24)
+                        raw_air_s = str(ov_s_cur.get("season_air_date") or "").strip()[:10]
+                        if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_air_s):
+                            try:
+                                air_dt = datetime.fromisoformat(f"{raw_air_s}T00:00:00+08:00").astimezone(timezone.utc)
+                                if air_dt > now_utc:
+                                    unb_next_dt = min(air_dt, now_utc + timedelta(days=7))
+                            except ValueError:
+                                pass
+                        tmdb_unbroadcast_seasons[snum] = unb_next_dt
+                        season_completeness[snum] = {
+                            "complete": False,
+                            "failed_sources": [],
+                            "unbroadcast_pending": True,
+                            "last_complete_sync_at": None,
+                            "tmdb_overview_sig": ov_sig,
+                        }
                     else:
                         if snum > 0 or not has_eps:
                             failed_seasons.setdefault("tmdb", []).append(snum)
@@ -1557,6 +1666,15 @@ async def enrich_work_full(
                 tmdb_norm["episode_groups_detailed"] = detailed_groups
 
             pending_snapshots.append(("tmdb", tmdb_norm, raw, -1, str(tmdb_id)))
+            if media_type == "tv":
+                ov_pos_sns = {
+                    int(ts_i.get("season_number"))
+                    for ts_i in (tmdb_norm.get("seasons") or [])
+                    if isinstance(ts_i, dict) and int(ts_i.get("season_number") or 0) > 0
+                }
+                existing_pos_sns = {sn for sn in existing_seasons_ctx.keys() if sn > 0}
+                if ov_pos_sns - existing_pos_sns:
+                    tmdb_new_seasons_detected = True
             if tmdb_norm.get("title"):
                 work_stub.title = str(tmdb_norm["title"])
             if tmdb_norm.get("original_title"):
@@ -1596,38 +1714,76 @@ async def enrich_work_full(
         for k in [k for k in ext_map_season if k[1] == "bangumi"]:
             ext_map_season.pop(k, None)
 
-    # ---------------- 阶段 B2：NeoDB 跨站路由枢纽（202/429/单季隔离保护） ----------------
+    # ---------------- 阶段 B2：NeoDB 跨站路由枢纽（202/429/单季隔离保护 + 24h 周期快照复用） ----------------
     neodb_norm: dict[str, Any] | None = None
     if "neodb" in allowed and is_source_enabled(sources_cfg, "neodb"):
         neodb = NeoDBClient(sources_cfg)
         try:
             tmdb_url = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
             raw_neo: dict[str, Any] | None = None
-            if ext_map_work.get("neodb"):
-                raw_neo = await neodb.fetch_by_uuid(ext_map_work["neodb"], media_type=media_type)
-            if raw_neo is None:
-                raw_neo = await neodb.fetch_by_external_url(tmdb_url)
+            neodb_reused_valid = False
+            bound_neo_uuid = str(ext_map_work.get("neodb") or "").strip()
+            neodb_reuse_hours = max(1, min(168, int(sched_cfg.get("neodb_uuid_reuse_hours", 24))))
+            has_open_neo_gap = any(g["source"] == "neodb" for g in open_gaps_ctx)
+            if (
+                bound_neo_uuid
+                and not is_first_ingest
+                and not force_all_seasons
+                and not is_explicit_manual_call
+                and not tmdb_new_seasons_detected
+                and not has_open_neo_gap
+                and bool(sched_cfg.get("neodb_uuid_reuse_enabled", True))
+            ):
+                ex_neo_snap = existing_snaps_ctx.get(("neodb", -1)) or {}
+                ex_neo_raw = ex_neo_snap.get("raw_payload") if isinstance(ex_neo_snap.get("raw_payload"), dict) else {}
+                if (
+                    ex_neo_raw
+                    and str(ex_neo_snap.get("external_id") or "").strip() == bound_neo_uuid
+                    and ex_neo_raw.get("_neodb_status") != "accepted_pending"
+                ):
+                    if "_neodb_last_success_at" in ex_neo_raw:
+                        neo_ok_dt = _parse_valid_aware_past_dt(ex_neo_raw.get("_neodb_last_success_at"), now_utc=now_utc)
+                    elif not ex_neo_raw.get("_neodb_reused_only"):
+                        neo_ok_dt = _parse_valid_aware_past_dt(ex_neo_snap.get("fetched_at"), now_utc=now_utc)
+                    else:
+                        neo_ok_dt = None
+                    if neo_ok_dt is not None and (now_utc - neo_ok_dt) < timedelta(hours=neodb_reuse_hours):
+                        from app.sources.neodb import bump_neodb_reduction_counter
 
-            if isinstance(raw_neo, dict) and raw_neo.get("_neodb_status") == "accepted_pending":
-                # HTTP 202 处理中：严禁降级为片名模糊搜索，延后核验并保留已有可信绑定与快照
-                neodb_accepted_pending = True
-                raw_neo = None
-            elif raw_neo is None and work_stub.title:
-                hits = await neodb.search_catalog(work_stub.title, media_type=media_type)
-                matched_neo, low_neo = _select_confident_search_hit(
-                    hits,
-                    work=work_stub,
-                    media_type=media_type,
-                    title_keys=("title", "display_title", "orig_title"),
-                    year_key="year",
-                    type_key="category",
-                )
-                if matched_neo is not None:
-                    raw_neo = matched_neo
-                elif low_neo:
-                    unmatched_candidates["neodb"] = low_neo
+                        bump_neodb_reduction_counter("uuid_snapshot_reused_saved", 1)
+                        neodb_reused_valid = True
+                        used_lightweight_reuse = True
+                        neodb_norm = dict(ex_neo_snap.get("normalized_data") or {}) or neodb.normalize(ex_neo_raw)
+                        verified_sources.add("neodb")
 
-            if raw_neo:
+            if not neodb_reused_valid:
+                if bound_neo_uuid:
+                    raw_neo = await neodb.fetch_by_uuid(bound_neo_uuid, media_type=media_type)
+                if raw_neo is None:
+                    raw_neo = await neodb.fetch_by_external_url(tmdb_url)
+
+                if isinstance(raw_neo, dict) and raw_neo.get("_neodb_status") == "accepted_pending":
+                    # HTTP 202 处理中：严禁降级为片名模糊搜索，延后核验并保留已有可信绑定与快照
+                    neodb_accepted_pending = True
+                    raw_neo = None
+                elif raw_neo is None and work_stub.title:
+                    hits = await neodb.search_catalog(work_stub.title, media_type=media_type)
+                    matched_neo, low_neo = _select_confident_search_hit(
+                        hits,
+                        work=work_stub,
+                        media_type=media_type,
+                        title_keys=("title", "display_title", "orig_title"),
+                        year_key="year",
+                        type_key="category",
+                    )
+                    if matched_neo is not None:
+                        raw_neo = matched_neo
+                    elif low_neo:
+                        unmatched_candidates["neodb"] = low_neo
+
+            if raw_neo and not neodb_reused_valid:
+                raw_neo["_neodb_last_success_at"] = now_iso
+                raw_neo.pop("_neodb_reused_only", None)
                 neodb_norm = neodb.normalize(raw_neo)
                 neo_uuid = str(neodb_norm.get("neodb_uuid") or raw_neo.get("id") or "").strip()
                 if not neo_uuid:
@@ -1693,7 +1849,7 @@ async def enrich_work_full(
                                 ext_map_season[(1, src_k)] = str(ext_v)
                 fetched_sources.append("neodb")
                 verified_sources.add("neodb")
-            elif not neodb_accepted_pending and "neodb" not in unmatched_candidates:
+            elif not neodb_reused_valid and not neodb_accepted_pending and "neodb" not in unmatched_candidates:
                 verified_sources.add("neodb")
                 no_match_sources.add("neodb")
         except CircuitOpenError as exc:
@@ -2272,6 +2428,11 @@ async def enrich_work_full(
 
                     if douban_id_s1:
                         verified_s1_raw = _resolve_verified_douban_raw(existing_db_snap, douban_id_s1)
+                        present_sub_s1 = _extract_present_douban_subresources(verified_s1_raw)
+                        if present_sub_s1:
+                            existing_subresource_fields_by_season[-1] = set(present_sub_s1)
+                            if media_type == "tv":
+                                existing_subresource_fields_by_season[1] = set(present_sub_s1)
                         valid_old_s1 = _compute_valid_unexpired_douban_subresources(
                             existing_raw=verified_s1_raw,
                             existing_fetched_at=existing_db_snap.get("fetched_at"),
@@ -2284,6 +2445,22 @@ async def enrich_work_full(
                             valid_old_subresources_by_season[-1] = set(valid_old_s1)
                             if media_type == "tv":
                                 valid_old_subresources_by_season[1] = set(valid_old_s1)
+
+                        persisted_404_until_s1, persisted_404_hits_s1 = _find_persisted_douban_double_404(
+                            douban_id_s1, -1, work_title_year_sig
+                        )
+                        if persisted_404_until_s1 is not None:
+                            bump_douban_reduction_counter("subject_double_404_backoff_skipped", 1)
+                            raise SourceFetchError(
+                                "douban",
+                                f"豆瓣条目 {douban_id_s1} 处于持久化双 404 退避期（至 {persisted_404_until_s1.isoformat()}，未解绑原绑定）",
+                                status_code=404,
+                                operation="douban_subject",
+                                retryable=False,
+                                error_kind="double_404_backoff",
+                                retry_after_at=persisted_404_until_s1,
+                                request_sent=False,
+                            )
 
                         s1_open_missing_fields: set[str] = set()
                         has_s1_sub_gap = False
@@ -2482,6 +2659,26 @@ async def enrich_work_full(
                 errors["douban"] = sanitize_exception_message(exc, max_len=240)
                 if getattr(exc, "retry_after_at", None):
                     error_retry_after["douban"] = exc.retry_after_at
+                if isinstance(exc, SourceFetchError) and douban_id_s1:
+                    if exc.error_kind == "double_404_confirmed":
+                        _, prev_h_s1 = _find_persisted_douban_double_404(douban_id_s1, -1, work_title_year_sig)
+                        next_h_s1 = prev_h_s1 + 1
+                        backoff_h_s1 = 24 if next_h_s1 <= 1 else (72 if next_h_s1 == 2 else 168)
+                        until_404_s1 = now_utc + timedelta(hours=backoff_h_s1)
+                        error_retry_after["douban"] = until_404_s1
+                        douban_double_404_facts.append(
+                            {"season_number": -1, "douban_id": douban_id_s1, "hits": next_h_s1, "until": until_404_s1}
+                        )
+                    elif exc.error_kind == "double_404_backoff" and getattr(exc, "retry_after_at", None):
+                        _, prev_h_s1 = _find_persisted_douban_double_404(douban_id_s1, -1, work_title_year_sig)
+                        douban_double_404_facts.append(
+                            {
+                                "season_number": -1,
+                                "douban_id": douban_id_s1,
+                                "hits": max(1, prev_h_s1),
+                                "until": exc.retry_after_at,
+                            }
+                        )
 
         # v1.2.12 H4：后续季循环（S2+）独立按季执行（含只补 S2 subresources），缺该季绑定绝不借用首季
         later_season_nums: list[int] = sorted(
@@ -2503,6 +2700,9 @@ async def enrich_work_full(
             try:
                 prev_s_snap = existing_snaps_ctx.get(("douban", snum)) or {}
                 verified_prev_s_raw = _resolve_verified_douban_raw(prev_s_snap, s_db_id)
+                present_sub_sn = _extract_present_douban_subresources(verified_prev_s_raw)
+                if present_sub_sn:
+                    existing_subresource_fields_by_season[int(snum)] = set(present_sub_sn)
                 valid_old_sn = _compute_valid_unexpired_douban_subresources(
                     existing_raw=verified_prev_s_raw,
                     existing_fetched_at=prev_s_snap.get("fetched_at"),
@@ -2513,6 +2713,19 @@ async def enrich_work_full(
                 )
                 if valid_old_sn:
                     valid_old_subresources_by_season[int(snum)] = set(valid_old_sn)
+                persisted_404_until_sn, _ = _find_persisted_douban_double_404(s_db_id, int(snum), work_title_year_sig)
+                if persisted_404_until_sn is not None and not is_subresources_only_mode:
+                    bump_douban_reduction_counter("subject_double_404_backoff_skipped", 1)
+                    raise SourceFetchError(
+                        "douban",
+                        f"豆瓣 S{snum} 条目 {s_db_id} 处于持久化双 404 退避期（至 {persisted_404_until_sn.isoformat()}，未解绑原绑定）",
+                        status_code=404,
+                        operation="douban_subject",
+                        retryable=False,
+                        error_kind="double_404_backoff",
+                        retry_after_at=persisted_404_until_sn,
+                        request_sent=False,
+                    )
                 has_sn_sub_gap = any(
                     g["source"] == "douban" and g["resource_kind"] == "subresources" and g["season_number"] == snum
                     for g in open_gaps_ctx
@@ -2619,6 +2832,27 @@ async def enrich_work_full(
             except Exception as sexc:
                 failed_seasons.setdefault("douban", []).append(int(snum))
                 errors.setdefault("douban_seasons", {})[str(snum)] = sanitize_exception_message(sexc, max_len=240)
+                if isinstance(sexc, SourceFetchError) and s_db_id:
+                    if sexc.error_kind == "double_404_confirmed":
+                        _, prev_h_sn = _find_persisted_douban_double_404(s_db_id, int(snum), work_title_year_sig)
+                        next_h_sn = prev_h_sn + 1
+                        backoff_h_sn = 24 if next_h_sn <= 1 else (72 if next_h_sn == 2 else 168)
+                        until_404_sn = now_utc + timedelta(hours=backoff_h_sn)
+                        error_retry_after.setdefault("douban", until_404_sn)
+                        douban_double_404_facts.append(
+                            {"season_number": int(snum), "douban_id": s_db_id, "hits": next_h_sn, "until": until_404_sn}
+                        )
+                    elif sexc.error_kind == "double_404_backoff" and getattr(sexc, "retry_after_at", None):
+                        _, prev_h_sn = _find_persisted_douban_double_404(s_db_id, int(snum), work_title_year_sig)
+                        error_retry_after.setdefault("douban", sexc.retry_after_at)
+                        douban_double_404_facts.append(
+                            {
+                                "season_number": int(snum),
+                                "douban_id": s_db_id,
+                                "hits": max(1, prev_h_sn),
+                                "until": sexc.retry_after_at,
+                            }
+                        )
                 sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
                 sc["complete"] = False
                 sc.setdefault("failed_sources", []).append("douban")
@@ -2715,7 +2949,10 @@ async def enrich_work_full(
                 raw_data,
                 season_number=snum,
                 external_id=ext_id,
-                refresh_fetched_at=not (isinstance(raw_data, dict) and bool(raw_data.get("_subject_reused_only"))),
+                refresh_fetched_at=not (
+                    isinstance(raw_data, dict)
+                    and bool(raw_data.get("_subject_reused_only") or raw_data.get("_neodb_reused_only"))
+                ),
             )
         for src_k, ext_v, snum, ext_url in pending_links:
             await upsert_external_link(session, work.id, src_k, ext_v, season_number=snum, external_url=ext_url)
@@ -2819,7 +3056,10 @@ async def enrich_work_full(
             protection_deferred_seasons=protection_deferred_seasons,
             existing_valid_sources=existing_valid_sources,
             valid_old_subresources_by_season=valid_old_subresources_by_season,
+            existing_subresource_fields_by_season=existing_subresource_fields_by_season,
             no_match_cache_reused_sources=no_match_cache_reused_sources,
+            douban_double_404_facts=douban_double_404_facts,
+            tmdb_unbroadcast_seasons=tmdb_unbroadcast_seasons,
             protection_defer_max_minutes=protection_defer_max_min,
             now=now_utc,
         )
@@ -2903,7 +3143,8 @@ async def enrich_work_full(
             work.sync_status = "ready"
 
         work.last_synced_at = utcnow()
-        # v1.2.15 P0-D：由本轮实际请求执行结果产出 evaluated_gap_keys_now，禁止按计划范围盲目推定未执行项为已评估
+        # v1.2.15 P0-D + v1.2.16 P0-2：由本轮实际请求执行结果产出 evaluated_gap_keys_now；
+        # 若某源主体请求抛错/双 404 退避/保护延期/映射退避，其名下既有附属子资源/单季缺口同样计入已触达退避，严禁落入 ref_now 触发 5 分钟死循环！
         actually_touched_sources = (
             set(fetched_sources)
             | set(verified_sources)
@@ -2911,6 +3152,14 @@ async def enrich_work_full(
             | set(protection_deferred_sources.keys())
             | set(unmatched_candidates.keys())
             | set(mapping_backoff_skipped_sources)
+            | set(cooling_aux_skipped)
+        )
+        douban_subject_blocked_or_failed = (
+            "douban" in errors
+            or "douban" in protection_deferred_sources
+            or "douban" in mapping_backoff_skipped_sources
+            or "douban" in unmatched_candidates
+            or "douban" in cooling_aux_skipped
         )
         evaluated_gap_keys_now: set[tuple[str, str, int]] = set()
         for g in gap_res["open_gaps"]:
@@ -2918,10 +3167,28 @@ async def enrich_work_full(
             g_rk = str(g.resource_kind)
             g_sn = int(g.season_number)
             if g_rk == "subresources" and g_src == "douban":
-                if g_sn in douban_subresources_evaluated_seasons:
+                if (
+                    g_sn in douban_subresources_evaluated_seasons
+                    or (g_sn in (-1, 1) and douban_subject_blocked_or_failed)
+                    or (
+                        g_sn >= 2
+                        and (
+                            g_sn in (failed_seasons.get("douban") or [])
+                            or g_sn in (protection_deferred_seasons.get("douban") or {})
+                            or douban_subject_blocked_or_failed
+                        )
+                    )
+                ):
                     evaluated_gap_keys_now.add((g_src, g_rk, g_sn))
             elif g_rk == "season":
-                if g_sn in (fetched_seasons_ok.get(g_src) or set()) or g_sn in (failed_seasons.get(g_src) or []) or g_sn in (protection_deferred_seasons.get(g_src) or {}):
+                if (
+                    g_sn in (fetched_seasons_ok.get(g_src) or set())
+                    or g_sn in (failed_seasons.get(g_src) or [])
+                    or g_sn in (protection_deferred_seasons.get(g_src) or {})
+                    or g_src in errors
+                    or g_src in protection_deferred_sources
+                    or g_src in cooling_aux_skipped
+                ):
                     evaluated_gap_keys_now.add((g_src, g_rk, g_sn))
             elif g_rk == "episode_dispute":
                 if g_sn in dispute_seasons or g_sn in resolved_dispute_seasons:
@@ -2938,11 +3205,18 @@ async def enrich_work_full(
             bound_work_sources=set(ext_map_work.keys()),
             bound_season_sources=set(ext_map_season.keys()),
             evaluated_gap_keys=evaluated_gap_keys_now,
+            preserve_unevaluated_due=explicit_targeted_scope,
+            op_cooling_map=op_cooling_now,
+            search_ramp_throttled=search_ramp_throttled_now,
         )
         preserved_defer_dt = gap_res.get("preserved_defer_next_at")
         if preserved_defer_dt is not None and not work.needs_recheck:
             if eff_next_check is None or preserved_defer_dt < eff_next_check:
                 eff_next_check = preserved_defer_dt
+        if tmdb_unbroadcast_seasons and not work.needs_recheck:
+            earliest_unb = min(tmdb_unbroadcast_seasons.values())
+            if eff_next_check is None or earliest_unb < eff_next_check:
+                eff_next_check = earliest_unb
         work.next_check_at = eff_next_check
         # 4.2 节：维护原计划到期时刻 first_due_at（恢复完成清空；保持待复核且未设原计划基准时登记，冷却延后不清零）
         if not work.needs_recheck and work.sync_status == "ready":
@@ -3350,6 +3624,7 @@ async def enrich_work_full(
         "mapping_backoff_skipped_sources": sorted(mapping_backoff_skipped_sources),
         "errors": errors,
         "failed_seasons": {k: sorted(set(v)) for k, v in failed_seasons.items()},
+        "unbroadcast_empty_seasons": sorted(tmdb_unbroadcast_seasons.keys()),
         "unmatched_candidates": unmatched_candidates,
         "douban_subresource_gaps": douban_subresource_gaps,
         "bangumi_subresource_gaps": bangumi_subresource_gaps,

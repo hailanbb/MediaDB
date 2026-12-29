@@ -1196,6 +1196,9 @@ _TEXT_LOG_LINE_RE = re.compile(
 )
 
 
+_CONFLICT_FILE_RE = re.compile(r"_(?:RemoveLocal|Download|Upload)?Conflict(?=\.|$)", re.IGNORECASE)
+
+
 def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path] | None = None) -> dict[str, Any]:
     """
     v1.2.14 P1-1 日志目录复播与幂等去重对账：
@@ -1237,7 +1240,7 @@ def replay_log_directory_audit(logs_dir: Path, *, extra_import_paths: list[Path]
             # shards/ 统一通过 read_merged_log_shards 按封片校验 + 尾半行跳过 + event_id 幂等合并
             continue
         files_scanned += 1
-        if "RemoveLocalConflict" in fname:
+        if _CONFLICT_FILE_RE.search(fname):
             conflict_files_detected += 1
         try:
             text_content = fp.read_text(encoding="utf-8", errors="replace")

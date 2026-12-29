@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { apiDownloadFile, apiFetch, formatDateTimeCST } from '../api'
+import { apiDownloadFile, apiFetch, formatDateTimeCST, getToken } from '../api'
 
 const emit = defineEmits<{ (e: 'notify', msg: string, kind?: 'ok' | 'error'): void }>()
 const props = defineProps<{ presetJobId?: number }>()
@@ -403,10 +403,28 @@ function jobProgressPercent(j: any): number {
   return Math.min(100, Math.round((done * 100) / total))
 }
 
+function stopJobsPolling() {
+  if (jobsPollTimer) {
+    window.clearInterval(jobsPollTimer)
+    jobsPollTimer = undefined
+  }
+}
+
 async function refreshJobsOnly(silent = false) {
+  if (silent && !getToken()) {
+    stopJobsPolling()
+    return
+  }
   try {
-    jobs.value = await apiFetch('/api/admin/imports/jobs')
+    jobs.value = await apiFetch('/api/admin/imports/jobs', {
+      priority: silent ? 'low' : 'auto',
+    })
   } catch (e: any) {
+    if (e?.message === 'UNAUTHORIZED') {
+      stopJobsPolling()
+      emit('notify', 'UNAUTHORIZED', 'error')
+      return
+    }
     if (!silent) emit('notify', e.message, 'error')
   }
 }
@@ -589,6 +607,11 @@ async function loadPresetJob() {
 onMounted(() => {
   void loadPresetJob()
   jobsPollTimer = window.setInterval(() => {
+    if (!getToken()) {
+      stopJobsPolling()
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) return
     if (activeRunningJobsCount.value > 0) {
       void refreshJobsOnly(true)
     }
@@ -596,10 +619,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (jobsPollTimer) {
-    window.clearInterval(jobsPollTimer)
-    jobsPollTimer = undefined
-  }
+  stopJobsPolling()
 })
 </script>
 

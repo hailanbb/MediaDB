@@ -32,7 +32,48 @@ _VERSION_SEQ = 0
 
 def get_last_reconcile_duration_ms() -> float | None:
     with _STATS_LOCK:
-        return _LAST_RECONCILE_DURATION_MS
+        if _LAST_RECONCILE_DURATION_MS is not None:
+            return _LAST_RECONCILE_DURATION_MS
+    persisted = _load_persisted_storage_stats()
+    if persisted is not None and persisted.get("reconcile_duration_ms") is not None:
+        return float(persisted["reconcile_duration_ms"])
+    return None
+
+
+def get_reconcile_status() -> dict[str, Any]:
+    """返回海报存储盘点状态（上次盘点耗时与时间戳），零磁盘遍历开销。"""
+    root_key = _posters_root_key()
+    with _STATS_LOCK:
+        entry = dict(_STORAGE_STATS_CACHE[root_key]) if root_key in _STORAGE_STATS_CACHE else None
+        is_scanning = root_key in _RECONCILE_IN_FLIGHT
+        last_dur = _LAST_RECONCILE_DURATION_MS
+    if entry is None:
+        entry = _load_persisted_storage_stats()
+        if entry is not None:
+            with _STATS_LOCK:
+                _STORAGE_STATS_CACHE.setdefault(root_key, dict(entry))
+    dur_ms = last_dur
+    if dur_ms is None and entry is not None and entry.get("reconcile_duration_ms") is not None:
+        dur_ms = float(entry["reconcile_duration_ms"])
+    reconciled_at = None
+    if entry is not None:
+        reconciled_at = entry.get("last_reconciled_at") or entry.get("checked_at")
+    return {
+        "last_reconcile_duration_ms": dur_ms,
+        "last_reconciled_at": int(reconciled_at) if reconciled_at is not None else None,
+        "scanning": is_scanning,
+    }
+
+
+def needs_periodic_reconcile(max_age_seconds: int = 86400) -> bool:
+    """v1.2.16 P1-4：若持久化快照在 max_age_seconds（默认 24h）内已校准，冷启动免全盘 stat，仅依赖增量统计与低频校准。"""
+    st = get_reconcile_status()
+    if st.get("scanning"):
+        return False
+    last_ts = st.get("last_reconciled_at")
+    if last_ts is None or int(last_ts) <= 0:
+        return True
+    return (time.time() - float(last_ts)) >= max(300.0, float(max_age_seconds))
 
 
 def _posters_root() -> Path:
@@ -70,12 +111,17 @@ def _load_persisted_storage_stats() -> dict[str, int] | None:
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("posters_root") != _posters_root_key():
             return None
-        return {
+        out_entry: dict[str, int] = {
             "work_posters_count": max(0, int(data.get("work_posters_count", 0))),
             "people_posters_count": max(0, int(data.get("people_posters_count", 0))),
             "poster_bytes": max(0, int(data.get("poster_bytes", 0))),
             "checked_at": int(data.get("checked_at", int(time.time()))),
         }
+        if data.get("last_reconciled_at") is not None:
+            out_entry["last_reconciled_at"] = int(data["last_reconciled_at"])
+        if data.get("reconcile_duration_ms") is not None:
+            out_entry["reconcile_duration_ms"] = int(data["reconcile_duration_ms"])
+        return out_entry
     except Exception:
         return None
 
@@ -593,11 +639,13 @@ def reconcile_storage_stats() -> dict[str, Any]:
             except OSError:
                 continue
     dur_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    now_ts = int(time.time())
     entry = {
         "work_posters_count": work_posters,
         "people_posters_count": people_posters,
         "poster_bytes": poster_bytes,
-        "checked_at": int(time.time()),
+        "checked_at": now_ts,
+        "last_reconciled_at": now_ts,
         "reconcile_duration_ms": int(round(dur_ms)),
     }
     with _STATS_LOCK:

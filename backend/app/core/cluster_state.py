@@ -676,11 +676,24 @@ async def build_aggregated_runtime_telemetry(
         pending_biz_op = str(base.get("pending_business_recovery_op") or "")
         redirect_hops = int(base.get("redirect_hops_count") or 0)
         retries_cnt = int(base.get("retries_count") or 0)
-        status = str(base.get("status") or "closed")
-        retry_after = int(base.get("retry_after_seconds") or 0)
-        max_cooldown_until_epoch = _parse_iso_epoch(base.get("cooldown_until"))
-        if status == "open" and retry_after > 0 and max_cooldown_until_epoch <= 0:
-            max_cooldown_until_epoch = now_epoch + retry_after
+        shared_pub_ok = int(base.get("shared_publish_ok_count") or 0)
+        shared_pub_fail = int(base.get("shared_publish_fail_count") or 0)
+        local_role_name = settings.normalized_app_role
+        local_st_raw = str(base.get("status") or "closed")
+        local_retry_after_raw = int(base.get("retry_after_seconds") or 0)
+        local_cd_ep = _parse_iso_epoch(base.get("cooldown_until"))
+        if local_st_raw == "open" and local_retry_after_raw > 0 and local_cd_ep <= 0:
+            local_cd_ep = now_epoch + local_retry_after_raw
+        local_sent_total = int(base.get("sent_count") or 0) + int(base.get("total_requests") or 0)
+        local_is_sender = (local_role_name in ("worker", "all")) or (local_sent_total > 0)
+
+        any_active_open = local_st_raw == "open" and local_cd_ep > now_epoch
+        max_cooldown_until_epoch = local_cd_ep if any_active_open else 0.0
+        retry_after = local_retry_after_raw if any_active_open else 0
+        alive_sender_seen = local_is_sender
+        alive_sender_half_open = bool(local_is_sender and (not any_active_open) and local_st_raw in ("open", "half_open"))
+        alive_nonsender_half_open = bool((not local_is_sender) and (not any_active_open) and local_st_raw in ("open", "half_open"))
+        status = "open" if any_active_open else ("half_open" if (alive_sender_half_open or alive_nonsender_half_open) else "closed")
 
         merged_op_cooldown_epochs: dict[str, float] = {}
         for op_k, op_iso in (base.get("operation_cooldowns") or {}).items():
@@ -775,6 +788,8 @@ async def build_aggregated_runtime_telemetry(
                     pending_biz_op = str(r_item.get("pending_business_recovery_op") or "")
                 redirect_hops += int(r_item.get("redirect_hops_count") or 0)
                 retries_cnt += int(r_item.get("retries_count") or 0)
+                shared_pub_ok += int(r_item.get("shared_publish_ok_count") or 0)
+                shared_pub_fail += int(r_item.get("shared_publish_fail_count") or 0)
                 coord_degraded = coord_degraded or bool(r_item.get("coordination_degraded"))
                 for ck, cv in (r_item.get("channel_stats") or {}).items():
                     channel_stats[str(ck)] = channel_stats.get(str(ck), 0) + int(cv or 0)
@@ -830,17 +845,35 @@ async def build_aggregated_runtime_telemetry(
             r_rem_raw = int(r_item.get("retry_after_seconds") or 0)
             if r_cd_epoch <= 0 and r_st == "open" and r_rem_raw > 0:
                 r_cd_epoch = hb_epoch + r_rem_raw
+            r_sent_total = int(r_item.get("sent_count") or 0) + int(r_item.get("total_requests") or 0)
+            r_is_sender = (role_name in ("worker", "all")) or (r_sent_total > 0)
 
-            # 存活实例正常合并；即使心跳过期（采样不全），若已知整源暂停仍未过截止时间也保留暂停提示（B1）
-            if r_st == "open":
-                if r_cd_epoch > now_epoch:
-                    status = "open"
-                    max_cooldown_until_epoch = max(max_cooldown_until_epoch, r_cd_epoch)
-                elif is_alive and status == "closed":
-                    # 已过截止时间但尚未完成探测，转为 half_open 等待实际探测，绝不自行判为正常 closed
-                    status = "half_open"
-            elif is_alive and r_st == "half_open" and status == "closed":
-                status = "half_open"
+            # v1.2.16 P0-1：四态严谨合并：
+            # 1) 任一角色存在未过期 open 保护 -> 整源 open；
+            # 2) 任一存活发包角色处于 half_open/过期 open -> 整源 half_open；
+            # 3) 存活发包角色均已验证 closed -> 零发包角色（scheduler/api）的过期本地 half_open 不得覆盖为 half_open；
+            # 4) 无存活发包角色时若非发包角色仍报 half_open/过期 open -> fail-closed 维持 half_open。
+            if r_st == "open" and r_cd_epoch > now_epoch:
+                any_active_open = True
+                max_cooldown_until_epoch = max(max_cooldown_until_epoch, r_cd_epoch)
+            elif is_alive:
+                if r_is_sender:
+                    alive_sender_seen = True
+                    if r_st in ("open", "half_open"):
+                        alive_sender_half_open = True
+                elif r_st in ("open", "half_open"):
+                    alive_nonsender_half_open = True
+
+        if any_active_open:
+            status = "open"
+        elif alive_sender_half_open:
+            status = "half_open"
+        elif alive_sender_seen:
+            status = "closed"
+        elif alive_nonsender_half_open:
+            status = "half_open"
+        else:
+            status = "closed"
 
         if status == "open":
             if max_cooldown_until_epoch > now_epoch:
@@ -943,6 +976,8 @@ async def build_aggregated_runtime_telemetry(
                 "network_latency_ms_per_completed": net_latency_avg_ms,
                 "redirect_hops_count": redirect_hops,
                 "retries_count": retries_cnt,
+                "shared_publish_ok_count": shared_pub_ok,
+                "shared_publish_fail_count": shared_pub_fail,
                 "last_risk_error": last_risk_err,
                 "last_risk_at": last_risk_at,
                 "error_category": _classify_source_error_category(last_err, last_risk_err),

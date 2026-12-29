@@ -54,6 +54,7 @@ _NEODB_REDUCTION_STATS: dict[str, int] = {
     "external_negative_cache_hits": 0,
     "external_cache_expired": 0,
     "uuid_route_cache_hits": 0,
+    "uuid_snapshot_reused_saved": 0,
     "accepted_202_count": 0,
     "same_key_recheck_202": 0,
     "promoted_202_to_200": 0,
@@ -69,6 +70,11 @@ def get_neodb_reduction_stats() -> dict[str, int]:
 def reset_neodb_reduction_stats() -> None:
     for k in _NEODB_REDUCTION_STATS:
         _NEODB_REDUCTION_STATS[k] = 0
+
+
+def bump_neodb_reduction_counter(key: str, delta: int = 1) -> None:
+    if key in _NEODB_REDUCTION_STATS:
+        _NEODB_REDUCTION_STATS[key] = int(_NEODB_REDUCTION_STATS.get(key, 0)) + int(delta)
 
 
 def normalize_neodb_external_url(raw_url: str) -> str:

@@ -53,6 +53,8 @@ from app.services.ingest_jobs import (
 )
 from app.services.poster_storage import (
     get_last_reconcile_duration_ms,
+    get_reconcile_status,
+    needs_periodic_reconcile,
     reconcile_storage_stats,
     trigger_background_reconcile_async,
 )
@@ -716,10 +718,110 @@ class PatrolScheduler:
                 eligible_airing: list[tuple[str, int, dict[str, Any]]] = []
                 airing_cur_waits: list[int] = []
                 airing_first_waits: list[int] = []
+
+                # v1.2.16 P0-2：对 returning/upcoming 作品区分“播期追更到期”与“因开放缺口提前到期”：
+                # 若作品距离上次同步未满播期追更周期且无新集刚到播映窗口，说明是缺口提前唤醒，必须走冷却就绪预检防盲派！
+                airing_h_cfg = max(1, int(sched_cfg.get("airing_interval_hours", 6)))
+                upcoming_h_cfg = max(2, int(sched_cfg.get("upcoming_interval_hours", 12)))
+                early_gap_airing_wids: list[int] = []
+                for w in airing_due_rows:
+                    if bool(w.needs_recheck) and w.last_synced_at is not None:
+                        ls_dt = w.last_synced_at
+                        if ls_dt.tzinfo is None:
+                            ls_dt = ls_dt.replace(tzinfo=timezone.utc)
+                        min_interval = timedelta(hours=airing_h_cfg if w.work_status == "returning" else upcoming_h_cfg)
+                        if (now - ls_dt) < min_interval:
+                            early_gap_airing_wids.append(int(w.id))
+
+                early_airing_episode_due_wids: set[int] = set()
+                early_airing_gaps_by_work: dict[int, list[WorkRecheckGap]] = {}
+                early_airing_bound_work: dict[int, set[str]] = {}
+                early_airing_bound_season: dict[int, set[tuple[int, str]]] = {}
+                if early_gap_airing_wids:
+                    ls_map = {
+                        int(w.id): (
+                            w.last_synced_at.replace(tzinfo=timezone.utc)
+                            if w.last_synced_at.tzinfo is None
+                            else w.last_synced_at.astimezone(timezone.utc)
+                        )
+                        for w in airing_due_rows
+                        if int(w.id) in set(early_gap_airing_wids) and w.last_synced_at is not None
+                    }
+                    air_s_rows = (
+                        await session.execute(
+                            select(Season.work_id, Season.next_episode_air_date).where(
+                                Season.work_id.in_(early_gap_airing_wids),
+                                Season.season_number >= 1,
+                                Season.next_episode_air_date.is_not(None),
+                            )
+                        )
+                    ).all()
+                    for swid, next_ep_dt in air_s_rows:
+                        if next_ep_dt is None:
+                            continue
+                        ep_u = next_ep_dt.replace(tzinfo=timezone.utc) if next_ep_dt.tzinfo is None else next_ep_dt.astimezone(timezone.utc)
+                        after_ep = ep_u + timedelta(minutes=20)
+                        ls_u = ls_map.get(int(swid))
+                        if ls_u is not None and ls_u < after_ep <= now:
+                            early_airing_episode_due_wids.add(int(swid))
+
+                    need_gap_check_wids = [wid for wid in early_gap_airing_wids if wid not in early_airing_episode_due_wids]
+                    if need_gap_check_wids:
+                        ag_rows = list(
+                            (
+                                await session.scalars(
+                                    select(WorkRecheckGap).where(
+                                        WorkRecheckGap.work_id.in_(need_gap_check_wids),
+                                        WorkRecheckGap.status.in_((GAP_STATUS_OPEN, GAP_STATUS_PAUSED)),
+                                    )
+                                )
+                            ).all()
+                        )
+                        for ag in ag_rows:
+                            early_airing_gaps_by_work.setdefault(int(ag.work_id), []).append(ag)
+                        aext_rows = (
+                            await session.execute(
+                                select(ExternalLink.work_id, ExternalLink.season_number, ExternalLink.source).where(
+                                    ExternalLink.work_id.in_(need_gap_check_wids),
+                                    ExternalLink.source.in_(("neodb", "douban", "bangumi")),
+                                )
+                            )
+                        ).all()
+                        for awid, asn, asrc in aext_rows:
+                            if int(asn) == -1:
+                                early_airing_bound_work.setdefault(int(awid), set()).add(str(asrc))
+                            elif int(asn) >= 0:
+                                early_airing_bound_season.setdefault(int(awid), set()).add((int(asn), str(asrc)))
+
+                early_gap_check_set = set(early_gap_airing_wids) - early_airing_episode_due_wids
                 for w in airing_due_rows:
                     if not _not_inflight(w):
                         skipped_inflight += 1
                         continue
+                    wid_i = int(w.id)
+                    if wid_i in early_gap_check_set:
+                        aw_gaps = early_airing_gaps_by_work.get(wid_i) or []
+                        if aw_gaps:
+                            aw_open = [g for g in aw_gaps if g.status == GAP_STATUS_OPEN]
+                            if not aw_open:
+                                skipped_paused += 1
+                                continue
+                            aw_ty_sig = hashlib.sha256(
+                                f"{w.title or ''}|{w.original_title or ''}|{w.release_year or ''}".encode("utf-8")
+                            ).hexdigest()[:24]
+                            aw_runnable, _aw_blocked, _ = evaluate_work_gap_readiness(
+                                aw_open,
+                                bound_work_sources=early_airing_bound_work.get(wid_i) or set(),
+                                bound_season_sources=early_airing_bound_season.get(wid_i) or set(),
+                                cooling_sources=cooling_sources,
+                                op_cooling_map=op_cooling_map,
+                                search_ramp_throttled=search_ramp_throttled,
+                                current_title_year_sig=aw_ty_sig,
+                                now=now,
+                            )
+                            if not aw_runnable:
+                                skipped_cooling += 1
+                                continue
                     airing_cur_waits.append(_calc_current_overdue_sec(w))
                     airing_first_waits.append(_calc_first_due_wait_sec(w))
                     eligible_airing.append(
@@ -1221,12 +1323,18 @@ class PatrolScheduler:
             trending_res = await sync_trending_auto()
             self._last_trending_at = now
 
-        # v1.2.12 H7：海报磁盘对账降频为每 6 小时异步非阻塞后台触发，绝不阻塞巡检主循环节拍
-        if self._last_poster_reconcile_at is None or (now - self._last_poster_reconcile_at) >= timedelta(hours=6):
+        # v1.2.12 H7 + v1.2.16 P1-4：海报磁盘全盘校准改为 24h 低频异步触发，冷启动有新鲜持久化快照时免 10 分钟全盘 stat
+        poster_reconcile_ran_this_cycle = False
+        reconcile_interval_h = max(6, int(sched_cfg.get("poster_reconcile_interval_hours", 24)))
+        if needs_periodic_reconcile(max_age_seconds=reconcile_interval_h * 3600) and (
+            self._last_poster_reconcile_at is None
+            or (now - self._last_poster_reconcile_at) >= timedelta(hours=reconcile_interval_h)
+        ):
             try:
                 started_rec = await trigger_background_reconcile_async()
                 if started_rec:
                     self._last_poster_reconcile_at = now
+                    poster_reconcile_ran_this_cycle = True
             except Exception:
                 pass
 
@@ -1349,7 +1457,14 @@ class PatrolScheduler:
                 emby_auto_hold_reasons = []
 
             diag_ms = round((time.perf_counter() - t_diag0) * 1000.0, 1)
-            indep_poster_ms = get_last_reconcile_duration_ms()
+            poster_rec_st = get_reconcile_status()
+            indep_poster_ms = poster_rec_st.get("last_reconcile_duration_ms")
+            rec_ts_ep = poster_rec_st.get("last_reconciled_at")
+            rec_checked_iso = (
+                datetime.fromtimestamp(int(rec_ts_ep), tz=timezone.utc).isoformat()
+                if rec_ts_ep is not None
+                else None
+            )
             self._last_cycle_timings_ms = {
                 "patrol_select_ms": patrol_select_ms,
                 "recovery_ms": recovery_ms,
@@ -1357,6 +1472,9 @@ class PatrolScheduler:
                 "last_cycle_total_ms": self._prev_cycle_total_ms,
                 "independent_poster_reconcile_ms": indep_poster_ms,
                 "poster_reconcile_ms": indep_poster_ms,
+                "last_poster_reconcile_ms": indep_poster_ms,
+                "poster_reconcile_checked_at": rec_checked_iso,
+                "poster_reconcile_ran_this_cycle": poster_reconcile_ran_this_cycle,
             }
             ident = get_settings().effective_build_identity()
             inst_id = get_process_instance_id("scheduler")

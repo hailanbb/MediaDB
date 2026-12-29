@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { apiFetch, getToken, setToken } from './api'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { AUTH_UNAUTHORIZED_EVENT, apiFetch, getToken, setToken } from './api'
 import DashboardTab from './components/DashboardTab.vue'
 import ImportDiscoveryTab from './components/ImportDiscoveryTab.vue'
 import SettingsTab from './components/SettingsTab.vue'
 import WorksTab from './components/WorksTab.vue'
 
 const loggedIn = ref(false)
-const appVersion = ref('1.2.15')
+const appVersion = ref('1.2.16')
 const docsEnabled = ref<boolean | null>(null)
 const healthLoadFailed = ref(false)
 const username = ref('admin')
@@ -102,9 +102,22 @@ async function loadAppVersion() {
   }
 }
 
+function handleUnauthorizedEvent() {
+  loggedIn.value = false
+}
+
 onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorizedEvent)
+  }
   void loadAppVersion()
   void checkAuth()
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorizedEvent)
+  }
 })
 </script>
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { apiDownloadFile, apiFetch, formatDateTimeCST } from '../api'
+import { apiDownloadFile, apiFetch, formatDateTimeCST, getToken } from '../api'
 import ProgressPanel from './ProgressPanel.vue'
 import SourceHealthPanel from './SourceHealthPanel.vue'
 import BacklogTrendPanel from './BacklogTrendPanel.vue'
@@ -160,19 +160,37 @@ const hasActiveProcessing = computed(() => {
   return Number(q.db_pending_unique_works || 0) > 0 || Number(q.db_claimed_items || 0) > 0
 })
 
+function stopPolling() {
+  if (pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}
+
 async function loadDashboard(silent = false, forceRefresh = false) {
+  if (silent && !getToken()) {
+    stopPolling()
+    return
+  }
   if (silent && (loading.value || silentRefreshing.value)) return
   if (!silent) loading.value = true
   else silentRefreshing.value = true
   try {
     const qs = forceRefresh ? '?refresh=1' : ''
-    const res = await apiFetch(`/api/admin/dashboard${qs}`)
+    const res = await apiFetch(`/api/admin/dashboard${qs}`, {
+      priority: silent ? 'low' : 'auto',
+    })
     data.value = res
     refreshFailed.value = false
     const snapTs = Date.parse(String(res?.snapshot_generated_at || ''))
     lastSuccessAtMs.value = Number.isFinite(snapTs) ? snapTs : Date.now()
   } catch (e: any) {
     refreshFailed.value = true
+    if (e?.message === 'UNAUTHORIZED') {
+      stopPolling()
+      emit('notify', 'UNAUTHORIZED', 'error')
+      return
+    }
     if (!silent) emit('notify', e.message, 'error')
   } finally {
     if (!silent) loading.value = false
@@ -182,6 +200,10 @@ async function loadDashboard(silent = false, forceRefresh = false) {
 
 function onVisibilityChange() {
   if (typeof document === 'undefined' || document.hidden) return
+  if (!getToken()) {
+    stopPolling()
+    return
+  }
   const ageMs = lastSuccessAtMs.value > 0 ? Date.now() - lastSuccessAtMs.value : Infinity
   if (!data.value || refreshFailed.value || ageMs >= VISIBLE_REFRESH_STALE_MS) {
     void loadDashboard(true, false)
@@ -232,8 +254,12 @@ onMounted(() => {
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange)
   }
-  // 活跃处理时每 8s 刷新，空闲期每 32s 低频刷新；后台标签自动暂停轮询，重新可见时按快照年龄即时刷新
+  // 活跃处理时每 8s 刷新，空闲期每 32s 低频刷新；后台标签自动暂停轮询，JWT 过期即刻停表退登
   pollTimer = window.setInterval(() => {
+    if (!getToken()) {
+      stopPolling()
+      return
+    }
     if (typeof document !== 'undefined' && document.hidden) return
     pollTick += 1
     if (loading.value || silentRefreshing.value) return
@@ -244,10 +270,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (pollTimer) {
-    window.clearInterval(pollTimer)
-    pollTimer = undefined
-  }
+  stopPolling()
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', onVisibilityChange)
   }
