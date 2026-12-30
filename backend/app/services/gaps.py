@@ -123,7 +123,7 @@ def resolve_targeted_ingest_decision(
     """
     cfg = sched_cfg or {}
     targeted_mode = str(cfg.get("targeted_ingest_mode") or "observe").strip().lower()
-    if targeted_mode not in ("observe", "active"):
+    if cfg.get("tmdb_history_season_mode", "inherit") != "inherit" or targeted_mode not in ("observe", "active"):
         targeted_mode = "observe"
     sample_percent = max(0, min(100, int(cfg.get("targeted_ingest_sample_percent", 100))))
     sampled_in = is_work_in_targeted_sample(media_type, int(tmdb_id), sample_percent)
@@ -806,6 +806,14 @@ async def invalidate_stale_verification_facts(
     )
     invalidated: list[tuple[str, str, int]] = []
     for f in facts:
+        if f.outcome == "double_404_backoff":
+            current_id = (ext_map.get("douban") or season_ext_map.get((1, "douban"))) if f.season_number == -1 else season_ext_map.get((f.season_number, "douban"))
+            if current_id != f.bound_external_id or f.content_sig != title_year_sig:
+                f.outcome = "unverified"
+                f.valid_until = f.next_allowed_at = None
+                f.updated_at = ts
+                invalidated.append((f.source, f.resource_kind, f.season_number))
+            continue
         if f.outcome not in ("verified", "no_match_confirmed"):
             continue
         cur_bound = ext_map.get(f.source, "")
@@ -1434,6 +1442,7 @@ async def reconcile_work_gaps_after_enrich(
     no_match_cache_reused_sources: set[str] | None = None,
     douban_double_404_facts: list[dict[str, Any]] | None = None,
     tmdb_unbroadcast_seasons: dict[int, datetime] | None = None,
+    unbroadcast_signatures: dict[int, str] | None = None,
     protection_defer_max_minutes: int = 120,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
@@ -1487,9 +1496,11 @@ async def reconcile_work_gaps_after_enrich(
         for k, v in (existing_subresource_fields_by_season or {}).items()
     }
     double_404_facts_list: list[dict[str, Any]] = list(douban_double_404_facts or [])
-    double_404_work_level_persisted = any(
-        int(item.get("season_number", -1)) == -1 for item in double_404_facts_list if isinstance(item, dict)
-    )
+    backoff_by_season = {
+        int(item.get("season_number", -1)): item for item in double_404_facts_list
+        if isinstance(item, dict) and item.get("douban_id") and isinstance(item.get("until"), datetime)
+    }
+    double_404_work_level_persisted = -1 in backoff_by_season
     unbroadcast_tmdb_map: dict[int, datetime] = {
         int(k): v for k, v in (tmdb_unbroadcast_seasons or {}).items() if isinstance(v, datetime)
     }
@@ -1653,7 +1664,7 @@ async def reconcile_work_gaps_after_enrich(
             status=GAP_STATUS_OPEN,
             next_allowed_at=ra_at,
             last_error=err_str,
-            bump_attempt=not is_prot_err,
+            bump_attempt=not is_prot_err and (src != "douban" or backoff_by_season.get(-1, {}).get("sent", True)),
             now=ts,
         )
         if opened:
@@ -1674,7 +1685,7 @@ async def reconcile_work_gaps_after_enrich(
             )
 
     # v1.2.16 P1-2：持久化豆瓣双 404 阶梯退避（24h -> 72h -> 7d），重启后免重放且绝不自动解绑原绑定
-    for d404 in double_404_facts_list:
+    for d404 in backoff_by_season.values():
         if not isinstance(d404, dict):
             continue
         d_sn = int(d404.get("season_number", -1))
@@ -1721,15 +1732,19 @@ async def reconcile_work_gaps_after_enrich(
             content_sig=title_year_sig,
             valid_until=unb_next_dt,
             next_allowed_at=unb_next_dt,
-            detail="tmdb_unbroadcast_empty_season",
+            detail="unbroadcast:" + (unbroadcast_signatures or {}).get(unb_sn, ""),
             now=ts,
         )
 
     for src, snums in failed_seasons.items():
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
             continue
-        ra_at = retry_after_map.get(src) or rate_circuit_manager.get_source_cooldown_until(src)
+        source_until = rate_circuit_manager.get_source_cooldown_until(src)
         for sn in sorted(set(int(x) for x in snums)):
+            scoped = backoff_by_season.get(sn) if src == "douban" else None
+            ra_at = scoped["until"] if scoped else retry_after_map.get(src)
+            if source_until is not None:
+                ra_at = max(ra_at, source_until) if ra_at else source_until
             err_s = str((errors.get(f"{src}_seasons") or {}).get(str(sn)) or "")
             _, opened = await upsert_work_gap(
                 session,
@@ -1741,11 +1756,13 @@ async def reconcile_work_gaps_after_enrich(
                 status=GAP_STATUS_OPEN,
                 next_allowed_at=ra_at,
                 last_error=err_s,
-                bump_attempt=True,
+                bump_attempt=not scoped or scoped.get("sent", True),
                 now=ts,
             )
             if opened:
                 opened_cnt += 1
+            if scoped:
+                continue  # 保留此季的双 404 次数、绑定和独立有效期
             s_bound_err = (
                 f"{work.tmdb_id}:S{sn}"
                 if src == "tmdb"
@@ -2315,6 +2332,7 @@ async def reconcile_work_gaps_after_enrich(
     return {
         "open_gaps": open_gaps,
         "paused_gaps": paused_gaps,
+        "reason_groups": sorted({(g.source, g.resource_kind, g.reason) for g in open_gaps + paused_gaps}),
         "open_count": len(open_gaps),
         "paused_count": len(paused_gaps),
         "has_unresolved": has_any_unresolved,

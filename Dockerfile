@@ -8,7 +8,7 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 COPY frontend/ ./
-RUN npm run build
+RUN ./node_modules/.bin/tsc --noEmit && node scripts/verify_ui_interactions.mjs && npm run build
 
 # ==================== Stage 2: Python Production Runtime ====================
 FROM python:3.11-slim AS runtime
@@ -58,3 +58,16 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/readyz >/dev/null || exit 1
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+
+# 显式 --target regression 才会运行，默认生产镜像不包含测试依赖或源码。
+FROM runtime AS regression
+WORKDIR /verify
+COPY pyproject.toml README.md Dockerfile .dockerignore .env.production.example mediadb.sh docker-compose*.yml ./
+COPY doc/PRODUCTION_DEPLOYMENT.md ./doc/
+COPY frontend/package*.json ./frontend/
+COPY backend ./backend
+RUN pip install --no-cache-dir ".[dev]"
+ENV MEDIADB_PROJECT_ROOT=/verify
+CMD ["python", "-m", "pytest", "-q", "--tb=short", "-k", "not test_p0_d_start_scripts_never_kill_occupying_process"]
+
+FROM runtime AS production

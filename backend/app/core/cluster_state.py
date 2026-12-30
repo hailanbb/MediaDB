@@ -1743,6 +1743,16 @@ async def build_aggregated_runtime_telemetry(
     from app.services.mediaflow_metadata import get_mediaflow_mapping_stats
     from app.sources.douban import get_douban_reduction_stats
 
+    from app.sources.neodb import get_neodb_reduction_stats
+
+    neodb_reduction = get_neodb_reduction_stats()
+    remote_neo = worker_meta.get("neodb_reduction_stats") if worker_meta and worker_hb_alive else None
+    if isinstance(remote_neo, dict):
+        for key in neodb_reduction:
+            value = remote_neo.get(key)
+            if type(value) is int and value >= 0:
+                neodb_reduction[key] += value
+
     douban_reduction = {
         k: (dict(v) if isinstance(v, dict) else v) for k, v in get_douban_reduction_stats().items()
     }
@@ -1795,6 +1805,7 @@ async def build_aggregated_runtime_telemetry(
         "pool_active": dict(eff_q.get("pool_active") or {"fast": 0, "bulk": 0}),
         "recovery_metrics": dict(eff_q.get("recovery_metrics") or {}),
         "douban_reduction": douban_reduction,
+        "neodb_reduction": neodb_reduction,
         "mediaflow_mapping": mf_mapping,
     }
 
@@ -1815,6 +1826,7 @@ async def build_aggregated_runtime_telemetry(
         "adjudication_healing": adjudication_healing,
         "efficiency_metrics": efficiency_metrics,
         "douban_reduction": douban_reduction,
+        "neodb_reduction": neodb_reduction,
         "mediaflow_mapping": mf_mapping,
         "emby_last_auto_sync": emby_auto_raw if isinstance(emby_auto_raw, dict) else {},
         "emby_staged_reeval": emby_reeval_raw if isinstance(emby_reeval_raw, dict) else {},

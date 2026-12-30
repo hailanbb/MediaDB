@@ -400,9 +400,9 @@ async def test_d03_fixed_work_sampling_monotonicity_and_local_dual_calc_quality(
             "genres": [{"name": "Drama"}],
             "seasons": [
                 {"season_number": 0, "name": "特别篇", "air_date": "2022-01-01", "episode_count": 1, "overview": "SP"},
-                {"season_number": 1, "name": "第一季", "air_date": "2022-01-01", "episode_count": 3, "overview": "S1"},
-                {"season_number": 2, "name": "第二季", "air_date": "2023-01-01", "episode_count": 2, "overview": "S2"},
-                {"season_number": 3, "name": "第三季", "air_date": "2026-12-01", "episode_count": 4, "overview": "S3"},
+                {"id": 701, "season_number": 1, "name": "第一季", "air_date": "2022-01-01", "episode_count": 3, "overview": "S1"},
+                {"id": 702, "season_number": 2, "name": "第二季", "air_date": "2023-01-01", "episode_count": 2, "overview": "S2"},
+                {"id": 703, "season_number": 3, "name": "第三季", "air_date": "2026-12-01", "episode_count": 4, "overview": "S3"},
             ],
         }
 

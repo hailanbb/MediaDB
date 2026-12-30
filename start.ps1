@@ -7,10 +7,6 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Set-Location $PSScriptRoot
 
-if (-not (Test-Path ".env")) {
-    Copy-Item ".env.example" ".env"
-}
-
 if ([string]::IsNullOrWhiteSpace($BindHost)) {
     $BindHost = if ($env:MEDIADB_HOST) { $env:MEDIADB_HOST } else { "127.0.0.1" }
 }
@@ -23,6 +19,19 @@ $baseUrl = "http://${probeHost}:${Port}"
 
 # 仅探测端口状态，绝不强行结束任何监听进程
 $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+# CIM 在受限环境可能无法列出监听者，仅对本机启动端口补做连接检测。
+if ($listeners.Count -eq 0 -and $probeHost -in @("localhost", "127.0.0.1", "::1")) {
+    $client = [System.Net.Sockets.TcpClient]::new()
+    try {
+        if ($client.ConnectAsync($probeHost, $Port).Wait(1000) -and $client.Connected) {
+            $listeners = @([PSCustomObject]@{ OwningProcess = $null })
+        }
+    } catch [System.AggregateException] {
+        # 端口未监听
+    } finally {
+        $client.Dispose()
+    }
+}
 if ($listeners.Count -gt 0) {
     $isMediaDB = $false
     try {
@@ -43,6 +52,7 @@ if ($listeners.Count -gt 0) {
 
     $owners = @()
     foreach ($conn in $listeners) {
+        if ($null -eq $conn.OwningProcess) { $owners += "PID 未知"; continue }
         $ownerPid = $conn.OwningProcess
         $procName = "unknown"
         try {
@@ -59,6 +69,10 @@ if ($listeners.Count -gt 0) {
     Write-Host "  .\start.ps1 -BindHost 127.0.0.1 -Port 8001" -ForegroundColor Yellow
     Write-Host "  或通过环境变量 MEDIADB_PORT / MEDIADB_HOST 指定监听地址与端口" -ForegroundColor Yellow
     exit 1
+}
+
+if (-not (Test-Path ".env")) {
+    Copy-Item ".env.example" ".env"
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan

@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any
 
+from app.core.limiter import rate_circuit_manager
 from app.core.text_utils import contains_japanese_kana, parse_datetime_cst, to_simplified
 from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchError
 
@@ -163,7 +164,10 @@ class BangumiClient(BaseSourceClient):
             operation="bangumi_subject",
             task_deadline=task_deadline,
         )
-        assert isinstance(data, dict)
+        if not isinstance(data, dict) or str(data.get("id")) != str(subject_id):
+            rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_subject", reason="id_mismatch")
+            raise SourceFetchError("bangumi", "Bangumi 主体身份不符", operation="bangumi_subject", error_kind="id_mismatch")
+        rate_circuit_manager.confirm_business_success("bangumi", operation="bangumi_subject")
         return data
 
     async def fetch_episodes(
@@ -270,6 +274,8 @@ class BangumiClient(BaseSourceClient):
                 # 本轮达到单轮新抓页数上限：保留已验证分片与 next_offset，留待下一轮继续向后推进
                 break
 
+            if pages_fetched:
+                rate_circuit_manager.confirm_business_success("bangumi", operation="bangumi_episodes", recover=False)
             offset = p_idx * eff_limit
             tp0 = time.perf_counter()
             try:
@@ -295,6 +301,7 @@ class BangumiClient(BaseSourceClient):
                     operation="bangumi_episodes",
                     error_kind="invalid_payload",
                 )
+                rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_episodes", reason="invalid_page")
                 return _fallback_or_raise(bad_exc, interrupted_page=p_idx, reason_code="invalid_page_payload")
 
             chunk = list(data.get("data") or [])
@@ -339,6 +346,7 @@ class BangumiClient(BaseSourceClient):
                     operation="bangumi_episodes",
                     error_kind="incomplete_page_boundary",
                 )
+                rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_episodes", reason="invalid_page")
                 return _fallback_or_raise(bnd_exc, interrupted_page=p_idx, reason_code="page_boundary_incomplete")
 
             pages_map[p_idx] = chunk
@@ -354,6 +362,7 @@ class BangumiClient(BaseSourceClient):
                 operation="bangumi_episodes",
                 error_kind="missing_total_end_marker",
             )
+            rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_episodes", reason="invalid_page")
             return _fallback_or_raise(miss_exc, interrupted_page=p_idx, reason_code="missing_total_unreliable")
 
         eff_total = int(known_total or 0)
@@ -399,8 +408,11 @@ class BangumiClient(BaseSourceClient):
                 operation="bangumi_episodes",
                 error_kind="invalid_pagination",
             )
+            rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_episodes", reason="invalid_page")
             return _fallback_or_raise(dup_exc, interrupted_page=p_idx, reason_code=valid_reason)
 
+        if pages_fetched:
+            rate_circuit_manager.confirm_business_success("bangumi", operation="bangumi_episodes")
         # 全部分页均已按真实 total 验证通过并完整组装
         if eff_total > 0:
             _save_partial_verified_cache()
@@ -440,6 +452,7 @@ class BangumiClient(BaseSourceClient):
                 task_deadline=task_deadline,
             )
             if not isinstance(data, list):
+                rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_characters", reason="invalid_payload")
                 raise SourceFetchError(
                     self.source_name,
                     "Bangumi 角色接口返回非列表结构",
@@ -447,6 +460,7 @@ class BangumiClient(BaseSourceClient):
                     retryable=False,
                     error_kind="invalid_payload",
                 )
+            rate_circuit_manager.confirm_business_success("bangumi", operation="bangumi_characters")
             return list(data)
         except CircuitOpenError:
             raise
@@ -470,6 +484,7 @@ class BangumiClient(BaseSourceClient):
                 task_deadline=task_deadline,
             )
             if not isinstance(data, list):
+                rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_persons", reason="invalid_payload")
                 raise SourceFetchError(
                     self.source_name,
                     "Bangumi 制作人员接口返回非列表结构",
@@ -477,6 +492,7 @@ class BangumiClient(BaseSourceClient):
                     retryable=False,
                     error_kind="invalid_payload",
                 )
+            rate_circuit_manager.confirm_business_success("bangumi", operation="bangumi_persons")
             return list(data)
         except CircuitOpenError:
             raise

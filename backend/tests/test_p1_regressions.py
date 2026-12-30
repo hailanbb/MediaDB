@@ -479,6 +479,22 @@ async def test_p1_f1_query_counts_and_500_batch_summary_benchmark(p1_env):
     finally:
         event.remove(sync_engine, "before_cursor_execute", _count_sql)
 
+    # 同一批输入的完整和精简结果保持顺序、去重、空缺及日期语义。
+    full, compact = [
+        (await client.post("/api/v1/works/batch-summary",
+                           json={"tmdb_ids": [900002, 900001, 900002, 999999], "compact": mode},
+                           headers={"X-API-Key": API_KEY})).json()
+        for mode in (False, True)
+    ]
+    assert full["missing_tmdb_ids"] == compact["missing_tmdb_ids"] == [999999]
+    assert list(full["items"]) == list(compact["items"]) == ["900002", "900001"]
+    detail = full["items"]["900002"]
+    assert detail["first_air_date"] == "2026-01-01" and detail["original_title"] == "Bench Show 002"
+    assert detail["category_group"] == "tv" and detail["sub_category"] == "国产剧"
+    brief = compact["items"]["900002"]
+    assert brief["data_version"] == 2 and brief["title"] == "基准剧集002" and "genres" not in brief
+    assert brief == {k: detail[k] for k in brief}
+
     # 500 作品 batch-summary 预热 5 次 + 实测 100 次
     payload = {"media_type": "tv", "tmdb_ids": [900000 + i for i in range(1, 501)]}
     for _ in range(5):
@@ -690,7 +706,7 @@ async def test_p1_f2_no_duplicate_tmdb_detail_fetch_on_new_ingest(p1_env, monkey
             "external_ids": {},
             "credits": {"cast": [], "crew": []},
             "seasons": [
-                {"season_number": 1, "name": "第 1 季", "air_date": "2024-01-01", "episode_count": 1},
+                {"id": 701, "season_number": 1, "name": "第 1 季", "air_date": "2024-01-01", "episode_count": 1},
             ],
         }
 

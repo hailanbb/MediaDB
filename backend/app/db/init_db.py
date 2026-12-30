@@ -131,6 +131,8 @@ def build_default_runtime_config() -> dict[str, Any]:
             "patrol_batch_limit": 50,
             "targeted_ingest_mode": "observe",
             "targeted_ingest_sample_percent": 100,
+            "tmdb_history_season_mode": "inherit",
+            "tmdb_history_season_percent": 0,
             "pt_adjudication_mode": "active",
             "queue_fair_wake_enabled": True,
             "douban_subresource_reuse_days": 7,

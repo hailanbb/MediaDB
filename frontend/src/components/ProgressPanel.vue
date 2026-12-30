@@ -55,6 +55,7 @@ const trend = computed(() => scheduler.value?.recheck_trend)
 const etaGuard = computed(() => trend.value?.eta_guard || {})
 const duePressure = computed(() => trend.value?.due_pressure || {})
 const embyGate = computed(() => props.dashboard?.emby_expansion_gate || scheduler.value?.emby_expansion_gate || {})
+const audit = computed(() => scheduler.value?.patrol_audit || {})
 const embyAutoSync = computed(() => props.dashboard?.emby_last_auto_sync || {})
 const embyStagedReeval = computed(() => props.dashboard?.emby_staged_reeval || {})
 const windows = computed(() => trend.value?.windows || [])
@@ -382,7 +383,18 @@ async function show(which: Kind, next = 1) {
           开放缺口 <strong>{{ n(a.open_gaps_total) }}</strong> 项（暂停 {{ n(a.paused_gaps_total) }} 项）·
           今日首次进入 <strong>{{ n(a.net_healing_today?.first_entered_works) }}</strong> /
           重开 <strong>{{ n(a.net_healing_today?.reopened_works) }}</strong> /
-          曾恢复 <strong>{{ n(a.net_healing_today?.recovered_works_count) }}</strong> 部。
+          曾恢复 <strong>{{ n(a.net_healing_today?.recovered_works_count) }}</strong> 部，
+          共 {{ n(a.net_healing_today?.recovered_events_count) }} 次恢复。
+        </p>
+        <p v-if="online && audit.sampled_at">
+          近一小时重开 {{ n(audit.reopened_1h) }} 次。
+          <span v-if="audit.gap_age_p95_seconds?.other != null">非子资源缺口年龄 P95 为 {{ age(audit.gap_age_p95_seconds.other) }}。</span>
+          <span v-if="audit.gap_flow?.difference">未解决缺口与流量账相差 {{ n(Math.abs(audit.gap_flow.difference)) }} 项，需核对。</span>
+        </p>
+        <p v-if="online && audit.last_release">
+          Emby 上批放行 {{ n(audit.last_release.enqueued) }} 部。
+          <span v-if="audit.last_release.matched">已结算 {{ n(audit.last_release.settled) }} 部，当前严格完成 {{ n(audit.last_release.strict_ready_now) }} 部。</span>
+          <span v-else>批次明细尚未对齐，暂不计算结算率。</span>
         </p>
         <p>
           <button type="button" @click="openGapBreakdown">来源 × 缺口 × 年龄与多窗情景钻取 →</button>

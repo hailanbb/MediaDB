@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
 import logging
@@ -26,6 +27,7 @@ _STATS_LOCK = threading.Lock()
 _STORAGE_STATS_CACHE: dict[str, dict[str, int]] = {}
 _RECONCILE_IN_FLIGHT: set[str] = set()
 _LAST_RECONCILE_DURATION_MS: float | None = None
+_LAST_ATTEMPTS: dict[str, dict[str, Any]] = {}
 _POSTER_VERSIONS: dict[tuple[str, str], str] = {}
 _VERSION_SEQ = 0
 
@@ -57,8 +59,10 @@ def get_reconcile_status() -> dict[str, Any]:
         dur_ms = float(entry["reconcile_duration_ms"])
     reconciled_at = None
     if entry is not None:
-        reconciled_at = entry.get("last_reconciled_at") or entry.get("checked_at")
+        reconciled_at = entry.get("last_reconciled_at")
     return {
+        "last_attempt": _LAST_ATTEMPTS.get(root_key),
+        "last_delta_at": (entry or {}).get("last_delta_at"),
         "last_reconcile_duration_ms": dur_ms,
         "last_reconciled_at": int(reconciled_at) if reconciled_at is not None else None,
         "scanning": is_scanning,
@@ -86,6 +90,21 @@ def _posters_root_key() -> str:
 
 def _stats_persist_file() -> Path:
     return get_settings().resolved_data_dir / ".poster_storage_stats.json"
+
+
+@contextmanager
+def _stats_write_guard():
+    """Linux 容器在本机共享数据卷序列化快照读改写，不在 NAS 上加锁。"""
+    with _STATS_LOCK:
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+        path = _stats_persist_file().with_suffix(".lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
 
 def _persist_storage_stats_entry(entry: dict[str, int]) -> None:
@@ -121,6 +140,8 @@ def _load_persisted_storage_stats() -> dict[str, int] | None:
             out_entry["last_reconciled_at"] = int(data["last_reconciled_at"])
         if data.get("reconcile_duration_ms") is not None:
             out_entry["reconcile_duration_ms"] = int(data["reconcile_duration_ms"])
+        if data.get("last_delta_at") is not None:
+            out_entry["last_delta_at"] = int(data["last_delta_at"])
         return out_entry
     except Exception:
         return None
@@ -236,12 +257,8 @@ def _apply_storage_delta(is_people: bool, delta_count: int, delta_bytes: int) ->
     if delta_count == 0 and delta_bytes == 0:
         return
     root_key = _posters_root_key()
-    with _STATS_LOCK:
-        entry = _STORAGE_STATS_CACHE.get(root_key)
-        if entry is None:
-            entry = _load_persisted_storage_stats()
-            if entry is not None:
-                _STORAGE_STATS_CACHE[root_key] = entry
+    with _stats_write_guard():
+        entry = dict(_load_persisted_storage_stats() or _STORAGE_STATS_CACHE.get(root_key) or {}) or None
         if entry is None:
             entry = {
                 "work_posters_count": 0,
@@ -256,6 +273,8 @@ def _apply_storage_delta(is_people: bool, delta_count: int, delta_bytes: int) ->
             entry["work_posters_count"] = max(0, entry["work_posters_count"] + delta_count)
         entry["poster_bytes"] = max(0, entry["poster_bytes"] + delta_bytes)
         entry["checked_at"] = int(time.time())
+        entry["last_delta_at"] = time.time_ns()
+        _STORAGE_STATS_CACHE[root_key] = entry
         _persist_storage_stats_entry(dict(entry))
 
 
@@ -616,7 +635,11 @@ def reconcile_storage_stats() -> dict[str, Any]:
     work_posters = 0
     people_posters = 0
     poster_bytes = 0
-    if root_dir.exists():
+    baseline = _load_persisted_storage_stats() or _STORAGE_STATS_CACHE.get(root_key) or {}
+    errors = 0
+    if not root_dir.is_dir():
+        errors += 1
+    else:
         stack: list[tuple[str, bool]] = [(root_key, False)]
         while stack:
             cur_dir, cur_is_people = stack.pop()
@@ -635,9 +658,9 @@ def reconcile_storage_stats() -> dict[str, Any]:
                                 else:
                                     work_posters += 1
                         except OSError:
-                            continue
+                            errors += 1
             except OSError:
-                continue
+                errors += 1
     dur_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     now_ts = int(time.time())
     entry = {
@@ -648,10 +671,26 @@ def reconcile_storage_stats() -> dict[str, Any]:
         "last_reconciled_at": now_ts,
         "reconcile_duration_ms": int(round(dur_ms)),
     }
-    with _STATS_LOCK:
+    with _stats_write_guard():
+        latest = _load_persisted_storage_stats() or _STORAGE_STATS_CACHE.get(root_key) or {}
+        changed = latest.get("last_delta_at") != baseline.get("last_delta_at")
+        empty_mount = work_posters + people_posters == 0 and bool(latest.get("poster_bytes"))
+        attempt = {
+            "at": now_ts, "duration_ms": dur_ms, "read_errors": errors,
+            "changed_during_scan": changed, "unexpected_empty": empty_mount,
+            "complete": not (errors or changed or empty_mount),
+        }
+        _LAST_ATTEMPTS[root_key] = attempt
+        if not attempt["complete"]:
+            logger.warning("海报盘点未完成，保留可信基线 %s", attempt)
+            return {**_format_stats_payload(latest or entry, source="partial"), **attempt}
+        attempt["corrections"] = {key: entry[key] - latest.get(key, 0)
+                                  for key in ("poster_bytes", "people_posters_count", "work_posters_count")}
+        if latest.get("last_delta_at"):
+            entry["last_delta_at"] = latest["last_delta_at"]
         _STORAGE_STATS_CACHE[root_key] = entry
         _LAST_RECONCILE_DURATION_MS = dur_ms
-    _persist_storage_stats_entry(entry)
+        _persist_storage_stats_entry(entry)
     out = _format_stats_payload(entry, scanning=False, source="reconciled")
     out["reconcile_duration_ms"] = dur_ms
     return out
@@ -674,9 +713,9 @@ def get_storage_stats() -> dict[str, Any]:
     with _STATS_LOCK:
         entry = _STORAGE_STATS_CACHE.get(root_key)
         is_scanning = root_key in _RECONCILE_IN_FLIGHT
-        if entry is not None:
-            return _format_stats_payload(entry, scanning=is_scanning, source="memory")
     persisted = _load_persisted_storage_stats()
+    if entry and (not persisted or entry == persisted):
+        return _format_stats_payload(entry, scanning=is_scanning, source="memory")
     if persisted is not None:
         with _STATS_LOCK:
             _STORAGE_STATS_CACHE[root_key] = persisted

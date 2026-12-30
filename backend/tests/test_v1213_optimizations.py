@@ -910,8 +910,8 @@ async def test_t7_tmdb_stable_finished_en_versioned_reuse_and_unique_request_acc
             "status": "Returning Series",
             "genres": [{"name": "Drama"}],
             "seasons": [
-                {"season_number": 1, "name": "S1", "air_date": "2022-01-01", "episode_count": 3, "overview": "完结季"},
-                {"season_number": 2, "name": "S2", "air_date": "2026-12-01", "episode_count": 3, "overview": "在播季"},
+                {"id": 701, "season_number": 1, "name": "S1", "air_date": "2022-01-01", "episode_count": 3, "overview": "完结季"},
+                {"id": 702, "season_number": 2, "name": "S2", "air_date": "2026-12-01", "episode_count": 3, "overview": "在播季"},
             ],
         }
 

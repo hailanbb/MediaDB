@@ -22,15 +22,18 @@ from app.services.mediaflow_metadata import get_mediaflow_mapping_stats
 from app.services.scheduler import patrol_scheduler
 from app.sources.base import close_shared_source_clients
 from app.sources.douban import get_douban_reduction_stats
+from app.sources.neodb import get_neodb_reduction_stats
 
 logger = logging.getLogger("mediadb.worker")
 
 
 def _touch_heartbeat(path: Path) -> None:
     try:
-        path.write_text(str(int(time.time())), encoding="utf-8")
-    except OSError:
-        pass
+        tmp = path.with_suffix(".heartbeat.tmp")
+        tmp.write_text(str(int(time.time())), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("无法更新容器心跳 %s (%s)", path.name, type(exc).__name__)
 
 
 async def _wait_inflight_drain(timeout_sec: float = 30.0) -> None:
@@ -100,6 +103,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
             "queue_status": qst,
             "sources_health": rate_circuit_manager.snapshot_status(),
             "douban_reduction_stats": get_douban_reduction_stats(),
+            "neodb_reduction_stats": get_neodb_reduction_stats(),
             "mediaflow_mapping_stats": get_mediaflow_mapping_stats(),
         },
         mark_success=True,
@@ -143,6 +147,7 @@ async def run_worker_role(poll_interval: float = 3.0, drain_timeout: float = 30.
                     "queue_status": qst,
                     "sources_health": rate_circuit_manager.snapshot_status(),
                     "douban_reduction_stats": get_douban_reduction_stats(),
+                    "neodb_reduction_stats": get_neodb_reduction_stats(),
                     "mediaflow_mapping_stats": get_mediaflow_mapping_stats(),
                 },
                 mark_success=not bool(poll_err),

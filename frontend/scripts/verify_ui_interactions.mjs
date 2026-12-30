@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import ts from 'typescript'
+import vm from 'node:vm'
 
 const root = path.resolve(import.meta.dirname, '..')
 const detailVue = fs.readFileSync(path.join(root, 'src/components/WorkDetailView.vue'), 'utf8')
@@ -280,4 +282,36 @@ assert.ok(
   'v1.2.16 前端必须实现 401 全局事件通知、静默轮询即刻停表退登与低优先级后台轮询'
 )
 
+// 在隔离上下文执行实际请求及轮询函数，不使用浏览器会话或网络。
+const polling = dashRawVue.slice(dashRawVue.indexOf('function stopPolling()'), dashRawVue.indexOf('function onVisibilityChange()'))
+const program = ts.transpileModule(apiTs + '\n' + polling, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText
+let sessionPresent = true
+let requests = 0
+const notices = []
+const stopped = []
+const sandbox = vm.createContext({
+  exports: {}, Headers, FormData, Response, CustomEvent,
+  window: {
+    dispatchEvent: e => notices.push(e.type),
+    clearInterval: id => stopped.push(id),
+  },
+  localStorage: {
+    getItem: () => sessionPresent ? 'simulated' : '',
+    removeItem: () => { sessionPresent = false },
+  },
+  fetch: async () => { requests++; return new Response(null, { status: 401 }) },
+  silentRefreshing: { value: false }, refreshFailed: { value: false }, loading: { value: false },
+  pollTimer: 1, emit: () => {},
+})
+vm.runInContext(program, sandbox)
+await Promise.all([sandbox.loadDashboard(true), sandbox.loadDashboard(true)])
+await sandbox.loadDashboard(true)
+await sandbox.loadDashboard(true)
+assert.equal(requests, 1)
+assert.equal(sessionPresent, false)
+assert.deepEqual(stopped, [1])
+assert.deepEqual(notices, ['mediadb:unauthorized'])
+assert.ok(settingsVue.includes('tmdb_history_season_percent') && progressVue.includes('strict_ready_now'))
 console.log('UI_INTERACTION_REGRESSIONS_OK')

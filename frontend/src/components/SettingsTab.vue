@@ -148,6 +148,8 @@ function normalizeRuntimeSection(rtCfg: any) {
       patrol_batch_limit: 50,
       targeted_ingest_mode: 'observe',
       targeted_ingest_sample_percent: 100,
+      tmdb_history_season_mode: 'inherit',
+      tmdb_history_season_percent: 0,
       pt_adjudication_mode: 'active',
       queue_fair_wake_enabled: true,
       douban_subresource_reuse_days: 7,
@@ -156,6 +158,8 @@ function normalizeRuntimeSection(rtCfg: any) {
     }
   } else {
     if (out.scheduler.patrol_batch_limit === undefined) out.scheduler.patrol_batch_limit = 50
+    out.scheduler.tmdb_history_season_mode ??= 'inherit'
+    out.scheduler.tmdb_history_season_percent ??= 0
     if (!out.scheduler.targeted_ingest_mode) out.scheduler.targeted_ingest_mode = 'observe'
     if (out.scheduler.targeted_ingest_sample_percent === undefined) out.scheduler.targeted_ingest_sample_percent = 100
     if (!out.scheduler.pt_adjudication_mode) out.scheduler.pt_adjudication_mode = 'active'
@@ -903,6 +907,20 @@ onMounted(loadSettings)
         <div class="field">
           <label>定向采集固定作品抽样比例（0~100%）</label>
           <input v-model.number="runtimeCfg.scheduler.targeted_ingest_sample_percent" type="number" min="0" max="100" />
+        </div>
+        <div class="field">
+          <label for="history-season-mode">TMDB 完结季策略</label>
+          <select id="history-season-mode" v-model="runtimeCfg.scheduler.tmdb_history_season_mode">
+            <option value="inherit">沿用当前策略，严格校验季身份</option>
+            <option value="off">关闭自动跳季和英文复用</option>
+            <option value="pilot">仅试点完结季，自动巡检不缩减来源</option>
+          </select>
+        </div>
+        <div class="field" v-if="runtimeCfg.scheduler.tmdb_history_season_mode === 'pilot'">
+          <label for="history-season-percent">合格作品固定分组比例</label>
+          <select id="history-season-percent" v-model.number="runtimeCfg.scheduler.tmdb_history_season_percent">
+            <option v-for="pct in [0, 5, 20, 100]" :key="pct" :value="pct">{{ pct }}%</option>
+          </select>
         </div>
         <div class="field">
           <label for="sched-pt-mode">PT 集数裁决灰度模式</label>

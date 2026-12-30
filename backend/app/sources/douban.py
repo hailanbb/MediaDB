@@ -393,12 +393,6 @@ class DoubanClient(BaseSourceClient):
                     if returned_did != expected_did:
                         _DOUBAN_REDUCTION_STATS["subject_id_mismatch_rejected"] += 1
                         rate_circuit_manager.record_business_rejection("douban", operation="douban_subject", reason="id_mismatch")
-                        rate_circuit_manager.record_failure(
-                            "douban",
-                            f"豆瓣详情 ID 错配 expected={expected_did} got={returned_did}",
-                            operation="douban_subject",
-                            error_class="id_mismatch",
-                        )
                         raise SourceFetchError(
                             "douban",
                             f"豆瓣详情返回 ID 错配 (请求={expected_did}, 返回={returned_did})",
@@ -452,6 +446,7 @@ class DoubanClient(BaseSourceClient):
                             retryable=False,
                             error_kind="missing_required_fields",
                         )
+                    rate_circuit_manager.confirm_business_success("douban", operation="douban_subject")
                     subj_now_iso = datetime.now(timezone.utc).isoformat()
                     data["_subject_last_success_at"] = subj_now_iso
                     data["_subject_attempted_at"] = subj_now_iso
@@ -651,6 +646,7 @@ class DoubanClient(BaseSourceClient):
             _DOUBAN_DOUBLE_404_BACKOFF.pop(backoff_key, None)
             subj_now_iso = datetime.now(timezone.utc).isoformat()
             rate_circuit_manager.record_channel_hit("douban", "web_fallback_ok")
+            rate_circuit_manager.confirm_business_success("douban", operation="douban_web_subject")
             return {
                 "channel": "web",
                 "raw": {
@@ -714,6 +710,7 @@ class DoubanClient(BaseSourceClient):
             # v1.2.15 P0-C：先记尝试原因与来源，actually_sent 下移到真实发出请求边界，消除被限流/预检拦截导致的 sent 虚高
             record_douban_search_telemetry(search_reason=search_reason, task_origin=task_origin, actually_sent=False)
 
+        sent_search = False
         fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
         inflight_map[sf_key] = fut
         try:
@@ -727,19 +724,16 @@ class DoubanClient(BaseSourceClient):
                     operation="douban_search",
                 )
                 if search_reason or task_origin:
+                    sent_search = True
                     record_douban_search_telemetry(search_reason=search_reason, actually_sent=True, sent_only=True)
             except SourceFetchError as s_exc:
                 if (search_reason or task_origin) and bool(getattr(s_exc, "request_sent", True)):
+                    sent_search = True
                     record_douban_search_telemetry(search_reason=search_reason, actually_sent=True, sent_only=True)
                 raise
             if not isinstance(data, dict) or "items" not in data or not isinstance(data.get("items"), list):
                 err_msg = "豆瓣搜索返回结构异常（缺少 items 列表）"
-                rate_circuit_manager.record_failure(
-                    "douban",
-                    err_msg,
-                    operation="douban_search",
-                    error_class="invalid_payload",
-                )
+                rate_circuit_manager.record_business_rejection("douban", operation="douban_search", reason="invalid_payload")
                 raise SourceFetchError("douban", err_msg, operation="douban_search", error_kind="invalid_payload")
             items = data.get("items") or []
             out: list[dict[str, Any]] = []
@@ -764,17 +758,15 @@ class DoubanClient(BaseSourceClient):
                 # v1.2.14 P0-2(1)：搜索返回非空但候选条目全坏时进入可诊断异常，严禁伪装为空列表写入无匹配负缓存
                 _DOUBAN_REDUCTION_STATS["search_all_bad_candidates_rejected"] += 1
                 err_msg = f"豆瓣搜索返回 {len(items)} 条结果但全部缺少有效 ID/标题"
-                rate_circuit_manager.record_failure(
-                    "douban",
-                    err_msg,
-                    operation="douban_search",
-                    error_class="invalid_search_candidates",
-                )
+                rate_circuit_manager.record_business_rejection("douban", operation="douban_search", reason="invalid_search_candidates")
                 raise SourceFetchError("douban", err_msg, operation="douban_search", error_kind="invalid_search_candidates")
+            rate_circuit_manager.confirm_business_success("douban", operation="douban_search")
             if not fut.done():
                 fut.set_result(out)
             return copy.deepcopy(out)
         except BaseException as exc:
+            if sent_search:
+                record_douban_search_telemetry(outcome="error")
             if not fut.done():
                 fut.set_exception(exc)
                 _ = fut.exception()

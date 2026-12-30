@@ -55,6 +55,15 @@ _NEODB_REDUCTION_STATS: dict[str, int] = {
     "external_cache_expired": 0,
     "uuid_route_cache_hits": 0,
     "uuid_snapshot_reused_saved": 0,
+    "uuid_bound_checks": 0,
+    "uuid_bypass": 0,
+    "uuid_eligible": 0,
+    "uuid_missing_or_changed": 0,
+    "uuid_expired": 0,
+    "uuid_invalid_timestamp": 0,
+    "uuid_reused_under_6h": 0,
+    "uuid_reused_6h_to_24h": 0,
+    "uuid_reused_over_24h": 0,
     "accepted_202_count": 0,
     "same_key_recheck_202": 0,
     "promoted_202_to_200": 0,
@@ -330,6 +339,7 @@ class NeoDBClient(BaseSourceClient):
                 out["_neodb_resource_kind"] = rkind_ext
                 out["_neodb_final_path"] = urlsplit(res.final_url).path
                 pos_ttl = float(self.cfg.get("external_url_cache_ttl_seconds") or _NEODB_POSITIVE_URL_TTL_SEC)
+                rate_circuit_manager.confirm_business_success("neodb", operation="neodb_fetch_external")
                 _cache_positive_external_url(cache_key, out, ttl_sec=pos_ttl)
                 return out
             if data in (None, {}, []):
@@ -445,14 +455,17 @@ class NeoDBClient(BaseSourceClient):
                         "message": msg[:200],
                         "status_code": 202,
                     }
-                if not isinstance(res.data, dict):
+                if not isinstance(res.data, dict) or not res.data:
+                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="invalid_payload")
                     if used_cache:
                         _NEODB_ROUTE_CACHE.pop(cache_key, None)
                         continue
                     return None
                 out = dict(res.data)
                 canon_ids = _extract_canonical_neodb_ids(out, res.final_url)
-                if canon_ids and norm_uuid not in canon_ids:
+                if not canon_ids or norm_uuid not in canon_ids or (
+                    out.get("uuid") and str(out["uuid"]).strip() != norm_uuid
+                ):
                     _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
                     _NEODB_ROUTE_CACHE.pop(cache_key, None)
                     rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="uuid_mismatch")
@@ -472,11 +485,11 @@ class NeoDBClient(BaseSourceClient):
                     or (is_season and rkind == "movie")
                 )
                 if type_conflict:
+                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="media_type_mismatch")
                     _NEODB_ROUTE_CACHE.pop(cache_key, None)
                     if used_cache:
                         continue
                     _NEODB_REDUCTION_STATS["rejected_mismatch_200"] += 1
-                    rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="media_type_mismatch")
                     raise SourceFetchError(
                         self.source_name,
                         f"NeoDB 条目类型与作品不匹配 (expected={media_type}, got={rkind})",
@@ -500,8 +513,11 @@ class NeoDBClient(BaseSourceClient):
                                 retryable=False,
                                 error_kind="season_mismatch",
                             )
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        rate_circuit_manager.record_business_rejection("neodb", operation="neodb_fetch_uuid", reason="season_mismatch")
+                        raise SourceFetchError("neodb", "NeoDB 季号非法", operation="neodb_fetch_uuid",
+                                               error_kind="season_mismatch", retryable=False) from exc
+                rate_circuit_manager.confirm_business_success("neodb", operation="neodb_fetch_uuid")
                 if f"uuid:{norm_uuid}" in _NEODB_SEEN_202_KEYS:
                     seen_u = _NEODB_SEEN_202_KEYS.pop(f"uuid:{norm_uuid}", None)
                     _NEODB_REDUCTION_STATS["promoted_202_to_200"] += 1

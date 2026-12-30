@@ -1435,6 +1435,8 @@ def evaluate_emby_expansion_gate(
         raw_st = s_info.get("status")
         if not isinstance(raw_st, str) or raw_st != "closed":
             hold_reasons.append(f"核心源 {core_s} 非正常闭合状态 ({raw_st!r})")
+        if s_info.get("pending_business_recovery_op"):
+            hold_reasons.append(f"核心源 {core_s} 尚待原操作业务验证")
         if "coordination_degraded" in s_info and s_info.get("coordination_degraded") is not False:
             hold_reasons.append(f"核心源 {core_s} 处于跨进程协调降级状态")
         if "policy_unsynced" in s_info and s_info.get("policy_unsynced") is not False:
@@ -1687,6 +1689,17 @@ async def compute_emby_effective_release_allowance(
             gate_cap = g_cap
         if observe_rem_minutes > 0 and eligible_count > 0:
             hold_list.append(f"处于前一批自动放行后 {post_release_observe_hours}h 观察期（剩余约 {observe_rem_minutes} 分钟）")
+        if gate_ok and eligible_count > 0 and not hold_list:
+            from app.services.patrol_audit import last_batch_audit
+
+            prior = await last_batch_audit(session, ref_now)
+            if prior:
+                if not prior["matched"]:
+                    hold_list.append("上批放行回执缺少可核对的作业明细")
+                elif prior["settled_pct"] < 95 or prior["counts"].get("failed", 0):
+                    hold_list.append("上批结算不足 95% 或仍有失败项，暂停自动续放")
+                if prior["enqueued"] > prior["allowed"]:
+                    hold_list.append("上批入队数超过决策上限，需人工核对")
         if remaining_24h <= 0 and eligible_count > 0:
             hold_list.append(f"近 24 小时自动放行已达单日上限 ({released_24h}/{daily_release_cap} 部)")
 
@@ -1713,7 +1726,7 @@ async def compute_emby_effective_release_allowance(
         eff_cap = 100
 
     if gate_enforced:
-        caps = [eff_cap, approved_stage_cap, remaining_24h, max(0, int(eligible_count))]
+        caps = [eff_cap, cfg_batch_limit, approved_stage_cap, remaining_24h, max(0, int(eligible_count))]
         if gate_cap is not None:
             caps.append(gate_cap)
         allowed_count = max(0, min(caps))

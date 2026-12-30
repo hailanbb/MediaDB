@@ -739,6 +739,9 @@ class BaseSourceClient:
                 latency_ms=elapsed_ms,
                 operation=operation,
                 lease=lease,
+                defer_business=operation in {"douban_subject", "douban_search", "tmdb_detail",
+                                             "tmdb_season_zh", "tmdb_season_en", "bangumi_subject",
+                                             "bangumi_persons", "bangumi_characters", "bangumi_episodes"},
             )
             return HttpJsonResult(
                 status_code=resp.status_code,
@@ -934,14 +937,25 @@ class BaseSourceClient:
                 final_url=final_url,
             )
 
+        body = resp.text
+        if operation == "douban_web_subject" and (
+            "sec.douban.com" in body.lower() or "检测到有异常请求" in body or "<title>禁止访问</title>" in body
+        ):
+            rate_circuit_manager.record_failure(
+                self.source_name, "豆瓣网页端返回风控拦截页", status_code=resp.status_code,
+                immediate_trip=True, is_risk_block=True, operation=operation, latency_ms=elapsed_ms, lease=lease,
+            )
+            raise SourceFetchError(self.source_name, "豆瓣网页拦截", status_code=resp.status_code,
+                                   is_blocked=True, operation=operation, retryable=True, error_kind="risk_blocked")
         rate_circuit_manager.record_success(
             self.source_name,
             generation=lease.generation,
             latency_ms=elapsed_ms,
             operation=operation,
             lease=lease,
+            defer_business=operation == "douban_web_subject",
         )
-        return resp.status_code, final_url, resp.text
+        return resp.status_code, final_url, body
 
 
 __all__ = [

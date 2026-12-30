@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field, TypeAdapter, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -143,42 +143,30 @@ async def get_season_detail(
     return payload
 
 
-@router.post("/works/batch-summary")
+_BATCH_JSON = TypeAdapter(dict[str, Any])
+
+
+@router.post("/works/batch-summary", response_model=dict[str, Any])
 async def batch_works_summary(
     body: BatchSummaryRequest,
     _key: ApiKey = Depends(require_api_key),
     session: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> Response:
     """MediaFlow 千剧高频巡检接口：纯列投影查询 works + seasons 物化列，免 ORM 实例构造且免 JOIN 分集表"""
     unique_ids = list(dict.fromkeys(body.tmdb_ids))
-    work_cols = (
-        Work.id,
-        Work.tmdb_id,
-        Work.media_type,
-        Work.category_group,
-        Work.sub_category,
-        Work.title,
-        Work.original_title,
-        Work.en_title,
-        Work.first_air_date,
-        Work.release_year,
-        Work.work_status,
-        Work.end_date,
-        Work.origin_country,
-        Work.genres,
-        Work.episode_run_time,
-        Work.seasons_present,
-        Work.sync_status,
-        Work.needs_recheck,
-        Work.adjudication_summary,
-        Work.data_version,
-        Work.theatrical_date,
-        Work.digital_date,
-        Work.physical_date,
-    )
+    # Core 投影跳过 ORM 行组装。精简响应不读取简介、分类和发行日期等无关列。
+    w = Work.__table__.c
+    work_cols = (w.id, w.tmdb_id, w.media_type, w.title, w.work_status, w.seasons_present,
+                 w.sync_status, w.needs_recheck, w.data_version)
+    if not body.compact:
+        work_cols += (
+            w.category_group, w.sub_category, w.original_title, w.en_title, w.first_air_date, w.release_year,
+            w.end_date, w.origin_country, w.genres, w.episode_run_time, w.adjudication_summary,
+            w.theatrical_date, w.digital_date, w.physical_date,
+        )
     work_rows = (
         await session.execute(
-            select(*work_cols).where(Work.media_type == body.media_type, Work.tmdb_id.in_(unique_ids))
+            select(*work_cols).where(w.media_type == body.media_type, w.tmdb_id.in_(unique_ids))
         )
     ).all()
 
@@ -187,24 +175,25 @@ async def batch_works_summary(
 
     seasons_by_work: dict[int, list[dict[str, Any]]] = {}
     if work_ids:
+        season = Season.__table__.c
         season_cols = (
-            Season.work_id,
-            Season.season_number,
-            Season.season_air_date,
-            Season.total_episodes,
-            Season.season_broadcast_status,
-            Season.continuing_announcement,
-            Season.adjudication_source,
-            Season.regular_episode_count,
-            Season.aired_regular_count,
-            Season.last_episode_air_date,
-            Season.next_episode_air_date,
+            season.work_id,
+            season.season_number,
+            season.season_air_date,
+            season.total_episodes,
+            season.season_broadcast_status,
+            season.continuing_announcement,
+            season.adjudication_source,
+            season.regular_episode_count,
+            season.aired_regular_count,
+            season.last_episode_air_date,
+            season.next_episode_air_date,
         )
         s_rows = (
             await session.execute(
                 select(*season_cols)
-                .where(Season.work_id.in_(work_ids))
-                .order_by(Season.work_id.asc(), Season.season_number.asc())
+                .where(season.work_id.in_(work_ids))
+                .order_by(season.work_id.asc(), season.season_number.asc())
             )
         ).all()
         for sr in s_rows:
@@ -226,53 +215,31 @@ async def batch_works_summary(
 
     found: dict[str, Any] = {}
     missing: list[int] = []
-    compact = bool(body.compact)
     for tid in unique_ids:
-        r = work_by_tmdb.get(tid)
-        if r is None:
+        row = work_by_tmdb.get(tid)
+        if row is None:
             missing.append(tid)
             continue
-        wid = int(r[0])
-        if compact:
-            found[str(tid)] = {
-                "tmdb_id": r[1],
-                "media_type": r[2],
-                "title": r[5],
-                "work_status": r[10],
-                "seasons_present": r[15] or [],
-                "sync_status": r[16],
-                "needs_recheck": bool(r[17]),
-                "data_version": r[19],
-                "seasons": seasons_by_work.get(wid, []),
-            }
-        else:
-            found[str(tid)] = {
-                "tmdb_id": r[1],
-                "media_type": r[2],
-                "category_group": r[3],
-                "sub_category": r[4],
-                "title": r[5],
-                "original_title": r[6],
-                "en_title": r[7],
-                "first_air_date": r[8].isoformat() if r[8] else None,
-                "release_year": r[9],
-                "work_status": r[10],
-                "end_date": r[11].isoformat() if r[11] else None,
-                "origin_country": r[12] or [],
-                "genres": r[13] or [],
-                "episode_run_time": r[14],
-                "seasons_present": r[15] or [],
-                "sync_status": r[16],
-                "needs_recheck": bool(r[17]),
-                "adjudication_summary": r[18],
-                "data_version": r[19],
-                "theatrical_date": r[20].isoformat() if r[20] else None,
-                "digital_date": r[21].isoformat() if r[21] else None,
-                "physical_date": r[22].isoformat() if r[22] else None,
-                "seasons": seasons_by_work.get(wid, []),
-            }
+        wid, tmdb_id, media, title, status, present, sync, recheck, version = row[:9]
+        item = {
+            "tmdb_id": tmdb_id, "media_type": media, "title": title, "work_status": status,
+            "seasons_present": present or [], "sync_status": sync, "needs_recheck": bool(recheck),
+            "data_version": version, "seasons": seasons_by_work.get(wid, []),
+        }
+        if not body.compact:
+            (category, sub, original, english, first, year, end, countries, genres, runtime,
+             adjudication, theatrical, digital, physical) = row[9:]
+            item.update(
+                category_group=category, sub_category=sub, original_title=original, en_title=english,
+                first_air_date=first, release_year=year, end_date=end, origin_country=countries or [],
+                genres=genres or [], episode_run_time=runtime, adjudication_summary=adjudication,
+                theatrical_date=theatrical, digital_date=digital, physical_date=physical,
+            )
+        found[str(tid)] = item
 
-    return {"found_count": len(found), "missing_tmdb_ids": missing, "items": found}
+    # date 由 Pydantic 一次输出 ISO 字符串，避免框架再次递归遍历数千个字典。
+    payload = {"found_count": len(found), "missing_tmdb_ids": missing, "items": found}
+    return Response(_BATCH_JSON.dump_json(payload), media_type="application/json")
 
 
 @router.get("/changes")

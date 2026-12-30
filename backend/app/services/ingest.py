@@ -329,26 +329,25 @@ async def fast_fetch_tmdb_skeleton(
 def _compute_tmdb_season_overview_sig(ov: dict[str, Any] | None) -> str:
     if not isinstance(ov, dict):
         return ""
+    sid = ov.get("season_id", ov.get("id"))
+    count = ov.get("episode_count")
+    sn = ov.get("season_number")
+    if (type(ov.get("tmdb_id")) is not int or ov["tmdb_id"] <= 0
+            or type(sid) is not int or sid <= 0 or ov.get("id", sid) != sid
+            or type(count) is not int or count < 0 or type(sn) is not int or sn <= 0):
+        return ""
     payload = {
-        "episode_count": ov.get("episode_count"),
-        "air_date": ov.get("air_date"),
-        "name": ov.get("name"),
-        "overview": ov.get("overview"),
+        "work": ov.get("tmdb_id"), "season_id": sid, "season_number": sn,
+        "episode_count": count, "air_date": ov.get("season_air_date", ov.get("air_date")),
+        "name": ov.get("season_name", ov.get("name")),
+        "overview": ov.get("season_overview", ov.get("overview")),
     }
-    return compute_payload_sha256(payload)[:16]
+    return "v2:" + compute_payload_sha256(payload)[:24]
 
 
 def _is_season_fresh_enough(comp_info: dict[str, Any], *, now_utc: datetime, max_age_days: int = 30) -> bool:
-    raw_ts = comp_info.get("last_complete_sync_at")
-    if not raw_ts:
-        return True
-    try:
-        dt = datetime.fromisoformat(str(raw_ts))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return (now_utc - dt) < timedelta(days=max(7, int(max_age_days)))
-    except ValueError:
-        return True
+    stamp = _parse_valid_aware_past_dt(comp_info.get("last_complete_sync_at"), now_utc=now_utc)
+    return stamp is not None and timedelta(0) <= now_utc - stamp < timedelta(days=max_age_days)
 
 
 def _is_tmdb_season_stable_skippable(
@@ -378,19 +377,16 @@ def _is_tmdb_season_stable_skippable(
         return False, "adjudication_dispute"
     pt_ev = existing_season_info.get("pt_evidence") or {}
     comp = pt_ev.get("_completeness") if isinstance(pt_ev, dict) else None
-    if isinstance(comp, dict):
-        if comp.get("complete") is False or comp.get("failed_sources"):
-            return False, "incomplete_or_failed_prev"
-        if not _is_season_fresh_enough(comp, now_utc=now_utc, max_age_days=30):
-            return False, "freshness_audit_due"
-        prev_sig = str(comp.get("tmdb_overview_sig") or "")
-        cur_sig = _compute_tmdb_season_overview_sig(tmdb_overview)
-        if prev_sig and cur_sig and prev_sig != cur_sig:
-            return False, "tmdb_overview_sig_changed"
-    # 若尚无历史 tmdb_overview_sig，则与同源 TMDB 季快照中的原集数比较（绝不与融合后字段混比）
-    ov_ep_cnt = (tmdb_overview or {}).get("episode_count")
-    snap_ep_cnt = len(existing_tmdb_snap_norm.get("episodes") or [])
-    if ov_ep_cnt and snap_ep_cnt and int(ov_ep_cnt) != snap_ep_cnt:
+    if not isinstance(comp, dict) or comp.get("complete") is not True or comp.get("failed_sources"):
+        return False, "incomplete_or_failed_prev"
+    if not _is_season_fresh_enough(comp, now_utc=now_utc):
+        return False, "freshness_audit_due"
+    sig = _compute_tmdb_season_overview_sig(tmdb_overview)
+    if not sig or comp.get("tmdb_overview_sig") != sig or (tmdb_overview or {}).get("season_number") != sn:
+        return False, "tmdb_overview_sig_changed"
+    if any((existing_season_info.get("field_locks") or {}).get(k) for k in ("total_episodes", "episodes", "season_air_date", "season_number")):
+        return False, "locked_season"
+    if (tmdb_overview or {}).get("episode_count") != len(existing_tmdb_snap_norm["episodes"]):
         return False, "tmdb_same_source_ep_count_changed"
     return True, "stable_finished"
 
@@ -847,6 +843,16 @@ async def enrich_work_full(
     sample_percent = int(targeted_decision["sample_percent"])
     sampled_in = bool(targeted_decision["sampled_in"])
     plan_origin = str(targeted_decision["plan_origin"])
+    history_mode = sched_cfg.get("tmdb_history_season_mode", "inherit")
+    history_pct = sched_cfg.get("tmdb_history_season_percent", 0)
+    history_eligible = (
+        media_type == "tv" and plan_origin == "auto_patrol" and not is_work_airing
+        and not is_first_ingest and not force_all_seasons and not dispute_gap_seasons
+        and not any(work_ctx["field_locks"].values()) and not any(ext_locks_work.values())
+        and not any(ext_locks_season.values())
+    )
+    history_sample = (history_mode == "pilot" and history_eligible and type(history_pct) is int
+                      and history_pct in (5, 20, 100) and is_work_in_targeted_sample(media_type, tmdb_id, history_pct))
     stale_auto_scope_reverted = bool(targeted_decision["stale_auto_scope_reverted"])
     explicit_targeted_scope = bool(targeted_decision["explicit_targeted_scope"])
     scope_targets: list[tuple[str, str, int]] = list(targeted_decision["scope_targets"])
@@ -1071,7 +1077,7 @@ async def enrich_work_full(
                 if _aux not in cooling_aux_skipped:
                     cooling_aux_skipped.append(_aux)
     # T3 保鲜保底“仅核验变化字段”：当作品所有辅助源均在有效验证期内且非在播时，保底任务不重复冲击已验证未过期的慢辅助源
-    if bool(scope_dict.get("verify_changed_only")) and scope_trigger == "patrol_freshness" and not is_work_airing and not open_gaps_ctx:
+    if history_mode == "inherit" and bool(scope_dict.get("verify_changed_only")) and scope_trigger == "patrol_freshness" and not is_work_airing and not open_gaps_ctx:
         for _f_aux in ("douban", "neodb", "bangumi"):
             if _f_aux in reusable_verified_sources and _f_aux in allowed:
                 allowed.discard(_f_aux)
@@ -1102,6 +1108,7 @@ async def enrich_work_full(
     existing_subresource_fields_by_season: dict[int, set[str]] = {}
     douban_double_404_facts: list[dict[str, Any]] = []
     tmdb_unbroadcast_seasons: dict[int, datetime] = {}
+    reservation_skips: dict[int, datetime] = {}
     tmdb_new_seasons_detected = False
     no_match_cache_reused_sources: set[str] = set()
     mapping_backoff_skipped_sources: set[str] = set()
@@ -1313,6 +1320,9 @@ async def enrich_work_full(
                             errors.setdefault("tmdb_seasons", {})[str(req_sn)] = f"TMDB 总览不存在第 {req_sn} 季，未获验证证据"
 
                 seasons_to_fetch: list[int] = []
+                reservations = {v["season_number"]: v for v in verif_facts_ctx
+                                if v["source"] == "tmdb" and v["resource_kind"] == "season"
+                                and v["outcome"] == "unbroadcast_season_pending"}
                 stable_seasons_set: set[int] = set()
                 for sn in all_season_nums:
                     existing_snap_entry = existing_snaps_ctx.get(("tmdb", sn))
@@ -1327,6 +1337,19 @@ async def enrich_work_full(
                         season_completeness[sn] = {"skipped_stable": True, "tmdb_overview_sig": ov_sig}
                         continue
 
+                    reservation = reservations.get(sn)
+                    if (reservation and ov_sig and plan_origin == "auto_patrol" and not is_explicit_manual_call
+                            and sn not in tmdb_gap_seasons and sn not in dispute_gap_seasons
+                            and ov and ov.get("episode_count") == 0
+                            and str(ov.get("season_air_date") or "") > today_cst().isoformat()
+                            and reservation["bound_external_id"] == f"{tmdb_id}:S{sn}"
+                            and reservation["detail"] == f"unbroadcast:{ov_sig}"
+                            and reservation["next_allowed_at"] and reservation["next_allowed_at"] > now_utc):
+                        reservation_skips[sn] = reservation["next_allowed_at"]
+                        season_reuse_reasons[sn] = "unbroadcast_not_due"
+                        used_lightweight_reuse = True
+                        continue
+
                     stable_ok, stable_reason = _is_tmdb_season_stable_skippable(
                         sn,
                         existing_season_info=existing_seasons_ctx.get(sn),
@@ -1336,6 +1359,13 @@ async def enrich_work_full(
                         dispute_gap_seasons=dispute_gap_seasons,
                         now_utc=now_utc,
                     )
+                    if history_mode == "pilot" and (
+                        not history_eligible or any(g["season_number"] == sn for g in open_gaps_ctx)
+                        or any((existing_seasons_ctx.get(sn, {}).get("field_locks") or {}).values())
+                        or prev_raw_s.get("episodes_complete") is not True
+                        or tmdb_norm.get("work_status") != "ended"
+                    ):
+                        stable_ok, stable_reason = False, "pilot_excluded"
                     if stable_ok:
                         stable_seasons_set.add(sn)
                     season_reuse_reasons[sn] = "force_all_seasons" if force_all_seasons else ("first_ingest" if is_first_ingest else stable_reason)
@@ -1353,6 +1383,13 @@ async def enrich_work_full(
                         seasons_to_fetch.append(sn)
                         continue
 
+                    if history_mode != "inherit":
+                        if history_sample and stable_ok:
+                            actual_skipped_tmdb_seasons.append(sn)
+                            season_completeness[sn] = {"skipped_stable": True}
+                        else:
+                            seasons_to_fetch.append(sn)
+                        continue
                     if effective_targeted_mode == "active" or explicit_targeted_scope:
                         if stable_ok:
                             actual_skipped_tmdb_seasons.append(sn)
@@ -1391,21 +1428,9 @@ async def enrich_work_full(
                 except (TypeError, ValueError):
                     _can_reuse_accepts_expected = False
 
-                reuse_stable_en_cfg = bool(sched_cfg.get("tmdb_reuse_stable_en_enabled", True))
+                reuse_stable_en_cfg = history_mode == "inherit" and bool(sched_cfg.get("tmdb_reuse_stable_en_enabled", True))
                 reuse_en_in_recheck_observe = bool(sched_cfg.get("tmdb_reuse_stable_en_in_recheck_observe", False))
                 today_iso_date = today_cst().isoformat()
-
-                def _is_specials_all_aired(raw_s: dict[str, Any] | None) -> bool:
-                    if not isinstance(raw_s, dict):
-                        return False
-                    eps_l = list(raw_s.get("episodes") or [])
-                    if not eps_l:
-                        return False
-                    for ep_o in eps_l:
-                        ad = str((ep_o or {}).get("air_date") or "").strip()
-                        if ad and len(ad) >= 10 and ad[:10] > today_iso_date:
-                            return False
-                    return True
 
                 tmdb_season_fetch_stats["not_requested"] += len(actual_skipped_tmdb_seasons)
                 if actual_skipped_tmdb_seasons:
@@ -1429,7 +1454,7 @@ async def enrich_work_full(
                         raw_exp_sid = ov_s.get("id") if ov_s.get("id") is not None else ov_s.get("season_id")
                         exp_sid = int(raw_exp_sid) if isinstance(raw_exp_sid, int) and not isinstance(raw_exp_sid, bool) else None
                         is_stable_finished_s = (
-                            (snum in stable_seasons_set or (snum == 0 and _is_specials_all_aired(prev_zh)))
+                            snum in stable_seasons_set
                             and snum not in tmdb_gap_seasons
                             and snum not in dispute_gap_seasons
                             and not force_all_seasons
@@ -1721,10 +1746,14 @@ async def enrich_work_full(
         try:
             tmdb_url = f"https://www.themoviedb.org/{media_type}/{tmdb_id}"
             raw_neo: dict[str, Any] | None = None
+            from app.sources.neodb import bump_neodb_reduction_counter
+
             neodb_reused_valid = False
             bound_neo_uuid = str(ext_map_work.get("neodb") or "").strip()
             neodb_reuse_hours = max(1, min(168, int(sched_cfg.get("neodb_uuid_reuse_hours", 24))))
             has_open_neo_gap = any(g["source"] == "neodb" for g in open_gaps_ctx)
+            if bound_neo_uuid:
+                bump_neodb_reduction_counter("uuid_bound_checks")
             if (
                 bound_neo_uuid
                 and not is_first_ingest
@@ -1734,6 +1763,7 @@ async def enrich_work_full(
                 and not has_open_neo_gap
                 and bool(sched_cfg.get("neodb_uuid_reuse_enabled", True))
             ):
+                bump_neodb_reduction_counter("uuid_eligible")
                 ex_neo_snap = existing_snaps_ctx.get(("neodb", -1)) or {}
                 ex_neo_raw = ex_neo_snap.get("raw_payload") if isinstance(ex_neo_snap.get("raw_payload"), dict) else {}
                 if (
@@ -1747,14 +1777,24 @@ async def enrich_work_full(
                         neo_ok_dt = _parse_valid_aware_past_dt(ex_neo_snap.get("fetched_at"), now_utc=now_utc)
                     else:
                         neo_ok_dt = None
-                    if neo_ok_dt is not None and (now_utc - neo_ok_dt) < timedelta(hours=neodb_reuse_hours):
-                        from app.sources.neodb import bump_neodb_reduction_counter
-
-                        bump_neodb_reduction_counter("uuid_snapshot_reused_saved", 1)
+                    if not neo_ok_dt or neo_ok_dt > now_utc:
+                        bump_neodb_reduction_counter("uuid_invalid_timestamp")
+                    elif now_utc - neo_ok_dt >= timedelta(hours=neodb_reuse_hours):
+                        bump_neodb_reduction_counter("uuid_expired")
+                    else:
+                        age_h = (now_utc - neo_ok_dt).total_seconds() / 3600
+                        bump_neodb_reduction_counter("uuid_reused_under_6h" if age_h < 6 else
+                                                     "uuid_reused_6h_to_24h" if age_h < 24 else "uuid_reused_over_24h")
+                        bump_neodb_reduction_counter("uuid_snapshot_reused_saved")
                         neodb_reused_valid = True
                         used_lightweight_reuse = True
                         neodb_norm = dict(ex_neo_snap.get("normalized_data") or {}) or neodb.normalize(ex_neo_raw)
                         verified_sources.add("neodb")
+
+                else:
+                    bump_neodb_reduction_counter("uuid_missing_or_changed")
+            elif bound_neo_uuid:
+                bump_neodb_reduction_counter("uuid_bypass")
 
             if not neodb_reused_valid:
                 if bound_neo_uuid:
@@ -2676,7 +2716,7 @@ async def enrich_work_full(
                                 "season_number": -1,
                                 "douban_id": douban_id_s1,
                                 "hits": max(1, prev_h_s1),
-                                "until": exc.retry_after_at,
+                                "until": exc.retry_after_at, "sent": False,
                             }
                         )
 
@@ -2838,19 +2878,17 @@ async def enrich_work_full(
                         next_h_sn = prev_h_sn + 1
                         backoff_h_sn = 24 if next_h_sn <= 1 else (72 if next_h_sn == 2 else 168)
                         until_404_sn = now_utc + timedelta(hours=backoff_h_sn)
-                        error_retry_after.setdefault("douban", until_404_sn)
                         douban_double_404_facts.append(
                             {"season_number": int(snum), "douban_id": s_db_id, "hits": next_h_sn, "until": until_404_sn}
                         )
                     elif sexc.error_kind == "double_404_backoff" and getattr(sexc, "retry_after_at", None):
                         _, prev_h_sn = _find_persisted_douban_double_404(s_db_id, int(snum), work_title_year_sig)
-                        error_retry_after.setdefault("douban", sexc.retry_after_at)
                         douban_double_404_facts.append(
                             {
                                 "season_number": int(snum),
                                 "douban_id": s_db_id,
                                 "hits": max(1, prev_h_sn),
-                                "until": sexc.retry_after_at,
+                                "until": sexc.retry_after_at, "sent": False,
                             }
                         )
                 sc = season_completeness.setdefault(int(snum), {"complete": False, "failed_sources": []})
@@ -3060,6 +3098,7 @@ async def enrich_work_full(
             no_match_cache_reused_sources=no_match_cache_reused_sources,
             douban_double_404_facts=douban_double_404_facts,
             tmdb_unbroadcast_seasons=tmdb_unbroadcast_seasons,
+            unbroadcast_signatures={sn: season_completeness[sn]["tmdb_overview_sig"] for sn in tmdb_unbroadcast_seasons},
             protection_defer_max_minutes=protection_defer_max_min,
             now=now_utc,
         )
@@ -3213,8 +3252,8 @@ async def enrich_work_full(
         if preserved_defer_dt is not None and not work.needs_recheck:
             if eff_next_check is None or preserved_defer_dt < eff_next_check:
                 eff_next_check = preserved_defer_dt
-        if tmdb_unbroadcast_seasons and not work.needs_recheck:
-            earliest_unb = min(tmdb_unbroadcast_seasons.values())
+        if tmdb_unbroadcast_seasons or reservation_skips:
+            earliest_unb = min((*tmdb_unbroadcast_seasons.values(), *reservation_skips.values()))
             if eff_next_check is None or earliest_unb < eff_next_check:
                 eff_next_check = earliest_unb
         work.next_check_at = eff_next_check
@@ -3376,6 +3415,11 @@ async def enrich_work_full(
     would_save_unique_tmdb_reqs = (len(ws_set) * 2) + len(wr_set - ws_set)
     actual_saved_unique_tmdb_reqs = (len(as_set) * 2) + len(ar_set - as_set)
     targeted_plan_telemetry = {
+        "reservation_skips": sorted(reservation_skips),
+        "history_mode": history_mode,
+        "history_eligible": history_eligible and bool(ws_set),
+        "history_sample": history_sample and bool(ws_set),
+        "history_percent": history_pct,
         "mode": targeted_mode,
         "effective_mode": effective_targeted_mode,
         "sample_percent": sample_percent,
@@ -3397,6 +3441,13 @@ async def enrich_work_full(
         "actual_tmdb_http_requests": actual_tmdb_http_requests,
         "mediaflow_mapping": mediaflow_mapping_result,
     }
+    if not prior_needs_recheck and gap_res["has_unresolved"]:
+        reasons = gap_res.get("reason_groups", [])
+        logger.info(
+            "复核流入 work_key=%s job=%s trigger=%s opened=%s reasons=%s",
+            hashlib.sha256(f"work:{work_id}".encode()).hexdigest()[:16], job_id,
+            scope_trigger or plan_origin, gap_res["opened_gaps"], reasons,
+        )
     if targeted_mode == "observe" and (would_skip_sources or would_skip_tmdb_seasons or would_reuse_en_seasons):
         logger.info(
             "Targeted ingest shadow sample: target=%s:%d would_skip_sources=%s would_skip_tmdb_seasons=%s would_reuse_en=%s",

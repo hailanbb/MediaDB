@@ -88,7 +88,7 @@ def _hash_rows(rows: list[Any]) -> str:
 
 def collect_sqlite_audit_snapshot(db_path: Path, posters_dir: Path | None = None) -> dict[str, Any]:
     """收集用于备份恢复对账的完整实体指纹：作品、季、集、外部绑定、字段锁、人物关联、变更游标与海报清单"""
-    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         cur = conn.cursor()
         integrity = cur.execute("PRAGMA integrity_check").fetchone()

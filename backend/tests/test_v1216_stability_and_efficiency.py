@@ -501,6 +501,12 @@ async def test_p0_2_subresource_gap_no_hot_loop_and_airing_cooling_no_reopen(
     patrol_res = await patrol_scheduler.run_once()
     assert patrol_res["dispatched"] == 0
     assert patrol_res["skipped_cooling"] >= 1
+    lanes = patrol_scheduler.status()["patrol_lane_stats"]
+    assert lanes["airing"]["parked"] >= 1
+    assert lanes["airing"]["blocked_reasons"]["source_cooling:douban"] >= 1
+    assert lanes["recheck"]["skipped_cooling"] == 0
+    assert lanes["oldest_targets"][0]["state"] == "blocked"
+    assert (await patrol_scheduler.run_once())["skipped_cooling"] == 0
 
 
 async def _async_empty_list() -> list[Any]:
@@ -740,7 +746,8 @@ async def test_p1_2_douban_double_404_persistent_backoff_and_tmdb_unbroadcast_sp
             g_db.next_allowed_at = None
         await db.commit()
     calls_before_restart = frodo_calls
-    await enrich_work_full("tv", 916201, target_scope={"mode": "full", "trigger": "patrol_airing", "plan_origin": "auto_patrol"})
+    repeated = await enrich_work_full("tv", 916201, target_scope={"mode": "full", "trigger": "patrol_airing", "plan_origin": "auto_patrol"})
+    assert repeated["targeted_plan"]["reservation_skips"] == [2]
     assert frodo_calls == calls_before_restart
     assert get_douban_reduction_stats()["subject_double_404_backoff_skipped"] >= 1
 

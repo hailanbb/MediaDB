@@ -161,7 +161,10 @@ class TMDBClient(BaseSourceClient):
             headers=headers,
             operation="tmdb_detail",
         )
-        assert isinstance(raw, dict)
+        if not isinstance(raw, dict) or raw.get("id") != tmdb_id:
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_detail", reason="id_mismatch")
+            raise SourceFetchError("tmdb", "TMDB 详情身份不符", operation="tmdb_detail", error_kind="id_mismatch")
+        rate_circuit_manager.confirm_business_success("tmdb", operation="tmdb_detail")
         return raw
 
     async def fetch_tv_season(
@@ -232,6 +235,11 @@ class TMDBClient(BaseSourceClient):
         if zh_id_conflict:
             reuse_en_if_unchanged = False
             rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_zh", reason="season_id_mismatch")
+
+        elif zh_raw.get("episodes") and (not expected_episode_count or len(zh_raw["episodes"]) >= expected_episode_count):
+            rate_circuit_manager.confirm_business_success("tmdb", operation="tmdb_season_zh")
+        else:
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_zh", reason="incomplete_season")
 
         # v1.2.14 P0-3 + v1.2.15 P0-B：在请求层提前校验 expected_episode_count 与 expected_season_id
         if not zh_id_conflict and reuse_en_if_unchanged and self._can_reuse_en_season_snapshot(
@@ -306,6 +314,10 @@ class TMDBClient(BaseSourceClient):
                             break
                     if not en_id_conflict:
                         en_raw = en_data
+                        if en_data.get("episodes") and (not expected_episode_count or len(en_data["episodes"]) >= expected_episode_count):
+                            rate_circuit_manager.confirm_business_success("tmdb", operation="tmdb_season_en")
+                        else:
+                            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_season_en", reason="incomplete_season")
         except Exception as exc:
             en_error = str(exc)[:200]
             # 仅当旧英文快照季 ID 与当季一致且不冲突时才允许作为只读回退展示，且状态仍为 fallback_failed
@@ -460,7 +472,11 @@ class TMDBClient(BaseSourceClient):
         if not norm_eps or not raw_zh_eps:
             eff_air = str(season_air_date or (zh_raw or {}).get("air_date") or "").strip()[:10]
             eff_today = str(today_iso or "").strip()[:10]
-            is_unbroadcast = (expected_episode_count == 0) and (not eff_air or (eff_today and eff_air > eff_today))
+            try:
+                from datetime import date
+                is_unbroadcast = expected_episode_count == 0 and date.fromisoformat(eff_air) > date.fromisoformat(eff_today)
+            except ValueError:
+                is_unbroadcast = False
             if is_unbroadcast:
                 return False, "tmdb_unbroadcast_empty_season"
             return False, "tmdb_empty"
@@ -521,7 +537,10 @@ class TMDBClient(BaseSourceClient):
             headers=headers,
             operation="tmdb_detail",
         )
-        assert isinstance(raw, dict)
+        if not isinstance(raw, dict) or raw.get("id") != tmdb_id:
+            rate_circuit_manager.record_business_rejection("tmdb", operation="tmdb_detail", reason="id_mismatch")
+            raise SourceFetchError("tmdb", "TMDB 详情身份不符", operation="tmdb_detail", error_kind="id_mismatch")
+        rate_circuit_manager.confirm_business_success("tmdb", operation="tmdb_detail")
         return raw
 
     async def search(self, query: str, media_type: str = "tv", page: int = 1, year: int | None = None) -> dict[str, Any]:
@@ -798,13 +817,14 @@ class TMDBClient(BaseSourceClient):
             seasons_present.append(snum)
             sid_val = int(s["id"]) if isinstance(s.get("id"), int) and not isinstance(s.get("id"), bool) else None
             seasons_list.append({
+                "tmdb_id": raw.get("id"),
                 "id": sid_val,
                 "season_id": sid_val,
                 "season_number": snum,
                 "season_name": to_simplified(s.get("name") or ""),
                 "season_overview": to_simplified(s.get("overview") or ""),
                 "season_air_date": s.get("air_date"),
-                "episode_count": int(s.get("episode_count") or 0),
+                "episode_count": s.get("episode_count") if type(s.get("episode_count")) is int else None,
             })
         seasons_present = sorted(set(seasons_present))
 

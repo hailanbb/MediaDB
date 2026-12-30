@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from contextvars import ContextVar
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
+import math
 import random
 import secrets
 import time
@@ -287,6 +289,8 @@ class SourceRateAndCircuitManager:
         self._coordination_degraded: bool = False
         self._shared_sync_cache: dict[str, float] = {}
         self._pending_shared_tasks: set[asyncio.Task[Any]] = set()
+        # 每个请求在当前协程独立结算，不能回扣另一个请求的有效响应。
+        self._validation: ContextVar[tuple[str, str, int, int, bool] | None] = ContextVar("source_validation", default=None)
         self._shared_publish_ok_count: int = 0
         self._shared_publish_fail_count: int = 0
         # v1.2.15 P0-A：配置了 Redis 协调时，受风控高敏源在协调存储不可用时暂停自动放行
@@ -1255,6 +1259,7 @@ class SourceRateAndCircuitManager:
     ) -> bool:
         """原子比较并保留较晚的保护截止时间；过期或更短的写入绝不缩短现有保护。"""
         safe_reason = redact_sensitive_text(reason).replace("|", " ")[:200]
+        deadline_epoch = math.ceil(deadline_epoch * 1000) / 1000
         payload = f"{deadline_epoch:.3f}|{safe_reason}|{int(reset_gen)}"
         lua_max_set = (
             "local cur = redis.call('GET', KEYS[1]) "
@@ -1321,7 +1326,7 @@ class SourceRateAndCircuitManager:
                         reset_gen=reset_gen,
                     )
                 if need_op:
-                    ttl = max(5, int(op_until - now_epoch) + 10)
+                    ttl = max(5, int(op_until - now_epoch) + (190 if source == "neodb" else 10))
                     await self._redis_set_max_deadline(
                         client,
                         f"mediadb:cooldown:op:{source}:{op_key}",
@@ -1394,6 +1399,7 @@ class SourceRateAndCircuitManager:
                     circuit.manual_reset_at_epoch = max(circuit.manual_reset_at_epoch, remote_reset_at)
                     if circuit.status == "open" and (circuit.opened_until_epoch <= 0 or remote_reset_at >= circuit.opened_until_epoch - float(self._policies.setdefault(source, SourceRuntimePolicy()).cooldown_seconds)):
                         circuit.status = "closed"
+                        circuit.pending_business_recovery_op = circuit.last_blocked_operation = ""
                         circuit.opened_at = None
                         circuit.opened_until_epoch = 0.0
                         circuit.opened_until_mono = 0.0
@@ -1456,6 +1462,10 @@ class SourceRateAndCircuitManager:
                     op_until, _, op_rgen = self._parse_shared_deadline_value(raw_op)
                     if op_rgen >= circuit.manual_reset_generation and op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
                         circuit.operation_cooldowns[operation] = op_until
+                    if source == "neodb" and op_rgen >= circuit.manual_reset_generation and op_until + 180 > now_epoch:
+                        circuit.op_429_ramp_until_epoch[operation] = max(
+                            circuit.op_429_ramp_until_epoch.get(operation, 0.0), op_until + 180,
+                        )
             raw_ramp = await client.get(f"mediadb:ramp:{source}")
             if raw_ramp:
                 rval = raw_ramp.decode("utf-8", errors="ignore") if isinstance(raw_ramp, (bytes, bytearray)) else str(raw_ramp)
@@ -1665,6 +1675,35 @@ class SourceRateAndCircuitManager:
         )
         return gen
 
+    async def _wait_shared_slot(self, source: str, operation: str, start: float, budget: float | None) -> None:
+        """按 Redis 服务器的相对 TTL 协调容器，进程退出后无需主动解锁。"""
+        key = f"mediadb:send-slot:{source}"
+        while True:
+            await self.sync_shared_cooldown(source, operation=operation, force=True)
+            self.check_circuit(source, operation=operation, count_skip=True, claim_probe=False)
+            rate = self._policies[source].rate_per_sec * self.get_recovery_ramp_rate_multiplier(source, operation=operation)
+            spacing = max(1, math.ceil(1000 / max(0.01, rate)))
+            client = cache._get_redis_client()
+            try:
+                if client is None:
+                    raise RuntimeError("共享限流暂不可用")
+                if hasattr(client, "pttl"):
+                    if await client.set(key, "1", nx=True, px=spacing):
+                        return
+                    delay = max(0.01, int(await client.pttl(key)) / 1000)
+                else:
+                    delay = math.ceil(spacing / 1000)
+                    if await client.set(key, "1", nx=True, ex=delay):
+                        return
+            except Exception as exc:
+                self._coordination_degraded = True
+                raise CircuitOpenError(source, 15, "共享发送间隔不可用，延后重试", operation=operation) from exc
+            if time.perf_counter() - start + delay > (budget if budget is not None else 60):
+                self._circuits[source].blocked_skips += 1
+                self._circuits[source].rejected_count += 1
+                raise CircuitOpenError(source, math.ceil(delay), "共享发送间隔超出本次等待预算", operation=operation)
+            await asyncio.sleep(delay)
+
     async def acquire_lease(
         self,
         source: str,
@@ -1738,6 +1777,8 @@ class SourceRateAndCircuitManager:
         if wait_sec > 0:
             await asyncio.sleep(wait_sec)
 
+        if source in ("neodb", "douban") and (get_settings().redis_url or "").strip():
+            await self._wait_shared_slot(source, operation, t_wait_start, max_wait_seconds)
         token_wait_ms = round((time.perf_counter() - t_wait_start) * 1000.0, 2)
 
         # 等待完成后再次同步共享冷却并原子占半开探测资格
@@ -1961,11 +2002,14 @@ class SourceRateAndCircuitManager:
         latency_ms: float | None = None,
         is_404: bool = False,
         business_valid: bool | None = None,
+        defer_business: bool = False,
         channel: str | None = None,
         operation: str = "",
         lease: AcquireLease | None = None,
     ) -> None:
         if lease is not None:
+            if lease.settled:
+                return
             source = lease.source
             generation = lease.generation if generation is None else generation
             operation = operation or lease.operation
@@ -1976,7 +2020,13 @@ class SourceRateAndCircuitManager:
             lease.settled = True
         circuit = self._circuits.setdefault(source, _CircuitState())
         window = self._windows.setdefault(source, _WindowRing())
-        eff_business_ok = (not is_404) if business_valid is None else (bool(business_valid) and not is_404)
+        self._validation.set(None)
+        pending = (defer_business or operation in {"neodb_fetch_uuid", "neodb_fetch_external"}) and business_valid is None and not is_404
+        eff_business_ok = not pending and not is_404 and business_valid is not False
+        if (pending or eff_business_ok) and circuit.status != "open" and (generation is None or circuit.generation == generation):
+            # 半开成功只证明连通。下方状态切换会把代次推进一次。
+            expected_gen = circuit.generation + int(circuit.status == "half_open")
+            self._validation.set((source, operation, expected_gen, self._task_id(), pending))
         circuit.completed_count += 1
         if latency_ms is not None:
             window.record_complete(latency_ms, ok=True)
@@ -2043,7 +2093,7 @@ class SourceRateAndCircuitManager:
                 circuit.recovered_from_403_at_epoch = now_rec_ep
                 circuit.ramp_last_search_epoch = 0.0
                 self._schedule_shared_ramp_publish(source, now_rec_ep)
-            if eff_business_ok:
+            if eff_business_ok and not circuit.pending_business_recovery_op:
                 circuit.last_error = ""
                 now_rec_close_ep = time.time()
                 circuit.last_recovered_at_epoch = max(circuit.last_recovered_at_epoch, now_rec_close_ep)
@@ -2056,7 +2106,7 @@ class SourceRateAndCircuitManager:
             if rel_tok:
                 self._schedule_release_shared_probe(source, rel_tok)
             logger.warning(
-                "熔断器半开探测成功并恢复正常: source=%s operation=%s is_404=%s business_valid=%s",
+                "熔断器半开探测连通: source=%s operation=%s is_404=%s business_valid=%s",
                 source,
                 operation or "-",
                 is_404,
@@ -2085,18 +2135,50 @@ class SourceRateAndCircuitManager:
         if eff_business_ok:
             circuit.last_error = ""
 
-    def record_business_rejection(self, source: str, *, operation: str = "", reason: str = "") -> None:
-        """传输层返回 200 但业务身份/结构/完整性校验拒绝时，从 valid_ok 回扣并登记 semantic_fail，严防残表或错身份计为业务成功。"""
-        if not operation:
+    @staticmethod
+    def _task_id() -> int:
+        try:
+            return id(asyncio.current_task())
+        except RuntimeError:
+            return 0
+
+    def _consume_validation(self, source: str, operation: str) -> _CircuitState | None:
+        receipt = self._validation.get()
+        if receipt is None or receipt[:2] != (source, operation) or receipt[3] != self._task_id():
+            return None
+        self._validation.set(None)
+        c = self._circuits.get(source)
+        return c if c and c.generation == receipt[2] and c.status == "closed" else None
+
+    def confirm_business_success(self, source: str, *, operation: str, recover: bool = True) -> None:
+        """只允许原请求在完成身份和内容检查后确认一次。"""
+        receipt = self._validation.get()
+        if not receipt or not receipt[4]:
             return
-        circuit = self._circuits.setdefault(source, _CircuitState())
-        op_st = circuit.operation_stats.get(operation)
-        if op_st is not None:
-            if int(op_st.get("valid_ok") or 0) > 0:
-                op_st["valid_ok"] = int(op_st["valid_ok"]) - 1
-            op_st["semantic_fail"] = int(op_st.get("semantic_fail") or 0) + 1
+        c = self._consume_validation(source, operation)
+        if c is None:
+            return
+        c.operation_stats[operation]["valid_ok"] += 1
+        if not recover or c.pending_business_recovery_op not in (operation, "unknown"):
+            return
+        c.business_recoveries += 1
+        logger.info("原操作业务验证通过 source=%s operation=%s generation=%s", source, operation, c.generation)
+        c.last_error = c.pending_business_recovery_op = c.last_blocked_operation = ""
+        c.last_recovered_at_epoch = max(c.last_recovered_at_epoch, time.time())
+        self._schedule_shared_recovery_publish(source, c.last_recovered_at_epoch,
+                                               reset_gen=c.manual_reset_generation, generation=c.generation)
+
+    def record_business_rejection(self, source: str, *, operation: str = "", reason: str = "") -> None:
+        receipt = self._validation.get()
+        circuit = self._consume_validation(source, operation)
+        if circuit is None:
+            return
+        stats = circuit.operation_stats[operation]
+        if receipt and not receipt[4]:
+            stats["valid_ok"] = max(0, stats["valid_ok"] - 1)
+        stats["semantic_fail"] = stats.get("semantic_fail", 0) + 1
         if reason:
-            circuit.error_class_counts[str(reason)[:48]] = int(circuit.error_class_counts.get(str(reason)[:48], 0)) + 1
+            circuit.error_class_counts[reason[:48]] = circuit.error_class_counts.get(reason[:48], 0) + 1
 
     def record_failure(
         self,
@@ -2117,6 +2199,8 @@ class SourceRateAndCircuitManager:
         retry_after_source: str = "",
     ) -> None:
         if lease is not None:
+            if lease.settled:
+                return
             source = lease.source
             generation = lease.generation if generation is None else generation
             operation = operation or lease.operation
@@ -2196,7 +2280,7 @@ class SourceRateAndCircuitManager:
                 base_ra_sec = max(0.0, (ra_u - datetime.fromtimestamp(now_ep, tz=timezone.utc)).total_seconds())
             if c429 >= 2:
                 # v1.2.13 T5：连续 429 跨任务指数延长该操作等待，且绝不短于上游 Retry-After
-                escalated_sec = min(300.0, max(base_ra_sec, max(2.0, base_ra_sec) * (2.0 ** min(6, c429 - 1))))
+                escalated_sec = max(base_ra_sec, min(300.0, max(2.0, base_ra_sec) * (2.0 ** min(6, c429 - 1))))
                 eff_op_retry_after = datetime.fromtimestamp(now_ep + escalated_sec, tz=timezone.utc)
             elif eff_op_retry_after is None:
                 eff_op_retry_after = datetime.fromtimestamp(now_ep + 2.0, tz=timezone.utc)
@@ -2212,7 +2296,7 @@ class SourceRateAndCircuitManager:
                 # v1.2.16 P1-1：NeoDB 429 冷却结束后附加 180 秒 0.5x 平滑恢复爬坡，防止冷却解除瞬间再次撞限
                 circuit.op_429_ramp_until_epoch[operation] = max(
                     float(circuit.op_429_ramp_until_epoch.get(operation, 0.0)),
-                    ra_u_ep + 180.0,
+                    max(ra_u_ep, circuit.operation_cooldowns.get(operation, 0.0)) + 180.0,
                 )
 
         # 确定性单条 400 参数/条目异常精细分类（2.3 节）：
@@ -2346,8 +2430,8 @@ class SourceRateAndCircuitManager:
             circuit.half_open_probe_in_flight = False
             circuit.half_open_probe_started_at = None
             circuit.half_open_probe_token = ""
-            if operation:
-                circuit.last_blocked_operation = operation
+            circuit.pending_business_recovery_op = ""
+            circuit.last_blocked_operation = operation
             if is_risk_block or status_code in (403, 418):
                 circuit.last_trip_was_risk = True
                 circuit.recovered_from_403_at_epoch = 0.0
@@ -2392,6 +2476,7 @@ class SourceRateAndCircuitManager:
         circuit.last_open_deadline_epoch = 0.0
         circuit.last_recovered_at_epoch = now_ep
         circuit.operation_cooldowns.clear()
+        circuit.pending_business_recovery_op = circuit.last_blocked_operation = ""
         circuit.op_429_ramp_until_epoch.clear()
         circuit.isolated_item_keys.clear()
         circuit.op_400_distinct_targets.clear()

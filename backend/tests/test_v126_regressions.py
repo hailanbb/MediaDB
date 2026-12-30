@@ -545,7 +545,13 @@ async def test_v126_disabled_source_pause_and_targeted_ingest_modes(v126_env, mo
                 total_episodes=10,
                 season_broadcast_status="finished",
                 adjudication_source="tmdb_douban_consensus",
-                pt_evidence={"_completeness": {"complete": True, "failed_sources": [], "last_complete_sync_at": utcnow().isoformat()}},
+                pt_evidence={"_completeness": {
+                    "complete": True, "failed_sources": [], "last_complete_sync_at": utcnow().isoformat(),
+                    "tmdb_overview_sig": ingest_mod._compute_tmdb_season_overview_sig({
+                        "tmdb_id": 882001, "id": 700 + sn, "season_number": sn, "name": f"S{sn}",
+                        "air_date": "2020-01-01", "episode_count": 10, "overview": "",
+                    }),
+                }},
             )
             db.add(s)
             eps = [{"episode_number": i, "episode_title": f"第{i}集", "episode_en_title": f"Ep {i}", "is_regular": True} for i in range(1, 11)]
@@ -585,7 +591,7 @@ async def test_v126_disabled_source_pause_and_targeted_ingest_modes(v126_env, mo
             "genres": [{"id": 18, "name": "剧情"}],
             "external_ids": {},
             "credits": {"cast": [], "crew": []},
-            "seasons": [{"season_number": sn, "name": f"S{sn}", "air_date": "2020-01-01", "episode_count": 10} for sn in (1, 2, 3, 4)],
+            "seasons": [{"id": 700 + sn, "season_number": sn, "name": f"S{sn}", "air_date": "2020-01-01", "episode_count": 10} for sn in (1, 2, 3, 4)],
         }
 
     async def _fake_tv_season(self, tmdb_id: int, season_number: int, **kwargs):

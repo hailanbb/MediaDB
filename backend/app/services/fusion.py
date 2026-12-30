@@ -1434,8 +1434,8 @@ async def fuse_work_from_snapshots(
                         comp_info["failed_sources"] = list(sc.get("failed_sources") or [])
                     if sc.get("last_complete_sync_at"):
                         comp_info["last_complete_sync_at"] = sc["last_complete_sync_at"]
-                if sc.get("tmdb_overview_sig"):
-                    comp_info["tmdb_overview_sig"] = sc["tmdb_overview_sig"]
+                    if "tmdb_overview_sig" in sc:
+                        comp_info["tmdb_overview_sig"] = sc["tmdb_overview_sig"]
             if comp_info:
                 ev_copy = dict(season.pt_evidence or {})
                 ev_copy["_completeness"] = comp_info

@@ -6,6 +6,39 @@
 
 ---
 
+## v1.2.17 升级与验收
+
+本版不新增表或列，保留默认直连端口和现有目录。使用原有安装方式和数据库模式。升级前记录当前版本、镜像 ID 和数据卷位置。不要用空配置覆盖服务器已有配置。
+
+### 独立镜像验收
+
+在 Ubuntu 的 v1.2.17 源码根目录运行以下命令。验收会构建镜像及测试依赖，需要可用的 Docker Engine、Compose v2 与构建网络。它使用临时空配置检查编排，不执行线上切换，不挂载生产数据库、海报或日志。运行期容器禁用外部网络。
+
+```bash
+bash mediadb.sh --version
+bash scripts/verify_ubuntu_docker.sh
+```
+
+生产镜像为默认的 production 阶段，继承 runtime。只在显式构建 regression 阶段时安装测试依赖。验收核对四个角色的职责、Python 包和镜像清单、前端构建、PostgreSQL 建表语句编译及 Linux 后端回归。仅排除 Windows 启动脚本专用测试。离线测试用 SQLite 和模拟 Redis，不能证明线上 PostgreSQL、Redis 或 NAS 可用。
+
+### 现有 Ubuntu 主机
+
+1. 先用 `findmnt -T /mnt/nasvideo/MediaDB/posters`、`findmnt -T /mnt/nasvideo/MediaDB/logs` 等核对实际挂载来源、文件系统与容量。自定义目录替换为真实路径。挂载缺失时停止升级，防止把空的本地目录当作 NAS。应用共享的 `/app/data`、SQLite、PostgreSQL 和 Redis 数据均应位于本机可靠存储。Linux 统计锁使用 `/app/data/.poster_storage_stats.lock`，与 NAS 上的海报目录分离。
+2. 在原部署的菜单 9 核对运行状态，使用菜单 7 取得经校验的备份。按原流程用菜单 2 升级。不要同时切换数据库模式、调高速率或开启灰度。历史签名首次遇到会保守重验，关注首轮请求波动。
+3. 核对 `curl -fsS http://127.0.0.1:5217/readyz` 和菜单 9。确认 API、worker、scheduler 报 v1.2.17 和相同提交，候选实例不负责调度或消费。检查容器健康状态、数据库连接、worker 领取和结算、scheduler 每五分钟的实际派发。PostgreSQL 模式验证只有一个调度器持有 advisory lock。多角色须使用相同 Redis 实例和库。核对协调降级及发布失败计数。
+4. 首次切换后保留原有发布配置。上批存在时，调度器要求连续三个健康巡检点，上一批作业明细一致、结算至少 95%、没有失败项或越限。到期、观察期和滚动日限仍单独检查。上批 20 部至少有 19 个终态，部分完成和跳过需要复查。确认严格完成比例及核心缺口年龄不恶化，追更等待 P95 增幅不超过 10%，再评估放行。观察数据不完整时保持暂停。
+5. 出现身份错绑、完整集表回退、违规发送或重复放行时先停对应试点及新批次，保留证据、租约和人工锁。菜单 8 优先考虑仅回退应用，保留新写入。旧版无法提供新版的跳季校验，回退后应复核受影响目标。恢复历史数据库是独立的破坏性操作，需另行确认。
+
+### 观察和灰度
+
+- 在当周 `weekly-diagnostic-summary.json` 和 `weekly-patrol-history.jsonl` 对照 `patrol_lane_stats.oldest_targets`、`blocked_reasons`、`runnable_waiting_two_rounds`。区分受阻、已入队、已认领和可执行未派。原计划到期、缺口可执行时间和下次唤醒时间各自保留。连续 24 小时核查无变更五分钟重跑、无解释的一小时逾期和作品守恒差额均为零。重开数除以恢复事件数目标不超过 20%，分母为零时不估计。
+- `patrol_audit.gap_flow` 使用当日首个实测点作为基线，保存于已有运行状态表。第一帧差额为空。暂停和开放合计用于对账。发生范围调整时须进一步核实。年龄按子资源与其他缺口分组，`age_fallbacks` 为使用创建时间回退的条数。上批 `last_release.strict_ready_now` 为当前值，需保留批后 24 小时采样。
+- 对同一实例组合分别累加 `operation_first_seen_sent` 和 `operation_deltas`。遇重启或计数回退须重新分组。检查 `neodb_reduction` 中命中、过期、缺证与绕过，观察至少 72 小时。NeoDB 每百次派发的 UUID 请求较同钟点基线下降至少 60%，429 率不超过 0.3%，豆瓣完整保护时长占比不超过 18%，Bangumi 分集超时率低于 10%。五分钟采样无法独立证明秒级恢复。
+- 控制台的完结季策略默认 `inherit`，沿用原模式并加强证据要求。选择 `off` 可关闭自动跳季和英文复用。选择 `pilot` 后独立按合格作品分组，默认比例 0%，不自动放量。人工范围保持原意。单独观察 5%、20%、100% 三档，每档至少 24 小时和 100 个合格目标。按 `ingest_job_items.result_summary.season_audit` 核对试点与对照桶，按作品和执行去重。季请求下降至少 40%，关键 ID、集数、正片分类和锁定值无差异才升档。不要与 Emby 扩批、MediaFlow 映射切换同时进行。
+- 日志同步优先复制已封片文件和清单，附 API、worker、scheduler 同时段日志，保留冲突副本供幂等回放。海报盘点查看 `timings_ms.poster_reconcile_status.last_attempt`，区分目录异常、并发增量及最后完整校准。
+
+---
+
 ## 一、架构与角色拆分
 
 MediaDB 直接对外提供 HTTP 服务，主应用、内部预热实例和两个后台角色分别运行（由 `MEDIADB_APP_ROLE` 控制）：

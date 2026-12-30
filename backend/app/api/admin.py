@@ -2921,6 +2921,12 @@ async def admin_update_runtime_settings(
             if tm not in ("observe", "active"):
                 raise HTTPException(status_code=422, detail="targeted_ingest_mode 必须为 observe 或 active")
             sched["targeted_ingest_mode"] = tm
+        if "tmdb_history_season_mode" in sched and sched["tmdb_history_season_mode"] not in ("inherit", "off", "pilot"):
+            raise HTTPException(status_code=422, detail="完结季策略必须为 inherit、off 或 pilot")
+        if "tmdb_history_season_percent" in sched:
+            pct = sched["tmdb_history_season_percent"]
+            if type(pct) is not int or pct not in (0, 5, 20, 100):
+                raise HTTPException(status_code=422, detail="完结季灰度比例仅支持 0、5、20 或 100")
         if "targeted_ingest_sample_percent" in sched:
             try:
                 sp = int(sched["targeted_ingest_sample_percent"])

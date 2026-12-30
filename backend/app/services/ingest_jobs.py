@@ -1649,7 +1649,13 @@ async def process_ingest_target(
             allow_shared = False
             effective_verified_scope = None
 
+        plan = res.get("targeted_plan") or {}
         summary_data = {
+            "season_audit": {k: plan[k] for k in (
+                "reservation_skips", "history_mode", "history_eligible", "history_sample", "history_percent",
+                "actual_skipped_tmdb_seasons", "actual_reused_en_seasons", "actual_tmdb_http_requests",
+                "tmdb_season_fetch_stats",
+            ) if k in plan},
             "fetched_sources": fetched_srcs,
             "verified_sources": verified_srcs,
             "sync_status": res.get("sync_status"),
