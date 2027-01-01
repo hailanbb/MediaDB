@@ -170,8 +170,15 @@ class _CircuitState:
     opened_until_mono: float = 0.0
     last_open_deadline_epoch: float = 0.0
     last_recovered_at_epoch: float = 0.0
+    last_recovery_published_at_epoch: float = 0.0
+    last_recovery_received_at_epoch: float = 0.0
+    last_recovery_propagation_ms: float | None = None
     operation_cooldowns: dict[str, float] = field(default_factory=dict)
     op_429_ramp_until_epoch: dict[str, float] = field(default_factory=dict)
+    op_generation: dict[str, int] = field(default_factory=dict)
+    op_local_rejected: dict[str, int] = field(default_factory=dict)
+    op_last_permit_until_epoch: dict[str, float] = field(default_factory=dict)
+    op_last_reverify_reason: dict[str, str] = field(default_factory=dict)
     last_error: str = ""
     # 全生命周期分离计数
     queued_count: int = 0
@@ -507,6 +514,9 @@ class SourceRateAndCircuitManager:
                     await client.set(key, payload, ex=ttl)
                 self._shared_publish_ok_count += 1
                 self._coordination_degraded = False
+                c_pub = self._circuits.get(source)
+                if c_pub is not None:
+                    c_pub.last_recovery_published_at_epoch = max(c_pub.last_recovery_published_at_epoch, recovered_at_epoch)
                 return True
             except Exception:
                 if attempt < 2:
@@ -633,6 +643,8 @@ class SourceRateAndCircuitManager:
                     float(circuit.op_cooldown_seconds_sum.get(op_key, 0.0)) + added_sec, 1
                 )
                 circuit.operation_cooldowns[op_key] = until_epoch
+                circuit.op_generation[op_key] = int(circuit.op_generation.get(op_key, 0)) + 1
+                circuit.op_last_permit_until_epoch[op_key] = until_epoch
         if also_protect_source and until_epoch > circuit.opened_until_epoch:
             now_ep_p = time.time()
             now_m_p = time.monotonic()
@@ -1455,13 +1467,25 @@ class SourceRateAndCircuitManager:
                         circuit.half_open_probe_token = ""
                         circuit.last_error = ""
                         circuit.last_recovered_at_epoch = rec_at
+                        circuit.last_recovery_received_at_epoch = now_epoch
+                        circuit.last_recovery_propagation_ms = round(max(0.0, (now_epoch - rec_at) * 1000.0), 1)
                         circuit.generation += 1
+                        logger.info(
+                            "跨角色接收业务恢复: source=%s gen=%d rec_at=%.3f received_at=%.3f propagation_ms=%.1f",
+                            source,
+                            circuit.generation,
+                            rec_at,
+                            now_epoch,
+                            circuit.last_recovery_propagation_ms,
+                        )
             if operation:
                 raw_op = await client.get(f"mediadb:cooldown:op:{source}:{operation}")
                 if raw_op:
                     op_until, _, op_rgen = self._parse_shared_deadline_value(raw_op)
                     if op_rgen >= circuit.manual_reset_generation and op_until > now_epoch and op_until > circuit.operation_cooldowns.get(operation, 0.0):
                         circuit.operation_cooldowns[operation] = op_until
+                        circuit.op_generation[operation] = int(circuit.op_generation.get(operation, 0)) + 1
+                        circuit.op_last_permit_until_epoch[operation] = op_until
                     if source == "neodb" and op_rgen >= circuit.manual_reset_generation and op_until + 180 > now_epoch:
                         circuit.op_429_ramp_until_epoch[operation] = max(
                             circuit.op_429_ramp_until_epoch.get(operation, 0.0), op_until + 180,
@@ -1781,8 +1805,12 @@ class SourceRateAndCircuitManager:
             await self._wait_shared_slot(source, operation, t_wait_start, max_wait_seconds)
         token_wait_ms = round((time.perf_counter() - t_wait_start) * 1000.0, 2)
 
-        # 等待完成后再次同步共享冷却并原子占半开探测资格
-        await self.sync_shared_cooldown(source, operation=operation)
+        # 等待完成后再次强制同步共享冷却并原子占半开探测资格（消除 1 秒同步缓存空窗防 429/403 穿透）
+        await self.sync_shared_cooldown(
+            source,
+            operation=operation,
+            force=(wait_sec > 0.0 or source in ("neodb", "douban")),
+        )
         gen, is_probe, probe_token = self._check_circuit_detail(source, operation=operation, count_skip=True, claim_probe=True)
         lease = AcquireLease(
             source=source,
@@ -1830,10 +1858,55 @@ class SourceRateAndCircuitManager:
                 self.release_probe(source, generation=gen, probe_token=probe_token)
             raise
 
+    def verify_permit_before_send(self, lease: AcquireLease) -> None:
+        """
+        v1.2.18 P0-4：发包边界最终许可复核。
+        若等待或并发期间整源熔断打开、操作级冷却生效或租约代次落后于新保护，立即本地拒绝并释放探测锁，
+        绝不发出网络请求，也绝不计入 sent_count。
+        """
+        source = lease.source
+        operation = lease.operation
+        circuit = self._circuits.setdefault(source, _CircuitState())
+        now_m = time.monotonic()
+        now_ep = time.time()
+
+        if circuit.status == "open":
+            rem = self._effective_open_remaining_seconds(source, circuit, now_m=now_m, now_epoch=now_ep)
+            if rem > 0 and not (lease.is_probe and lease.generation == circuit.generation):
+                self.cancel_lease_before_send(lease, reason="pre_send_circuit_open")
+                circuit.blocked_skips += 1
+                circuit.rejected_count += 1
+                if operation:
+                    circuit.op_local_rejected[operation] = int(circuit.op_local_rejected.get(operation, 0)) + 1
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(rem + 0.999)),
+                    "发前复核发现整源处于保护期，已本地拒发",
+                    operation=operation,
+                    retry_after_at=datetime.fromtimestamp(now_ep + rem, tz=timezone.utc),
+                )
+
+        if operation:
+            op_until = float(circuit.operation_cooldowns.get(operation, 0.0))
+            if op_until > now_ep:
+                rem_op = op_until - now_ep
+                self.cancel_lease_before_send(lease, reason="pre_send_op_cooldown")
+                circuit.blocked_skips += 1
+                circuit.rejected_count += 1
+                circuit.op_local_rejected[operation] = int(circuit.op_local_rejected.get(operation, 0)) + 1
+                raise CircuitOpenError(
+                    source,
+                    max(1, int(rem_op + 0.999)),
+                    f"发前复核发现操作 {operation} 处于冷却期，已本地拒发",
+                    operation=operation,
+                    retry_after_at=datetime.fromtimestamp(op_until, tz=timezone.utc),
+                )
+
     def commit_lease_send(self, lease: AcquireLease) -> None:
-        """在真实发起网络传输边界累加发送账本（每个租约幂等至多计 1 次）。"""
+        """在真实发起网络传输边界复核许可并累加发送账本（每个租约幂等至多计 1 次）。"""
         if lease.counted_as_sent or lease.cancelled_before_send:
             return
+        self.verify_permit_before_send(lease)
         lease.counted_as_sent = True
         lease.request_sent = True
         source = lease.source
@@ -2035,7 +2108,8 @@ class SourceRateAndCircuitManager:
         if operation:
             if circuit.op_degraded_in_flight.get(operation, 0) > 0:
                 circuit.op_degraded_in_flight[operation] = max(0, circuit.op_degraded_in_flight[operation] - 1)
-            circuit.op_consecutive_429.pop(operation, None)
+            if generation is None or generation == circuit.generation:
+                circuit.op_consecutive_429.pop(operation, None)
             op_st = circuit.operation_stats.setdefault(
                 operation,
                 {
@@ -2594,6 +2668,25 @@ class SourceRateAndCircuitManager:
                 "connectivity_recoveries": circuit.connectivity_recoveries,
                 "business_recoveries": circuit.business_recoveries,
                 "pending_business_recovery_op": circuit.pending_business_recovery_op,
+                "last_recovery_published_at": (
+                    datetime.fromtimestamp(circuit.last_recovery_published_at_epoch, tz=timezone.utc).isoformat()
+                    if circuit.last_recovery_published_at_epoch > 0
+                    else None
+                ),
+                "last_recovery_received_at": (
+                    datetime.fromtimestamp(circuit.last_recovery_received_at_epoch, tz=timezone.utc).isoformat()
+                    if circuit.last_recovery_received_at_epoch > 0
+                    else None
+                ),
+                "last_recovery_propagation_ms": circuit.last_recovery_propagation_ms,
+                "op_generation": dict(circuit.op_generation),
+                "op_local_rejected": dict(circuit.op_local_rejected),
+                "op_last_permit_until": {
+                    k: datetime.fromtimestamp(v, tz=timezone.utc).isoformat()
+                    for k, v in circuit.op_last_permit_until_epoch.items()
+                    if v > 0
+                },
+                "op_last_reverify_reason": dict(circuit.op_last_reverify_reason),
                 "last_risk_error": circuit.last_risk_error,
                 "last_risk_at": circuit.last_risk_at,
                 "channel_stats": dict(circuit.channel_stats),

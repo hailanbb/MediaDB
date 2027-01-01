@@ -99,6 +99,7 @@ from app.services.gaps import (
     GAP_STATUS_OPEN,
     GAP_STATUS_PAUSED,
     GAP_STATUS_RESOLVED,
+    capture_daily_opening_before_mutation,
     compute_effective_next_check_at,
     reconcile_daily_work_conservation,
     record_work_state_event,
@@ -1713,6 +1714,7 @@ async def admin_delete_work(
     mt, tid = work.media_type, work.tmdb_id
     poster_rel = work.poster_local_path
     if not work.is_demo:
+        await capture_daily_opening_before_mutation(session, captured_by="api_delete_work")
         await record_work_state_event(
             session,
             event_type="delete",
@@ -1812,6 +1814,10 @@ async def admin_patch_season(
     locked_total_ep = bool(locks.get("total_episodes"))
 
     if changed_fields or locks_changed:
+        prev_needs_recheck_s = bool(work.needs_recheck)
+        prev_sync_status_s = str(work.sync_status or "")
+        if not work.is_demo:
+            await capture_daily_opening_before_mutation(session, captured_by="api_patch_season")
         runtime_cfg = await get_setting_value(session, "runtime_config") or build_default_runtime_config()
         if locked_total_ep:
             prev_ev = dict(season.pt_evidence) if isinstance(season.pt_evidence, dict) else {}
@@ -1875,6 +1881,27 @@ async def admin_patch_season(
                 if sr.season_number > 0
             )
             work.needs_recheck = bool(rem_gaps or any_dispute_season)
+            if not work.is_demo and bool(work.needs_recheck) != prev_needs_recheck_s:
+                ev_t = "reopen" if work.needs_recheck else "recover"
+                if not work.needs_recheck and work.sync_status == "partial":
+                    work.sync_status = "ready"
+                await record_work_state_event(
+                    session,
+                    event_type=ev_t,
+                    work_id=int(work.id),
+                    media_type=work.media_type,
+                    tmdb_id=int(work.tmdb_id),
+                    category_group=str(work.category_group or "tv"),
+                    before_sync_status=prev_sync_status_s,
+                    after_sync_status=str(work.sync_status or ""),
+                    before_needs_recheck=prev_needs_recheck_s,
+                    after_needs_recheck=bool(work.needs_recheck),
+                    trigger_type="admin_patch_season",
+                    source="tmdb",
+                    season_number=int(season_number),
+                    reason="manual_locked" if locked_total_ep else ("recheck_after_unlock" if unlocked_total_ep else "manual_season_edit"),
+                    is_demo=bool(work.is_demo),
+                )
         work.next_check_at = compute_effective_next_check_at(
             work, all_seasons, open_gaps_only, runtime_cfg.get("scheduler") or {}
         )

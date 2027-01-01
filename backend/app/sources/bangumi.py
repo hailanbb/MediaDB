@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import asyncio
 import copy
 import hashlib
 import json
 import re
 import time
 from typing import Any
+import weakref
 
 from app.core.limiter import rate_circuit_manager
 from app.core.text_utils import contains_japanese_kana, parse_datetime_cst, to_simplified
@@ -16,6 +18,28 @@ from app.sources.base import BaseSourceClient, CircuitOpenError, SourceFetchErro
 _BGM_VERIFIED_EPISODE_PAGES: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
 _BGM_EPISODE_CACHE_MAX = 512
 _BGM_EPISODE_CACHE_TTL_SEC = 21600.0
+
+# v1.2.18 P1-2：Bangumi 分集与人物/角色限并发分离（按事件循环隔离），优先保护主体与真实播期核查
+_BGM_EPISODES_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+_BGM_AUX_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
+
+
+def _get_bgm_episodes_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _BGM_EPISODES_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _BGM_EPISODES_SEMS[loop] = sem
+    return sem
+
+
+def _get_bgm_aux_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _BGM_AUX_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        _BGM_AUX_SEMS[loop] = sem
+    return sem
 
 
 def clear_bangumi_episode_page_cache() -> None:
@@ -279,14 +303,15 @@ class BangumiClient(BaseSourceClient):
             offset = p_idx * eff_limit
             tp0 = time.perf_counter()
             try:
-                data = await self.request_json(
-                    "GET",
-                    f"{self.base_url}/v0/episodes",
-                    params={"subject_id": subject_id, "limit": eff_limit, "offset": offset},
-                    headers=self._headers(),
-                    operation="bangumi_episodes",
-                    task_deadline=task_deadline,
-                )
+                async with _get_bgm_episodes_sem():
+                    data = await self.request_json(
+                        "GET",
+                        f"{self.base_url}/v0/episodes",
+                        params={"subject_id": subject_id, "limit": eff_limit, "offset": offset},
+                        headers=self._headers(),
+                        operation="bangumi_episodes",
+                        task_deadline=task_deadline,
+                    )
             except (SourceFetchError, CircuitOpenError) as exc:
                 _save_partial_verified_cache()
                 return _fallback_or_raise(exc, interrupted_page=p_idx, reason_code="page_fetch_interrupted")
@@ -443,14 +468,15 @@ class BangumiClient(BaseSourceClient):
         - 超时、网络错误、5xx 或非 list 载荷一律向上抛出异常，严禁转成空列表清空已有角色或误销账。
         """
         try:
-            data = await self.request_json(
-                "GET",
-                f"{self.base_url}/v0/subjects/{subject_id}/characters",
-                headers=self._headers(),
-                retries=1,
-                operation="bangumi_characters",
-                task_deadline=task_deadline,
-            )
+            async with _get_bgm_aux_sem():
+                data = await self.request_json(
+                    "GET",
+                    f"{self.base_url}/v0/subjects/{subject_id}/characters",
+                    headers=self._headers(),
+                    retries=1,
+                    operation="bangumi_characters",
+                    task_deadline=task_deadline,
+                )
             if not isinstance(data, list):
                 rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_characters", reason="invalid_payload")
                 raise SourceFetchError(
@@ -475,14 +501,15 @@ class BangumiClient(BaseSourceClient):
         - 超时、网络错误、5xx 或非 list 载荷一律向上抛出异常，严禁转成空列表清空已有制作人员或误销账。
         """
         try:
-            data = await self.request_json(
-                "GET",
-                f"{self.base_url}/v0/subjects/{subject_id}/persons",
-                headers=self._headers(),
-                retries=1,
-                operation="bangumi_persons",
-                task_deadline=task_deadline,
-            )
+            async with _get_bgm_aux_sem():
+                data = await self.request_json(
+                    "GET",
+                    f"{self.base_url}/v0/subjects/{subject_id}/persons",
+                    headers=self._headers(),
+                    retries=1,
+                    operation="bangumi_persons",
+                    task_deadline=task_deadline,
+                )
             if not isinstance(data, list):
                 rate_circuit_manager.record_business_rejection("bangumi", operation="bangumi_persons", reason="invalid_payload")
                 raise SourceFetchError(

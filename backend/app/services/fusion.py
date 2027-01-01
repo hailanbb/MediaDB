@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
 import re
 from typing import Any
 
@@ -924,11 +926,21 @@ async def fuse_work_from_snapshots(
     # 自动计算一级与二级分类（电影 / 电视剧 / 动漫剧 + 子分类），严格尊重字段锁
     apply_work_classification(work, runtime_cfg=runtime_cfg, respect_locks=True)
 
-    # 获取 IMDb ID（用于辅助 MediaFlow 精准搜 PT）
-    imdb_link = await session.scalar(
-        select(ExternalLink).where(ExternalLink.work_id == work.id, ExternalLink.source == "imdb").limit(1)
+    # 一次性读取本作品全部外部链接（IMDb + 四源绑定），用于 PT 检索与每季争议绑定代次计算（0 额外查询）
+    all_ext_links = list(
+        (await session.scalars(select(ExternalLink).where(ExternalLink.work_id == work.id))).all()
     )
+    imdb_link = next((ln for ln in all_ext_links if ln.source == "imdb"), None)
     imdb_id_str = imdb_link.external_id if imdb_link else ""
+    work_bound_ids_map: dict[str, str] = {
+        str(ln.source): str(ln.external_id)
+        for ln in all_ext_links
+        if int(ln.season_number) == -1 and ln.external_id
+    }
+    season_bound_ids_map: dict[int, dict[str, str]] = {}
+    for ln in all_ext_links:
+        if int(ln.season_number) > 0 and ln.external_id:
+            season_bound_ids_map.setdefault(int(ln.season_number), {})[str(ln.source)] = str(ln.external_id)
 
     existing_seasons = {
         s.season_number: s
@@ -1130,6 +1142,72 @@ async def fuse_work_from_snapshots(
 
             distinct_all_cands = set(candidates.values())
             max_known_ep = max([*aired_reg_nums, *future_reg_nums, 0])
+            s_binding_payload = {
+                "tmdb_id": int(work.tmdb_id or 0),
+                "season": int(snum),
+                "work_links": {k: work_bound_ids_map[k] for k in sorted(work_bound_ids_map)},
+                "season_links": {k: v for k, v in sorted((season_bound_ids_map.get(int(snum)) or {}).items())},
+            }
+            binding_gen = hashlib.sha256(
+                json.dumps(s_binding_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            cur_broadcast_st = str(season.season_broadcast_status or work.work_status or "")
+            dispute_input_fp = hashlib.sha256(
+                json.dumps(
+                    {
+                        "binding_gen": binding_gen,
+                        "candidates": {k: int(v) for k, v in sorted(candidates.items())},
+                        "max_aired_reg": max(aired_reg_nums) if aired_reg_nums else 0,
+                        "max_future_reg": max(future_reg_nums) if future_reg_nums else 0,
+                        "broadcast_status": cur_broadcast_st,
+                        "manual_locked": False,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()[:24]
+            prev_disp_ctx = prev_ev.get("dispute_context") if isinstance(prev_ev.get("dispute_context"), dict) else {}
+            prev_input_fp = str(prev_disp_ctx.get("input_fingerprint") or "")
+            prev_sources_episodes = (
+                dict(prev_disp_ctx.get("sources_episodes") or {})
+                if isinstance(prev_disp_ctx.get("sources_episodes"), dict) and prev_disp_ctx.get("sources_episodes")
+                else {
+                    k: int(prev_ev[k])
+                    for k in ("tmdb", "douban", "bangumi", "neodb")
+                    if type(prev_ev.get(k)) is int and int(prev_ev[k]) > 0
+                }
+            )
+            dispute_inputs_unchanged = bool(prev_input_fp and prev_input_fp == dispute_input_fp)
+            if not prev_input_fp and prev_sources_episodes:
+                dispute_inputs_unchanged = (
+                    prev_sources_episodes == {k: int(v) for k, v in sorted(candidates.items())}
+                    and prev_ev.get("observed_max_episode") == (max(aired_reg_nums) if aired_reg_nums else 0)
+                )
+
+            def _build_dispute_context(verdict_src: str, reason_val: str) -> dict[str, Any]:
+                conflicting = (
+                    sorted(candidates.keys())
+                    if len(distinct_all_cands) > 1
+                    else (["tmdb", "episodes_table"] if (candidates and max_known_ep > max(candidates.values())) else [])
+                )
+                return {
+                    "work_id": int(work.id),
+                    "season_number": int(snum),
+                    "binding_gen": binding_gen,
+                    "input_fingerprint": dispute_input_fp,
+                    "input_changed": bool(prev_input_fp and prev_input_fp != dispute_input_fp),
+                    "sources_episodes": {k: int(v) for k, v in sorted(candidates.items())},
+                    "prev_sources_episodes": prev_sources_episodes,
+                    "highest_regular_episode": max_known_ep,
+                    "aired_max_episode": max(aired_reg_nums) if aired_reg_nums else 0,
+                    "future_max_episode": max(future_reg_nums) if future_reg_nums else 0,
+                    "broadcast_status": cur_broadcast_st,
+                    "pt_evidence_version": PT_RULE_VERSION,
+                    "manual_locked": False,
+                    "conflicting_sources": conflicting,
+                    "bookkeeping_source": "tmdb",
+                    "verdict": verdict_src,
+                    "reason": reason_val,
+                }
 
             if tmdb_ep and douban_ep:
                 if tmdb_ep == douban_ep and len(distinct_all_cands) == 1 and max_known_ep <= tmdb_ep:
@@ -1151,6 +1229,7 @@ async def fuse_work_from_snapshots(
                         "last_confirmed_at": prev_ev.get("last_confirmed_at") if prev_total_ep == tmdb_ep and prev_adj_source == "tmdb_douban_consensus" else now_utc_iso,
                         "next_recheck_at": None,
                         "decision_history": _record_transition("tmdb_douban_consensus", tmdb_ep, "dual_authority_consensus"),
+                        "dispute_context": _build_dispute_context("tmdb_douban_consensus", "dual_authority_consensus"),
                     }
                     summary_notes.append(f"S{snum}: TMDB与豆瓣一致({tmdb_ep}集)自动采纳")
                 else:
@@ -1263,10 +1342,19 @@ async def fuse_work_from_snapshots(
                             "last_fetch_status": pt_st,
                             "next_recheck_at": None,
                             "decision_history": _record_transition("mediaflow_pt_verified", adopted, "complete_pack_consensus"),
+                            "dispute_context": _build_dispute_context("mediaflow_pt_verified", "complete_pack_consensus"),
                         }
                         summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
-                    elif prev_was_pt_confirmed and is_transient_unavailable and not has_counter_evidence:
-                        # 旧确认遇暂时超时/202/未请求且无实质反证：保留已确认值与时间，不退回暂定，但若为超时/202/异常仍登记重试
+                    elif prev_was_pt_confirmed and (
+                        is_transient_unavailable
+                        or (
+                            dispute_inputs_unchanged
+                            and prev_ev.get("rule_version") == PT_RULE_VERSION
+                            and not prev_ev.get("needs_recheck")
+                            and pt_st not in ("recheck_after_unlock",)
+                        )
+                    ) and not has_counter_evidence:
+                        # 旧确认遇暂时超时/202/未请求且无实质反证：保留已确认值与时间；若输入指纹完全未变且非显式瞬时错误则稳态复用不重开
                         need_retry = pt_st in ("timeout", "pending_202", "error")
                         if need_retry:
                             needs_recheck = True
@@ -1287,6 +1375,7 @@ async def fuse_work_from_snapshots(
                             "needs_recheck_reason": f"pt_reverify_{pt_st}" if need_retry else "",
                             "next_recheck_at": next_recheck_iso if need_retry else None,
                             "decision_history": _record_transition("mediaflow_pt_verified", prev_total_ep, f"keep_confirmed_on_{pt_st}"),
+                            "dispute_context": _build_dispute_context("mediaflow_pt_verified", f"keep_confirmed_on_{pt_st}"),
                         }
                         if shadow_diff:
                             season.pt_evidence["_shadow_v2"] = shadow_diff
@@ -1319,6 +1408,7 @@ async def fuse_work_from_snapshots(
                                 "last_fetch_status": pt_st,
                                 "next_recheck_at": next_recheck_iso,
                                 "decision_history": _record_transition("auto_priority_recheck", adopted_out, "out_of_range"),
+                                "dispute_context": _build_dispute_context("auto_priority_recheck", "out_of_range"),
                             }
                             summary_notes.append(f"S{snum}: {pt_analysis['reason']}")
                         elif pt_analysis.get("tentative_episodes"):
@@ -1339,6 +1429,10 @@ async def fuse_work_from_snapshots(
                                 "decision_history": _record_transition(
                                     "mediaflow_pt_tentative_lower_bound",
                                     adopted,
+                                    reason_code or "observed_lower_bound",
+                                ),
+                                "dispute_context": _build_dispute_context(
+                                    "mediaflow_pt_tentative_lower_bound",
                                     reason_code or "observed_lower_bound",
                                 ),
                             }
@@ -1383,6 +1477,10 @@ async def fuse_work_from_snapshots(
                                     adopted_fb,
                                     reason_code or "insufficient_evidence",
                                 ),
+                                "dispute_context": _build_dispute_context(
+                                    "auto_priority_recheck",
+                                    reason_code or "insufficient_evidence",
+                                ),
                             }
                             summary_notes.append(
                                 f"S{snum}: TMDB({tmdb_ep})与豆瓣({douban_ep})暂不一致({reason_code or pt_st})，"
@@ -1406,6 +1504,7 @@ async def fuse_work_from_snapshots(
                                 "needs_recheck": True,
                                 "needs_recheck_reason": "out_of_range",
                                 "next_recheck_at": next_recheck_iso,
+                                "dispute_context": _build_dispute_context("auto_priority_recheck", "out_of_range"),
                             }
                         else:
                             season.total_episodes = c_val
@@ -1420,6 +1519,7 @@ async def fuse_work_from_snapshots(
                                 "needs_recheck": False,
                                 "needs_recheck_reason": "",
                                 "next_recheck_at": None,
+                                "dispute_context": _build_dispute_context(f"single_{pref}", "single_authority"),
                             }
                         break
 
@@ -1442,6 +1542,28 @@ async def fuse_work_from_snapshots(
                 season.pt_evidence = ev_copy
 
         await recalculate_season_aggregates(session, work, season)
+        # 在季播期汇总后同步更新 dispute_context.broadcast_status 与 input_fingerprint，消除新建季首轮 unknown -> airing 的假变动
+        if snum > 0 and isinstance(season.pt_evidence, dict) and isinstance(season.pt_evidence.get("dispute_context"), dict):
+            ev_sync = dict(season.pt_evidence)
+            dctx_sync = dict(ev_sync["dispute_context"])
+            post_bs = str(season.season_broadcast_status or work.work_status or "")
+            if dctx_sync.get("broadcast_status") != post_bs:
+                dctx_sync["broadcast_status"] = post_bs
+                dctx_sync["input_fingerprint"] = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "binding_gen": dctx_sync.get("binding_gen", ""),
+                            "candidates": dctx_sync.get("sources_episodes") or {},
+                            "max_aired_reg": int(dctx_sync.get("aired_max_episode") or 0),
+                            "max_future_reg": int(dctx_sync.get("future_max_episode") or 0),
+                            "broadcast_status": post_bs,
+                            "manual_locked": bool(dctx_sync.get("manual_locked")),
+                        },
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()[:24]
+                ev_sync["dispute_context"] = dctx_sync
+                season.pt_evidence = ev_sync
 
     if work.media_type == "movie":
         work.needs_recheck = False

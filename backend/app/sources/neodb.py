@@ -47,6 +47,10 @@ _NEODB_INFLIGHT_UUID_LOOKUPS: weakref.WeakKeyDictionary[
 # 追踪曾返回 202 的外链/UUID 以便统计 202 -> 200 转正次数
 _NEODB_SEEN_202_KEYS: OrderedDict[str, float] = OrderedDict()
 
+# v1.2.18 P1-2：同批到期 UUID 重验滑窗配额（仅在集中到期突发或 429 恢复爬坡期分散重验，绝不提前请求、绝不续写过期验证）
+_NEODB_EXPIRY_REVERIFY_WINDOW: OrderedDict[str, float] = OrderedDict()
+_NEODB_EXPIRY_WINDOW_SEC = 60.0
+
 _NEODB_REDUCTION_STATS: dict[str, int] = {
     "external_singleflight_merged": 0,
     "uuid_singleflight_merged": 0,
@@ -60,6 +64,7 @@ _NEODB_REDUCTION_STATS: dict[str, int] = {
     "uuid_eligible": 0,
     "uuid_missing_or_changed": 0,
     "uuid_expired": 0,
+    "uuid_expiry_dispersed_deferred": 0,
     "uuid_invalid_timestamp": 0,
     "uuid_reused_under_6h": 0,
     "uuid_reused_6h_to_24h": 0,
@@ -72,6 +77,34 @@ _NEODB_REDUCTION_STATS: dict[str, int] = {
 }
 
 
+def try_acquire_neodb_expiry_reverify_slot(
+    work_key: str,
+    *,
+    max_per_minute: int = 8,
+    in_429_ramp: bool = False,
+) -> tuple[bool, str]:
+    """
+    v1.2.18 P1-2：分散同批到期 UUID 重验：
+    - 正常单条或低频到期立刻放行 (True, "expired_reverify")；
+    - 429 恢复爬坡期自动收紧为每分钟最多 2 条到期重验，非爬坡期默认每分钟最多 8 条；
+    - 超额时返回 (False, "ramp_dispersed"|"burst_dispersed")，调用方延后至下轮且绝不续写过期验证时间。
+    """
+    now_m = time.monotonic()
+    for k in [key for key, ts in _NEODB_EXPIRY_REVERIFY_WINDOW.items() if now_m - ts >= _NEODB_EXPIRY_WINDOW_SEC]:
+        _NEODB_EXPIRY_REVERIFY_WINDOW.pop(k, None)
+    eff_cap = max(1, min(int(max_per_minute), 2 if in_429_ramp else int(max_per_minute)))
+    if len(_NEODB_EXPIRY_REVERIFY_WINDOW) >= eff_cap:
+        return False, ("ramp_dispersed" if in_429_ramp else "burst_dispersed")
+    _NEODB_EXPIRY_REVERIFY_WINDOW[f"{work_key}:{now_m:.6f}"] = now_m
+    while len(_NEODB_EXPIRY_REVERIFY_WINDOW) > 256:
+        _NEODB_EXPIRY_REVERIFY_WINDOW.popitem(last=False)
+    return True, ("expired_reverify_ramp" if in_429_ramp else "expired_reverify")
+
+
+def reset_neodb_expiry_reverify_window() -> None:
+    _NEODB_EXPIRY_REVERIFY_WINDOW.clear()
+
+
 def get_neodb_reduction_stats() -> dict[str, int]:
     return dict(_NEODB_REDUCTION_STATS)
 
@@ -79,6 +112,7 @@ def get_neodb_reduction_stats() -> dict[str, int]:
 def reset_neodb_reduction_stats() -> None:
     for k in _NEODB_REDUCTION_STATS:
         _NEODB_REDUCTION_STATS[k] = 0
+    _NEODB_EXPIRY_REVERIFY_WINDOW.clear()
 
 
 def bump_neodb_reduction_counter(key: str, delta: int = 1) -> None:

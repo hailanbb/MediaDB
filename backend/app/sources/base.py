@@ -76,6 +76,46 @@ class SourceFetchError(RuntimeError):
         super().__init__(f"[{source}] {safe_msg}")
 
 
+_SEMANTIC_REJECT_ERROR_KINDS = frozenset(
+    {
+        "id_mismatch",
+        "uuid_mismatch",
+        "media_type_mismatch",
+        "ownership_mismatch",
+        "season_mismatch",
+        "season_id_mismatch",
+        "missing_season_number",
+        "missing_uuid",
+        "invalid_payload",
+        "invalid_web_html",
+        "missing_required_fields",
+        "parse_error",
+        "incomplete_season",
+        "duplicate_episode_number",
+    }
+)
+
+
+def classify_failure_kind(exc: BaseException) -> str:
+    """区分四类来源失败/跳过口径：not_sent / transport_error / semantic_reject / upstream_error。"""
+    if isinstance(exc, CircuitOpenError):
+        return "not_sent"
+    if isinstance(exc, SourceFetchError):
+        if not exc.request_sent:
+            return "not_sent"
+        ek = str(exc.error_kind or "").strip().lower()
+        if ek in _SEMANTIC_REJECT_ERROR_KINDS:
+            return "semantic_reject"
+        if ek in ("timeout", "network", "task_budget_exceeded") or (exc.status_code is None and exc.retryable):
+            return "transport_error"
+        if exc.status_code is not None and exc.status_code >= 500:
+            return "transport_error"
+        return "upstream_error"
+    if isinstance(exc, (httpx.HTTPError, TimeoutError, OSError)):
+        return "transport_error"
+    return "upstream_error"
+
+
 def parse_retry_after(
     header_val: str | None,
     *,

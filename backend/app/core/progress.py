@@ -223,16 +223,39 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
     stamps = sorted(points)
     total = current["recheck_works_total"]
 
-    # 计算近 24 小时电视剧严格完成净变化（供扩库门槛与总览展示）
+    # 计算近 24h / 6h 电视剧严格完成、全库严格完成与全库主体可用各自独立净变化（供扩库门槛与首页分别展示）
     tv_strict_delta_24h: int | None = None
+    strict_complete_delta_24h: int | None = None
+    core_ready_delta_24h: int | None = None
+    strict_complete_delta_6h: int | None = None
+    core_ready_delta_6h: int | None = None
     cur_tv_comp = (current.get("tv_progress") or {}).get("complete") if isinstance(current.get("tv_progress"), dict) else None
-    if type(cur_tv_comp) is int and stamps:
+    cur_all_dual = (current.get("work_readiness_dual") or {}).get("all") if isinstance(current.get("work_readiness_dual"), dict) else None
+    cur_all_strict = cur_all_dual.get("complete") if isinstance(cur_all_dual, dict) and type(cur_all_dual.get("complete")) is int else None
+    cur_all_core = cur_all_dual.get("core_ready") if isinstance(cur_all_dual, dict) and type(cur_all_dual.get("core_ready")) is int else None
+    if stamps:
         target_24h = now_ref - timedelta(hours=24)
         p24 = min(stamps, key=lambda t: abs(t - target_24h))
         if abs(p24 - target_24h) <= timedelta(minutes=20):
-            old_tv = points[p24].get("tv_progress")
-            if isinstance(old_tv, dict) and type(old_tv.get("complete")) is int:
-                tv_strict_delta_24h = int(cur_tv_comp) - int(old_tv["complete"])
+            if type(cur_tv_comp) is int:
+                old_tv = points[p24].get("tv_progress")
+                if isinstance(old_tv, dict) and type(old_tv.get("complete")) is int:
+                    tv_strict_delta_24h = int(cur_tv_comp) - int(old_tv["complete"])
+            old_dual_24 = (points[p24].get("work_readiness_dual") or {}).get("all") if isinstance(points[p24].get("work_readiness_dual"), dict) else None
+            if isinstance(old_dual_24, dict):
+                if cur_all_strict is not None and type(old_dual_24.get("complete")) is int:
+                    strict_complete_delta_24h = int(cur_all_strict) - int(old_dual_24["complete"])
+                if cur_all_core is not None and type(old_dual_24.get("core_ready")) is int:
+                    core_ready_delta_24h = int(cur_all_core) - int(old_dual_24["core_ready"])
+        target_6h = now_ref - timedelta(hours=6)
+        p6 = min(stamps, key=lambda t: abs(t - target_6h))
+        if abs(p6 - target_6h) <= timedelta(minutes=12):
+            old_dual_6 = (points[p6].get("work_readiness_dual") or {}).get("all") if isinstance(points[p6].get("work_readiness_dual"), dict) else None
+            if isinstance(old_dual_6, dict):
+                if cur_all_strict is not None and type(old_dual_6.get("complete")) is int:
+                    strict_complete_delta_6h = int(cur_all_strict) - int(old_dual_6["complete"])
+                if cur_all_core is not None and type(old_dual_6.get("core_ready")) is int:
+                    core_ready_delta_6h = int(cur_all_core) - int(old_dual_6["core_ready"])
 
     trend: dict[str, Any] = {
         "as_of": now.isoformat(),
@@ -240,6 +263,10 @@ def patrol_trend(root: Path, now: datetime, current: dict[str, Any]) -> dict[str
         "status": "insufficient",
         "windows": [],
         "tv_strict_ready_delta_24h": tv_strict_delta_24h,
+        "strict_complete_delta_24h": strict_complete_delta_24h,
+        "core_ready_delta_24h": core_ready_delta_24h,
+        "strict_complete_delta_6h": strict_complete_delta_6h,
+        "core_ready_delta_6h": core_ready_delta_6h,
         "read_meta": read_meta,
     }
     if not total:

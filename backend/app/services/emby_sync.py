@@ -173,6 +173,9 @@ class EmbyClient:
         seen_emby_map: dict[str, dict[str, Any]] = {}
         collected: list[dict[str, Any]] = []
         self.last_library_fetch_meta = {}
+        t_pag0 = time.perf_counter()
+        total_pages_fetched = 0
+        per_library_ms: dict[str, float] = {}
 
         scopes: list[str | None] = list(parent_ids) if parent_ids else [None]
         lib_errors: list[Exception] = []
@@ -180,8 +183,10 @@ class EmbyClient:
         async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
             for pid in scopes:
                 lib_key = str(pid or "__all__")
+                t_lib0 = time.perf_counter()
                 start_index = 0
                 lib_raw_cnt = 0
+                lib_pages = 0
                 lib_complete = True
                 lib_err_msg = ""
                 try:
@@ -192,6 +197,8 @@ class EmbyClient:
                             "Fields": "ProviderIds,Path,ProductionYear,OriginalTitle",
                             "EnableImages": "false",
                             "EnableUserData": "false",
+                            "SortBy": "SortName,Id",
+                            "SortOrder": "Ascending",
                             "StartIndex": start_index,
                             "Limit": page_size,
                         }
@@ -199,6 +206,8 @@ class EmbyClient:
                             params["ParentId"] = pid
 
                         page_data = await self._get_json(client, "/Items", params=params)
+                        lib_pages += 1
+                        total_pages_fetched += 1
                         items = (page_data.get("Items") or []) if isinstance(page_data, dict) else []
                         total_record = int(page_data.get("TotalRecordCount") or 0) if isinstance(page_data, dict) else 0
 
@@ -235,13 +244,22 @@ class EmbyClient:
                     lib_err_msg = redact_sensitive_text(str(exc))[:200]
                     lib_errors.append(exc)
 
+                lib_ms = round((time.perf_counter() - t_lib0) * 1000.0, 1)
+                per_library_ms[lib_key] = lib_ms
                 self.last_library_fetch_meta[lib_key] = {
                     "library_id": lib_key,
                     "complete": lib_complete,
                     "raw_items": lib_raw_cnt,
+                    "pages_fetched": lib_pages,
+                    "duration_ms": lib_ms,
                     "error": lib_err_msg,
                 }
 
+        self.last_pagination_metrics = {
+            "pagination_ms": round((time.perf_counter() - t_pag0) * 1000.0, 1),
+            "pages_fetched": total_pages_fetched,
+            "per_library_ms": per_library_ms,
+        }
         if lib_errors and succeeded_libs == 0:
             raise lib_errors[0]
 
@@ -876,6 +894,7 @@ async def scan_emby_inventory_delta(
         "new_samples": new_items[:30],
         "skipped_samples": skipped_no_id[:15],
         "duration_ms": duration_ms,
+        "pagination_metrics": dict(getattr(client, "last_pagination_metrics", {}) or {}),
         "_new_items": new_items,
         "_all_items": all_valid_items,
     }
@@ -890,9 +909,12 @@ async def _upsert_staged_candidates_in_tx(
     quarantined_map: dict[tuple[str, int], dict[str, Any]],
     scan_run_uid: str,
     now_dt: datetime,
+    delta_out: dict[str, int] | None = None,
 ) -> int:
-    """按 (media_type, tmdb_id) 幂等写入/更新 Emby 待发候选清单，保留多库归属，返回当前处于 staged 待发放状态的新增数"""
+    """按 (media_type, tmdb_id) 幂等写入/更新 Emby 待发候选清单，保留多库归属并拆分新增/刷新/状态变动统计"""
     if not all_valid_items:
+        if delta_out is not None:
+            delta_out.update({"newly_discovered": 0, "refreshed_existing": 0, "status_changed": 0})
         return 0
     by_type: dict[str, list[int]] = {"movie": [], "tv": []}
     for it in all_valid_items:
@@ -917,6 +939,9 @@ async def _upsert_staged_candidates_in_tx(
                 existing_rows_map[(str(r.media_type), int(r.tmdb_id))] = r
 
     newly_staged = 0
+    newly_discovered = 0
+    refreshed_existing = 0
+    status_changed = 0
     for it in all_valid_items:
         mt = str(it["media_type"])
         tid = int(it["tmdb_id"])
@@ -949,9 +974,13 @@ async def _upsert_staged_candidates_in_tx(
                 updated_at=now_dt,
             )
             session.add(row)
+            newly_discovered += 1
             if desired_status == "staged":
                 newly_staged += 1
         else:
+            refreshed_existing += 1
+            if row.status != desired_status:
+                status_changed += 1
             merged_lids = list(row.library_ids or [])
             for lid in lids:
                 if lid not in merged_lids:
@@ -965,6 +994,15 @@ async def _upsert_staged_candidates_in_tx(
             row.status = desired_status
             row.updated_at = now_dt
     await session.flush()
+    if delta_out is not None:
+        delta_out.update(
+            {
+                "newly_discovered": newly_discovered,
+                "refreshed_existing": refreshed_existing,
+                "status_changed": status_changed,
+                "newly_staged": newly_staged,
+            }
+        )
     return newly_staged
 
 

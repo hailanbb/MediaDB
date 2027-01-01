@@ -179,10 +179,12 @@ class PriorityTaskQueue:
                     self._stats["failed"] += 1
                     self._pool_stats[pool_name]["failed"] += 1
                     err_clean = redact_sensitive_text(str(result.get("error") or "task returned ok=false"))[:400]
+                    exec_key = str(result.get("exec_key") or f"{task.dedup_key}:{started_at}")
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
                         "dedup_key": task.dedup_key,
+                        "exec_key": exec_key,
                         "status": "failed",
                         "started_at": started_at,
                         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -190,9 +192,10 @@ class PriorityTaskQueue:
                         "detail": result,
                     })
                     logger.warning(
-                        "Worker 任务失败: worker=%s key=%s category=%s err=%s",
+                        "Worker 任务失败: worker=%s key=%s exec_key=%s category=%s err=%s",
                         worker_name,
                         task.dedup_key,
+                        exec_key,
                         result.get("error_category") or "-",
                         err_clean[:240],
                     )
@@ -201,10 +204,12 @@ class PriorityTaskQueue:
                     self._stats["partial"] += 1
                     self._pool_stats[pool_name]["completed"] += 1
                     self._pool_stats[pool_name]["partial"] += 1
+                    exec_key = str(result.get("exec_key") or f"{task.dedup_key}:{started_at}")
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
                         "dedup_key": task.dedup_key,
+                        "exec_key": exec_key,
                         "status": "partial",
                         "started_at": started_at,
                         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -217,8 +222,12 @@ class PriorityTaskQueue:
                     now_m = time.monotonic()
                     total_p = sum(self._partial_window_counts.values())
                     if total_p >= 25 or (total_p > 0 and (now_m - self._last_partial_summary_at) >= 300.0):
+                        seq_p = int(getattr(self, "_partial_summary_seq", 0)) + 1
+                        self._partial_summary_seq = seq_p
                         logger.warning(
-                            "Worker 部分完成分组摘要: counts=%s samples=%s",
+                            "Worker 部分完成分组摘要: seq=%d window_s=%d counts=%s samples=%s",
+                            seq_p,
+                            int(max(0.0, now_m - self._last_partial_summary_at)),
                             dict(self._partial_window_counts),
                             list(self._partial_window_samples),
                         )
@@ -228,10 +237,12 @@ class PriorityTaskQueue:
                 else:
                     self._stats["completed"] += 1
                     self._pool_stats[pool_name]["completed"] += 1
+                    exec_key = str((result or {}).get("exec_key") or f"{task.dedup_key}:{started_at}") if isinstance(result, dict) else f"{task.dedup_key}:{started_at}"
                     self._recent_events.appendleft({
                         "worker": worker_name,
                         "task_type": task.task_type,
                         "dedup_key": task.dedup_key,
+                        "exec_key": exec_key,
                         "status": "completed",
                         "started_at": started_at,
                         "finished_at": datetime.now(timezone.utc).isoformat(),

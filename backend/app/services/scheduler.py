@@ -111,6 +111,10 @@ class PatrolScheduler:
         self._last_lane_stats: dict[str, Any] = {}
         self._patrol_audit: dict[str, Any] = {}
         self._unassigned_rounds: dict[tuple[str, int], int] = {}
+        # v1.2.18 P1-1：保鲜通道独立等待追踪（按 (media_type, tmdb_id) + due_at 隔离，绝不混入复核计数）
+        self._freshness_wait_tracker: dict[tuple[str, int], dict[str, Any]] = {}
+        self._freshness_floor_debt_count: int = 0
+        self._freshness_floor_debt_expires_at: datetime | None = None
         self._last_healthy_frame: datetime | None = None
         self._release_under_review: str | None = None
         self._healthy_frames = 0
@@ -561,7 +565,7 @@ class PatrolScheduler:
             # 在共享源状态同步前结束本地事务，空巡检也保留独立期初。
             from app.services.gaps import ensure_daily_opening_baseline
 
-            await ensure_daily_opening_baseline(session, now=now)
+            await ensure_daily_opening_baseline(session, now=now, captured_by="scheduler")
             await session.commit()
 
             # 4. 冷却感知 + 关键操作冷却批量同步 + 统一抽样与单季绑定 + 有界续扫 + 跨进程持久化派发
@@ -1133,9 +1137,10 @@ class PatrolScheduler:
                     else:
                         eligible_recheck.sort(key=lambda item: (-item[5], -item[3]))
 
-                eligible_fresh: list[tuple[str, int, dict[str, Any], int]] = []
+                eligible_fresh: list[tuple[str, int, dict[str, Any], int, str, str]] = []
                 fresh_cur_waits: list[int] = []
                 fresh_first_waits: list[int] = []
+                active_fresh_due_map: dict[tuple[str, int], tuple[str, str, int]] = {}
                 for w in freshness_due_rows:
                     if not _not_inflight(w):
                         skipped_inflight += 1
@@ -1144,6 +1149,13 @@ class PatrolScheduler:
                     fw_first_s = _calc_first_due_wait_sec(w)
                     fresh_cur_waits.append(fw_cur_s)
                     fresh_first_waits.append(fw_first_s)
+                    w_due_iso = (
+                        (w.next_check_at if w.next_check_at.tzinfo else w.next_check_at.replace(tzinfo=timezone.utc)).isoformat()
+                        if w.next_check_at is not None
+                        else ""
+                    )
+                    w_anon = hashlib.sha256(f"work:{w.id}".encode()).hexdigest()[:16]
+                    active_fresh_due_map[(w.media_type, int(w.tmdb_id))] = (w_anon, w_due_iso, fw_cur_s)
                     eligible_fresh.append(
                         (
                             w.media_type,
@@ -1155,15 +1167,32 @@ class PatrolScheduler:
                                 "policy_version": TARGETED_POLICY_VERSION,
                             },
                             fw_cur_s,
+                            w_anon,
+                            w_due_iso,
                         )
                     )
+                # 清理已离队、已撤销或排期变化（due_at 变动）的旧保鲜等待条目
+                for fk_old in list(self._freshness_wait_tracker.keys()):
+                    cur_f_info = active_fresh_due_map.get(fk_old)
+                    if cur_f_info is None or self._freshness_wait_tracker[fk_old].get("due_at") != cur_f_info[1]:
+                        self._freshness_wait_tracker.pop(fk_old, None)
+                # 优先将连续可执行未选轮数高、可执行等待久的保鲜项排在前面（确保有空余名额时两轮内消化）
+                if eligible_fresh:
+                    eligible_fresh.sort(
+                        key=lambda item: (
+                            -(self._freshness_wait_tracker.get((item[0], item[1]), {}).get("unselected_rounds", 0)),
+                            -(self._freshness_wait_tracker.get((item[0], item[1]), {}).get("runnable_wait_seconds", 0)),
+                            -item[3],
+                        )
+                    )
+
                 lane_stats["freshness"]["candidates"] = len(eligible_fresh)
                 lane_stats["freshness"]["oldest_wait_seconds"] = max(fresh_cur_waits) if fresh_cur_waits else 0
                 lane_stats["freshness"]["p95_wait_seconds"] = _p95_int(fresh_cur_waits)
                 lane_stats["freshness"]["first_due_oldest_wait_seconds"] = max(fresh_first_waits) if fresh_first_waits else 0
                 lane_stats["freshness"]["first_due_p95_wait_seconds"] = _p95_int(fresh_first_waits)
 
-                # v1.2.13 T3：普通保鲜保底（核心源健康、在播已保障、复核等待可控且存在高龄保鲜时，每轮预留 1-2 个名额；在播时效恶化即自动撤回）
+                # v1.2.13 T3 + v1.2.18 P1-1：普通保鲜保底 + 有界欠额衰减 + 冷却期绝不补发 + 恢复后先空余名额/旁路模拟最多补 1 项
                 reserved_airing = max(1, int(patrol_batch_limit * 0.35))
                 reserved_recheck = max(1, int(patrol_batch_limit * 0.25))
                 backlog_elevated = db_backlog_items >= patrol_batch_limit
@@ -1172,6 +1201,13 @@ class PatrolScheduler:
                 floor_min_age_s = max(60, int(sched_cfg.get("freshness_floor_min_age_seconds", 1800)))
                 airing_sla_s = max(300, int(sched_cfg.get("airing_sla_guard_seconds", 1800)))
                 recheck_sla_s = max(600, int(sched_cfg.get("recheck_sla_guard_seconds", 7200)))
+                freshness_debt_cap = max(1, min(3, cfg_floor_quota or 1))
+                freshness_catchup_mode = str(sched_cfg.get("freshness_catchup_mode") or "shadow").strip().lower()
+                if not eligible_fresh or (
+                    self._freshness_floor_debt_expires_at is not None and now >= self._freshness_floor_debt_expires_at
+                ):
+                    self._freshness_floor_debt_count = 0
+                    self._freshness_floor_debt_expires_at = None
 
                 floor_fresh = 0
                 if cfg_floor_quota > 0 and eligible_fresh and patrol_batch_limit >= 4:
@@ -1201,8 +1237,27 @@ class PatrolScheduler:
                     rem_budget -= extra_rec
 
                 extra_fresh = 0 if (backlog_elevated or aux_core_cooling) else min(max(0, len(eligible_fresh) - floor_fresh), rem_budget)
+                # 冷却结束后优先使用空余名额；若存在有界欠额且有空余名额，旁路模拟最多补 1 项（active 模式下最多实补 1 项且绝不超批上限）
+                freshness_catchup_shadow = 0
+                freshness_catchup_applied = 0
+                rem_fresh_unassigned = max(0, len(eligible_fresh) - floor_fresh - extra_fresh)
+                rem_after_extra = max(0, rem_budget - extra_fresh)
+                if (not aux_core_cooling) and rem_fresh_unassigned > 0 and rem_after_extra > 0 and (
+                    self._freshness_floor_debt_count > 0
+                    or any(
+                        (self._freshness_wait_tracker.get((f[0], f[1]), {}).get("unselected_rounds", 0) >= 1)
+                        for f in eligible_fresh[floor_fresh + extra_fresh :]
+                    )
+                ):
+                    freshness_catchup_shadow = 1
+                    if freshness_catchup_mode == "active":
+                        freshness_catchup_applied = 1
+                        extra_fresh += 1
                 take_fresh = floor_fresh + extra_fresh
                 lane_stats["freshness_floor_applied"] = floor_fresh
+                lane_stats["freshness"]["catchup_mode"] = freshness_catchup_mode
+                lane_stats["freshness"]["catchup_shadow_would_add"] = freshness_catchup_shadow
+                lane_stats["freshness"]["catchup_applied"] = freshness_catchup_applied
 
                 # 受保护或已入队的作品不会出现在本轮可运行集合中。
                 for candidates in (eligible_airing, eligible_recheck):
@@ -1223,10 +1278,40 @@ class PatrolScheduler:
                         recheck_bulk.append((mt, tid, sc))
 
                 fresh_chosen: list[tuple[str, int, dict[str, Any]]] = []
-                for idx_f, (mt_f, tid_f, sc_f, _fw_s) in enumerate(eligible_fresh[:take_fresh]):
+                fresh_chosen_keys: set[tuple[str, int]] = set()
+                for idx_f, (mt_f, tid_f, sc_f, _fw_s, _fanon, _fdue) in enumerate(eligible_fresh[:take_fresh]):
                     if idx_f < floor_fresh:
                         sc_f = {**sc_f, "freshness_floor": True, "verify_changed_only": True}
                     fresh_chosen.append((mt_f, tid_f, sc_f))
+                    fresh_chosen_keys.add((mt_f, tid_f))
+                    self._freshness_wait_tracker.pop((mt_f, tid_f), None)
+
+                # 更新保鲜未选目标独立等待统计（区分冷却保护等待与真实可执行等待）
+                cycle_step_s = max(60, int(round(self._patrol_interval_seconds or 300.0)))
+                withdraw_reason = str(lane_stats.get("freshness_floor_withdrawn_reason") or "")
+                for mt_f, tid_f, _sc_f, fw_cur_s, f_anon, f_due in eligible_fresh[take_fresh:]:
+                    fk = (mt_f, tid_f)
+                    tr = self._freshness_wait_tracker.get(fk)
+                    if tr is None or tr.get("due_at") != f_due:
+                        tr = {
+                            "work_key": f_anon,
+                            "due_at": f_due,
+                            "unselected_rounds": 0,
+                            "protection_wait_seconds": 0,
+                            "runnable_wait_seconds": 0,
+                            "last_reason": "",
+                        }
+                        self._freshness_wait_tracker[fk] = tr
+                    if aux_core_cooling:
+                        tr["protection_wait_seconds"] = int(tr["protection_wait_seconds"]) + cycle_step_s
+                        tr["last_reason"] = "core_source_cooling"
+                    else:
+                        tr["unselected_rounds"] = int(tr["unselected_rounds"]) + 1
+                        tr["runnable_wait_seconds"] = min(
+                            max(int(tr["runnable_wait_seconds"]) + cycle_step_s, cycle_step_s),
+                            max(fw_cur_s, int(tr["runnable_wait_seconds"]) + cycle_step_s),
+                        )
+                        tr["last_reason"] = withdraw_reason or ("backlog_elevated" if backlog_elevated else "batch_cap")
 
                 lane_stats["airing"]["dispatched"] = take_airing
                 lane_stats["recheck"]["dispatched"] = len(recheck_chosen)
@@ -1237,10 +1322,41 @@ class PatrolScheduler:
                 lane_stats["recheck"]["runnable_unassigned"] = (
                     post_disp_runnable_unassigned if lane_stats["recheck"]["scan_exhaustive"] else None
                 )
-                if lane_stats.get("freshness_floor_withdrawn_reason") and eligible_fresh:
-                    lane_stats["freshness_floor_debt"] = min(len(eligible_fresh), cfg_floor_quota)
-                else:
-                    lane_stats["freshness_floor_debt"] = 0
+                if withdraw_reason and eligible_fresh[take_fresh:]:
+                    self._freshness_floor_debt_count = min(
+                        freshness_debt_cap,
+                        self._freshness_floor_debt_count + min(len(eligible_fresh[take_fresh:]), cfg_floor_quota or 1),
+                    )
+                    self._freshness_floor_debt_expires_at = now + timedelta(minutes=30)
+                elif take_fresh > 0 and self._freshness_floor_debt_count > 0:
+                    self._freshness_floor_debt_count = max(0, self._freshness_floor_debt_count - take_fresh)
+                    if self._freshness_floor_debt_count == 0:
+                        self._freshness_floor_debt_expires_at = None
+                lane_stats["freshness_floor_debt"] = self._freshness_floor_debt_count
+                lane_stats["freshness"]["floor_debt_cap"] = freshness_debt_cap
+                lane_stats["freshness"]["floor_debt_expires_at"] = (
+                    self._freshness_floor_debt_expires_at.isoformat() if self._freshness_floor_debt_expires_at else None
+                )
+                fresh_tracked_vals = list(self._freshness_wait_tracker.values())
+                lane_stats["freshness"]["waiting_two_rounds"] = sum(
+                    1 for v in fresh_tracked_vals if int(v.get("unselected_rounds", 0)) >= 2
+                )
+                lane_stats["freshness"]["runnable_wait_max_seconds"] = max(
+                    (int(v.get("runnable_wait_seconds", 0)) for v in fresh_tracked_vals), default=0
+                )
+                lane_stats["freshness"]["protection_wait_max_seconds"] = max(
+                    (int(v.get("protection_wait_seconds", 0)) for v in fresh_tracked_vals), default=0
+                )
+                lane_stats["freshness"]["alert_over_30m_count"] = sum(
+                    1 for v in fresh_tracked_vals if int(v.get("runnable_wait_seconds", 0)) >= 1800
+                )
+                lane_stats["freshness"]["audit_over_45m_count"] = sum(
+                    1 for v in fresh_tracked_vals if int(v.get("runnable_wait_seconds", 0)) >= 2700
+                )
+                lane_stats["freshness"]["tracked_samples"] = sorted(
+                    fresh_tracked_vals,
+                    key=lambda v: (-int(v.get("runnable_wait_seconds", 0)), -int(v.get("protection_wait_seconds", 0))),
+                )[:5]
 
                 left = eligible_airing[take_airing:] + eligible_recheck[take_recheck:]
                 self._unassigned_rounds = {
@@ -1590,12 +1706,24 @@ class PatrolScheduler:
                 if rec_ts_ep is not None
                 else None
             )
+            proc_rss_mb: float | None = None
+            try:
+                if os.name == "posix":
+                    with open("/proc/self/statm", "r", encoding="utf-8") as fm:
+                        rss_pages = int(fm.read().split()[1])
+                    proc_rss_mb = round(rss_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 1)
+            except Exception:
+                proc_rss_mb = None
             self._last_cycle_timings_ms = {
                 "patrol_select_ms": patrol_select_ms,
                 "recovery_ms": recovery_ms,
                 "diag_ms": diag_ms,
                 "last_cycle_total_ms": self._prev_cycle_total_ms,
                 "last_cycle_emby_ms": self._last_cycle_timings_ms.get("emby_ms"),
+                "emby_pagination_ms": (self._last_emby_receipt.get("pagination_metrics") or {}).get("pagination_ms")
+                if isinstance(self._last_emby_receipt, dict)
+                else None,
+                "process_rss_mb": proc_rss_mb,
                 "poster_reconcile_status": poster_rec_st,
                 "independent_poster_reconcile_ms": indep_poster_ms,
                 "poster_reconcile_ms": indep_poster_ms,

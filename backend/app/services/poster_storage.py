@@ -626,8 +626,29 @@ def _format_stats_payload(entry: dict[str, int], *, scanning: bool = False, sour
     }
 
 
+def _detect_fs_type(root_dir: Path) -> str:
+    """只读识别海报目录文件系统类型（如 nfs/cifs/ext4），不输出宿主机绝对路径或敏感信息。"""
+    if os.name != "posix":
+        return "local"
+    try:
+        st_dev = root_dir.stat().st_dev
+        major_minor = f"{os.major(st_dev)}:{os.minor(st_dev)}"
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split(" - ", 1)
+                if len(parts) != 2:
+                    continue
+                left = parts[0].split()
+                right = parts[1].split()
+                if len(left) >= 3 and left[2] == major_minor and right:
+                    return str(right[0])[:24]
+    except Exception:
+        pass
+    return "posix"
+
+
 def reconcile_storage_stats() -> dict[str, Any]:
-    """扫描磁盘校对并刷新海报存储统计缓存（v1.2.12 H7：改用 os.scandir + DirEntry.stat 减少 NAS 系统调用，并记录耗时）"""
+    """扫描磁盘校对并刷新海报存储统计缓存（v1.2.12 H7 + v1.2.18 P1-4：记录目录数、文件读取速率与文件系统类型）"""
     global _LAST_RECONCILE_DURATION_MS
     t0 = time.perf_counter()
     root_dir = _posters_root()
@@ -635,7 +656,9 @@ def reconcile_storage_stats() -> dict[str, Any]:
     work_posters = 0
     people_posters = 0
     poster_bytes = 0
+    dirs_scanned = 0
     baseline = _load_persisted_storage_stats() or _STORAGE_STATS_CACHE.get(root_key) or {}
+    fs_type = _detect_fs_type(root_dir)
     errors = 0
     if not root_dir.is_dir():
         errors += 1
@@ -643,6 +666,7 @@ def reconcile_storage_stats() -> dict[str, Any]:
         stack: list[tuple[str, bool]] = [(root_key, False)]
         while stack:
             cur_dir, cur_is_people = stack.pop()
+            dirs_scanned += 1
             try:
                 with os.scandir(cur_dir) as it:
                     for entry in it:
@@ -661,7 +685,10 @@ def reconcile_storage_stats() -> dict[str, Any]:
                             errors += 1
             except OSError:
                 errors += 1
-    dur_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    dur_s = max(0.001, time.perf_counter() - t0)
+    dur_ms = round(dur_s * 1000.0, 1)
+    files_scanned = work_posters + people_posters
+    read_rate_fps = round(files_scanned / dur_s, 1)
     now_ts = int(time.time())
     entry = {
         "work_posters_count": work_posters,
@@ -676,8 +703,15 @@ def reconcile_storage_stats() -> dict[str, Any]:
         changed = latest.get("last_delta_at") != baseline.get("last_delta_at")
         empty_mount = work_posters + people_posters == 0 and bool(latest.get("poster_bytes"))
         attempt = {
-            "at": now_ts, "duration_ms": dur_ms, "read_errors": errors,
-            "changed_during_scan": changed, "unexpected_empty": empty_mount,
+            "at": now_ts,
+            "duration_ms": dur_ms,
+            "dirs_scanned": dirs_scanned,
+            "files_scanned": files_scanned,
+            "read_rate_files_per_sec": read_rate_fps,
+            "fs_type": fs_type,
+            "read_errors": errors,
+            "changed_during_scan": changed,
+            "unexpected_empty": empty_mount,
             "complete": not (errors or changed or empty_mount),
         }
         _LAST_ATTEMPTS[root_key] = attempt

@@ -32,9 +32,11 @@ _DOUBAN_ITEM_404_COUNTS: dict[str, int] = {}
 _DOUBAN_DOUBLE_404_BACKOFF: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _DOUBAN_DOUBLE_404_MAX = 4096
 
-# v1.2.15 P1-C：Web 回退命中率保护（连续全 404 时短时暂停 404 场景下的无效网页回退）
+# v1.2.15 P1-C + v1.2.18 P1-2：Web 回退命中率保护 + 单条目独立 24h -> 72h -> 168h Web 404 退避（不升级为整源熔断）
 _DOUBAN_WEB_FALLBACK_RESULTS: deque[tuple[float, bool]] = deque(maxlen=40)
 _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL: float = 0.0
+_DOUBAN_WEB_404_BACKOFF: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_DOUBAN_WEB_404_MAX = 4096
 
 # v1.2.14 4.3(4)：保护暂缓与保留就绪按来源独立拆分计数，避免其他源混入豆瓣指标
 _PROTECTION_DEFERRED_BY_SOURCE: dict[str, int] = {"douban": 0, "neodb": 0, "bangumi": 0, "tmdb": 0}
@@ -49,6 +51,7 @@ _DOUBAN_REDUCTION_STATS: dict[str, int] = {
     "subject_kind_fallback_404": 0,
     "subject_double_404_backoff_skipped": 0,
     "web_fallback_throttled_404": 0,
+    "web_404_item_backoff_skipped": 0,
     "subject_id_mismatch_rejected": 0,
     "subject_type_mismatch_rejected": 0,
     "subject_invalid_payload": 0,
@@ -124,13 +127,16 @@ def bump_douban_reduction_counter(key: str, delta: int = 1, *, source: str = "do
 
 
 def invalidate_douban_double_404_backoff(douban_id: str | None = None) -> None:
-    """新证据或人工核验触发时失效指定或全部豆瓣双 404 短退避记录。"""
+    """新证据或人工核验触发时失效指定或全部豆瓣双 404 及单条目 Web 404 退避记录。"""
     if not douban_id:
         _DOUBAN_DOUBLE_404_BACKOFF.clear()
+        _DOUBAN_WEB_404_BACKOFF.clear()
         return
     did = str(douban_id).strip()
     for k in [key for key in _DOUBAN_DOUBLE_404_BACKOFF if key[1] == did]:
         _DOUBAN_DOUBLE_404_BACKOFF.pop(k, None)
+    for k in [key for key in _DOUBAN_WEB_404_BACKOFF if key[1] == did]:
+        _DOUBAN_WEB_404_BACKOFF.pop(k, None)
 
 
 def record_douban_search_telemetry(
@@ -499,6 +505,24 @@ class DoubanClient(BaseSourceClient):
 
         global _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL
         if self.cfg.get("enable_web_fallback", True):
+            # v1.2.18 P1-2：单条目独立 Web 404 阶梯退避（24h -> 72h -> 168h），避免无收益重复 Web 404
+            if not force_refresh and not force_optional:
+                w404_entry = _DOUBAN_WEB_404_BACKOFF.get(backoff_key)
+                if w404_entry is not None:
+                    if float(w404_entry.get("until_epoch", 0.0)) > time.time():
+                        _DOUBAN_REDUCTION_STATS["web_404_item_backoff_skipped"] += 1
+                        until_w404 = datetime.fromtimestamp(float(w404_entry["until_epoch"]), tz=timezone.utc)
+                        raise SourceFetchError(
+                            "douban",
+                            f"豆瓣条目 {expected_did} 处于单条目 Web 404 退避期（至 {until_w404.isoformat()}，未解绑原绑定）",
+                            status_code=404,
+                            operation="douban_web_subject",
+                            retryable=False,
+                            error_kind="double_404_confirmed" if frodo_404_kinds >= len(kinds_order) else "web_404_backoff",
+                            retry_after_at=until_w404,
+                            request_sent=False,
+                        )
+                    _DOUBAN_WEB_404_BACKOFF.pop(backoff_key, None)
             # 若 Frodo 已双 404 且近期 Web 回退持续 0% 命中（连续 >=5 次 404），非强刷时暂缓无效 Web 回退
             if frodo_404_kinds >= len(kinds_order) and not force_refresh and not force_optional and time.time() < _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL:
                 _DOUBAN_REDUCTION_STATS["web_fallback_throttled_404"] += 1
@@ -524,6 +548,17 @@ class DoubanClient(BaseSourceClient):
                     recent_5 = list(_DOUBAN_WEB_FALLBACK_RESULTS)[-5:]
                     if len(recent_5) >= 5 and not any(ok for _, ok in recent_5):
                         _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL = time.time() + 1800.0
+                    prev_w_entry = _DOUBAN_WEB_404_BACKOFF.get(backoff_key) or {}
+                    w_hits = int(prev_w_entry.get("hits", 0)) + 1
+                    w_backoff_h = 24 if w_hits <= 1 else (72 if w_hits == 2 else 168)
+                    _DOUBAN_WEB_404_BACKOFF[backoff_key] = {
+                        "until_epoch": time.time() + float(w_backoff_h * 3600),
+                        "hits": w_hits,
+                        "backoff_hours": w_backoff_h,
+                    }
+                    _DOUBAN_WEB_404_BACKOFF.move_to_end(backoff_key)
+                    while len(_DOUBAN_WEB_404_BACKOFF) > _DOUBAN_WEB_404_MAX:
+                        _DOUBAN_WEB_404_BACKOFF.popitem(last=False)
                     if frodo_404_kinds >= len(kinds_order):
                         raise SourceFetchError(
                             "douban",
@@ -644,6 +679,7 @@ class DoubanClient(BaseSourceClient):
             _DOUBAN_WEB_FALLBACK_RESULTS.append((time.time(), True))
             _DOUBAN_WEB_FALLBACK_SUPPRESS_UNTIL = 0.0
             _DOUBAN_DOUBLE_404_BACKOFF.pop(backoff_key, None)
+            _DOUBAN_WEB_404_BACKOFF.pop(backoff_key, None)
             subj_now_iso = datetime.now(timezone.utc).isoformat()
             rate_circuit_manager.record_channel_hit("douban", "web_fallback_ok")
             rate_circuit_manager.confirm_business_success("douban", operation="douban_web_subject")

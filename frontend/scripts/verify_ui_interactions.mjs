@@ -3,6 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import vm from 'node:vm'
+import * as vue from 'vue'
+import { parse, compileScript } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 
 const root = path.resolve(import.meta.dirname, '..')
 const detailVue = fs.readFileSync(path.join(root, 'src/components/WorkDetailView.vue'), 'utf8')
@@ -314,4 +317,86 @@ assert.equal(sessionPresent, false)
 assert.deepEqual(stopped, [1])
 assert.deepEqual(notices, ['mediadb:unauthorized'])
 assert.ok(settingsVue.includes('tmdb_history_season_percent') && progressVue.includes('strict_ready_now'))
+
+// 直接渲染进度组件，防止旧快照的单一分类被当成全库、缺字段被展示成零。
+const { descriptor } = parse(progressVue, { filename: 'ProgressPanel.vue' })
+const panelSource = compileScript(descriptor, { id: 'progress', inlineTemplate: true }).content
+const panelModule = { exports: {} }
+vm.runInNewContext(ts.transpileModule(panelSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText, {
+  exports: panelModule.exports,
+  require(name) {
+    if (name === 'vue') return vue
+    if (name === '../api') return { formatDateTimeCST: value => value || '' }
+    throw new Error('未预期的组件依赖 ' + name)
+  },
+})
+const renderPanel = dashboard => renderToString(vue.h(panelModule.exports.default, { dashboard }))
+const progressData = {
+  snapshot_generated_at: '2026-12-31T14:41:39Z',
+  scheduler: { scheduler_online: true },
+  queue: { worker_online: true },
+  emby_expansion_gate: { gate: 'pilot_ready', allowed_batch: 20, expires_at: '2026-12-31T14:40:00Z' },
+  adjudication_healing: {
+    tv_progress: { complete: 3, total: 4 },
+    recheck_works_total: 2, due_recheck_works: 1,
+  },
+}
+const legacy = await renderPanel(progressData)
+assert.match(legacy, /75%/)
+assert.match(legacy, /<strong[^>]*>—<\/strong>\s*<span[^>]*>严格完成率/)
+assert.match(legacy, /等待有效决策/)
+progressData.adjudication_healing.work_readiness_dual = {
+  tv: { complete: 3, total: 4 }, movie: { complete: 4, total: 5 }, anime: { complete: 1, total: 1 },
+}
+const combined = await renderPanel(progressData)
+assert.match(combined, /<strong[^>]*>80%<\/strong>/)
+assert.match(combined, /待复核 2 部/)
+assert.doesNotMatch(combined, /NaN|undefined/)
+assert.match(await renderPanel({ adjudication_healing: {} }), /等待采样/)
+
+// v1.2.18 P1-3：日界期初缺失提示、严格完成/主体可用分列变化、Emby 门槛时间/最近复评/实际入队及离线过期防护
+const p13Html = await renderPanel({
+  snapshot_generated_at: '2027-01-01T08:06:39Z',
+  scheduler: {
+    scheduler_online: true,
+    recheck_trend: { strict_complete_delta_24h: 25, core_ready_delta_24h: -6 },
+  },
+  queue: { worker_online: true },
+  emby_expansion_gate: {
+    gate: 'pilot_ready',
+    allowed_batch: 20,
+    sampled_at: '2027-01-01T07:50:00Z',
+    expires_at: '2027-01-01T08:00:00Z',
+  },
+  emby_staged_reeval: { last_reeval_at: '2027-01-01T07:41:00Z', enqueued: 0, staged_remaining_count: 2409 },
+  emby_last_auto_sync: { last_sync_at: '2027-01-01T06:00:00Z', enqueued: 0, scan_status: 'ok' },
+  adjudication_healing: {
+    work_readiness_dual: {
+      all: { total: 8815, complete: 7657, core_ready: 7807 },
+      tv: { total: 3366, complete: 2811, core_ready: 2899, optional_only: 88, recheck: 555 },
+      movie: { total: 4941, complete: 4542, core_ready: 4594, optional_only: 52, recheck: 399 },
+      anime: { total: 508, complete: 304, core_ready: 314, optional_only: 10, recheck: 204 },
+    },
+    recheck_works_total: 1158,
+    due_recheck_works: 11,
+    net_healing_today: {
+      day_cst: '2027-01-01',
+      opening_recheck_works: null,
+      recovered_works_count: 61,
+      recovered_events_count: 78,
+      reopened_works: 44,
+      first_entered_works: 0,
+    },
+  },
+})
+assert.match(p13Html, /缺少独立午夜期初基线/)
+assert.match(p13Html, /24h \+25/)
+assert.match(p13Html, /24h −6/)
+assert.match(p13Html, /等待有效决策/)
+assert.match(p13Html, /最新门槛时间/)
+assert.match(p13Html, /最近复评/)
+assert.match(p13Html, /实际入队/)
+assert.doesNotMatch(p13Html, /允许小批试放/)
 console.log('UI_INTERACTION_REGRESSIONS_OK')

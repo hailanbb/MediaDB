@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1030,6 +1030,13 @@ async def record_work_state_event(
     ev_type = str(event_type or "").strip().lower()[:24]
     if not ev_type:
         return False
+    # v1.2.18 P0-2：任何可改变待复核状态的事件写入前，先在 no_autoflush 下捕获独立日界期初库存
+    await capture_daily_opening_before_mutation(
+        session,
+        day_cst=day_key,
+        now=ts,
+        captured_by=str(trigger_type or "event")[:32],
+    )
     if idempotency_key:
         ev_uid = hashlib.sha256(f"wse:{idempotency_key}".encode("utf-8")).hexdigest()[:48]
     else:
@@ -1085,48 +1092,67 @@ async def record_work_state_event(
     return True
 
 
-async def ensure_daily_opening_baseline(
+async def capture_daily_opening_before_mutation(
     session: AsyncSession,
     *,
     day_cst: str | None = None,
     current_recheck_count: int | None = None,
     now: datetime | None = None,
+    captured_by: str = "system",
 ) -> int | None:
     """
-    v1.2.15 P1-A：在北京时间自然日首次记录独立期初待复核库存基线（幂等，绝不覆盖既有期初）：
-    - 若当日已有 opening_recheck_works 则直接返回；
-    - 仅当当日尚无任何 WorkStateEvent 流水（保证期初早于当日状态变更）或由调用方显式给出准确期初数时写入；
-    - 若当日已发生事件且此前缺失期初，绝不伪造倒推期初（保持 NULL，让对账显式报告 missing_opening_baseline）。
+    v1.2.18 P0-2：scheduler / worker / API 共用的日界期初捕获（早于当日首笔状态变更与自动 flush）：
+    - 在 session.no_autoflush 内读取数据库提交态真实库存，确保未落盘的内存 needs_recheck 改动不污染期初；
+    - PostgreSQL 使用事务级 pg_advisory_xact_lock 按北京时间自然日串行化首次捕获，SQLite 使用原子 ON CONFLICT DO NOTHING；
+    - 仅当当日尚无 WorkStateEvent 或由调用方显式给出准确期初数时写入；若已发生事件且缺失期初，严格保持 NULL 绝不倒推伪造。
     """
     from app.core.text_utils import TZ_CST
 
     ts = now or utcnow()
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
-    eff_day = str(day_cst or ts.astimezone(TZ_CST).date().isoformat())
+    ts_cst = ts.astimezone(TZ_CST)
+    eff_day = str(day_cst or ts_cst.date().isoformat())
 
-    row = await session.get(DailyHealingStats, eff_day)
-    if row is not None and row.opening_recheck_works is not None:
-        return int(row.opening_recheck_works)
+    with session.no_autoflush:
+        row = await session.get(DailyHealingStats, eff_day)
+        if row is not None and row.opening_recheck_works is not None:
+            return int(row.opening_recheck_works)
 
-    if current_recheck_count is None:
-        ev_exists = int(
-            await session.scalar(select(func.count(WorkStateEvent.id)).where(WorkStateEvent.day_cst == eff_day))
-            or 0
-        )
-        if ev_exists > 0:
-            return None
-        opening_val = int(
-            await session.scalar(
-                select(func.count(Work.id)).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+        bind = session.get_bind()
+        dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+        is_pg = dialect_name.startswith("postgres")
+        if is_pg:
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"mediadb:daily_opening:{eff_day}"},
             )
+            row = await session.get(DailyHealingStats, eff_day, populate_existing=True)
+            if row is not None and row.opening_recheck_works is not None:
+                return int(row.opening_recheck_works)
+
+        if current_recheck_count is None:
+            ev_exists = int(
+                await session.scalar(select(func.count(WorkStateEvent.id)).where(WorkStateEvent.day_cst == eff_day))
+                or 0
+            )
+            if ev_exists > 0:
+                return None
+            opening_val = int(
+                await session.scalar(
+                    select(func.count(Work.id)).where(Work.is_demo.is_(False), Work.needs_recheck.is_(True))
+                )
+                or 0
+            )
+        else:
+            opening_val = max(0, int(current_recheck_count))
+
+        prev_event_cursor_id = int(
+            await session.scalar(select(func.max(WorkStateEvent.id)).where(WorkStateEvent.day_cst < eff_day))
             or 0
         )
-    else:
-        opening_val = max(0, int(current_recheck_count))
 
-    ins_fn = sqlite_insert if get_settings().is_sqlite else pg_insert
-    if row is None:
+        ins_fn = pg_insert if is_pg else sqlite_insert
         stmt_init = (
             ins_fn(DailyHealingStats)
             .values(
@@ -1140,20 +1166,63 @@ async def ensure_daily_opening_baseline(
                 first_entered_works=0,
                 reopened_works=0,
                 scope_delta_works=0,
-                stats_schema_version="v1.2.15",
+                stats_schema_version="v1.2.18",
                 updated_at=ts,
             )
             .on_conflict_do_nothing(index_elements=["day_cst"])
         )
-        await session.execute(stmt_init)
-    elif row.opening_recheck_works is None:
-        row.opening_recheck_works = opening_val
-        row.opening_captured_at = ts
-        row.stats_schema_version = "v1.2.15"
-        row.updated_at = ts
-    await session.flush()
-    refreshed = await session.get(DailyHealingStats, eff_day)
-    return int(refreshed.opening_recheck_works) if (refreshed and refreshed.opening_recheck_works is not None) else opening_val
+        res_init = await session.execute(stmt_init)
+        wrote_opening = bool(res_init.rowcount and res_init.rowcount > 0)
+        if not wrote_opening:
+            res_upd = await session.execute(
+                update(DailyHealingStats)
+                .where(
+                    DailyHealingStats.day_cst == eff_day,
+                    DailyHealingStats.opening_recheck_works.is_(None),
+                )
+                .values(
+                    opening_recheck_works=opening_val,
+                    opening_captured_at=ts,
+                    stats_schema_version="v1.2.18",
+                    updated_at=ts,
+                )
+            )
+            wrote_opening = bool(res_upd.rowcount and res_upd.rowcount > 0)
+
+        if wrote_opening:
+            iso_y, iso_w, _ = ts_cst.isocalendar()
+            await set_setting_value(
+                session,
+                "daily_opening_audit",
+                {
+                    "day_cst": eff_day,
+                    "iso_week": f"{iso_y:04d}-W{iso_w:02d}",
+                    "opening_recheck_works": opening_val,
+                    "opening_captured_at": ts.isoformat(),
+                    "captured_by": str(captured_by or "system")[:32],
+                    "prev_event_cursor_id": prev_event_cursor_id,
+                },
+            )
+        refreshed = await session.get(DailyHealingStats, eff_day, populate_existing=True)
+        return int(refreshed.opening_recheck_works) if (refreshed and refreshed.opening_recheck_works is not None) else opening_val
+
+
+async def ensure_daily_opening_baseline(
+    session: AsyncSession,
+    *,
+    day_cst: str | None = None,
+    current_recheck_count: int | None = None,
+    now: datetime | None = None,
+    captured_by: str = "scheduler",
+) -> int | None:
+    """向后兼容封装：统一委托给 capture_daily_opening_before_mutation。"""
+    return await capture_daily_opening_before_mutation(
+        session,
+        day_cst=day_cst,
+        current_recheck_count=current_recheck_count,
+        now=now,
+        captured_by=captured_by,
+    )
 
 
 async def _record_daily_state_counters(
@@ -1332,7 +1401,13 @@ async def _bump_daily_healing_metrics(
     if op_inc <= 0 and res_inc <= 0 and work_recovered_id is None:
         return
     ts = now or utcnow()
-    day_key = today_cst().isoformat()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    from app.core.text_utils import TZ_CST
+
+    day_key = ts.astimezone(TZ_CST).date().isoformat()
+    # 先确保当日独立期初在首次写入 daily_healing_stats 前已留存，防止空 opening 行占位
+    await capture_daily_opening_before_mutation(session, day_cst=day_key, now=ts, captured_by="gap_metrics")
     ins_fn = sqlite_insert if get_settings().is_sqlite else pg_insert
 
     newly_recovered = 0
@@ -1429,6 +1504,9 @@ async def reconcile_work_gaps_after_enrich(
     bound_external_ids: dict[str, str] | None = None,
     bound_season_external_ids: dict[tuple[int, str], str] | None = None,
     bangumi_verified_sub_fields: list[str] | None = None,
+    bangumi_valid_old_sub_fields: set[str] | None = None,
+    dispute_evidence_by_season: dict[int, dict[str, Any]] | None = None,
+    error_kinds_by_source: dict[str, str] | None = None,
     is_first_ingest: bool = False,
     before_sync_status: str = "",
     trigger_type: str = "",
@@ -1443,6 +1521,7 @@ async def reconcile_work_gaps_after_enrich(
     douban_double_404_facts: list[dict[str, Any]] | None = None,
     tmdb_unbroadcast_seasons: dict[int, datetime] | None = None,
     unbroadcast_signatures: dict[int, str] | None = None,
+    tmdb_undated_empty_seasons: dict[int, str] | None = None,
     protection_defer_max_minutes: int = 120,
     verification_ttl_hours: int = DEFAULT_VERIFICATION_TTL_HOURS,
     now: datetime | None = None,
@@ -1455,6 +1534,13 @@ async def reconcile_work_gaps_after_enrich(
     4. 仅本轮真实覆盖范围且真实验证通过的项才标记 resolved（局部补评分/子资源/单季绝不误销 work_meta、mapping 或其他季）。
     """
     ts = now or utcnow()
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    await capture_daily_opening_before_mutation(
+        session,
+        now=ts,
+        captured_by=str(trigger_type or "reconcile")[:32],
+    )
     retry_after_map = error_retry_after or {}
     no_match_set = set(no_match_sources or set())
     bgm_sub_gaps = list(bangumi_subresource_gaps or [])
@@ -1644,6 +1730,8 @@ async def reconcile_work_gaps_after_enrich(
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
             continue
         err_str = str(err_val)
+        err_kind_s = str((error_kinds_by_source or {}).get(src) or "").strip().lower()
+        is_identity_reject = err_kind_s in ("id_mismatch", "uuid_mismatch", "media_type_mismatch", "ownership_mismatch")
         is_prot_err = "处于冷却/熔断保护中" in err_str
         ra_at = retry_after_map.get(src) or rate_circuit_manager.get_source_cooldown_until(src)
         if is_prot_err:
@@ -1654,16 +1742,22 @@ async def reconcile_work_gaps_after_enrich(
                 now=ts,
                 max_spread_minutes=protection_defer_max_minutes,
             )
+        meta_reason = (
+            "deferred_protection"
+            if is_prot_err
+            else ("semantic_reject_identity" if is_identity_reject else "source_error_or_cooldown")
+        )
         _, opened = await upsert_work_gap(
             session,
             work_id=work.id,
             source=src,
             resource_kind="work_meta",
             season_number=-1,
-            reason="deferred_protection" if is_prot_err else "source_error_or_cooldown",
+            reason=meta_reason,
             status=GAP_STATUS_OPEN,
             next_allowed_at=ra_at,
             last_error=err_str,
+            evidence_json=({"error_kind": err_kind_s, "binding_preserved": True} if is_identity_reject else None),
             bump_attempt=not is_prot_err and (src != "douban" or backoff_by_season.get(-1, {}).get("sent", True)),
             now=ts,
         )
@@ -1740,12 +1834,34 @@ async def reconcile_work_gaps_after_enrich(
         if not _is_source_active_for_work(sources_cfg, src, is_anime=is_anime):
             continue
         source_until = rate_circuit_manager.get_source_cooldown_until(src)
+        undated_map = tmdb_undated_empty_seasons if (src == "tmdb" and isinstance(tmdb_undated_empty_seasons, dict)) else {}
         for sn in sorted(set(int(x) for x in snums)):
             scoped = backoff_by_season.get(sn) if src == "douban" else None
             ra_at = scoped["until"] if scoped else retry_after_map.get(src)
             if source_until is not None:
                 ra_at = max(ra_at, source_until) if ra_at else source_until
             err_s = str((errors.get(f"{src}_seasons") or {}).get(str(sn)) or "")
+            gap_ev_s: dict[str, Any] | None = None
+            if src == "tmdb" and sn in undated_map:
+                ov_sig_u = str(undated_map[sn] or "")
+                ex_u_gap = existing_gap_by_key.get(("tmdb", "season", sn))
+                ex_u_ev = dict(ex_u_gap.evidence_json or {}) if (ex_u_gap is not None and isinstance(ex_u_gap.evidence_json, dict)) else {}
+                unchanged_u = bool(
+                    ex_u_gap is not None
+                    and ex_u_gap.status == GAP_STATUS_OPEN
+                    and ov_sig_u
+                    and ex_u_ev.get("tmdb_overview_sig") == ov_sig_u
+                )
+                u_hits = int(ex_u_ev.get("undated_unchanged_hits") or 0) + 1 if unchanged_u else 1
+                u_backoff_h = 24 if u_hits <= 1 else 72
+                u_next_at = ts + timedelta(hours=u_backoff_h)
+                ra_at = max(ra_at, u_next_at) if ra_at else u_next_at
+                gap_ev_s = {
+                    "kind": "undated_empty_season",
+                    "tmdb_overview_sig": ov_sig_u,
+                    "undated_unchanged_hits": u_hits,
+                    "backoff_hours": u_backoff_h,
+                }
             _, opened = await upsert_work_gap(
                 session,
                 work_id=work.id,
@@ -1756,6 +1872,7 @@ async def reconcile_work_gaps_after_enrich(
                 status=GAP_STATUS_OPEN,
                 next_allowed_at=ra_at,
                 last_error=err_s,
+                evidence_json=gap_ev_s,
                 bump_attempt=not scoped or scoped.get("sent", True),
                 now=ts,
             )
@@ -1990,37 +2107,70 @@ async def reconcile_work_gaps_after_enrich(
 
     if bgm_sub_gaps and _is_source_active_for_work(sources_cfg, "bangumi", is_anime=is_anime):
         ra_bgm = rate_circuit_manager.get_source_cooldown_until("bangumi")
-        all_bgm_deferred = all(any(t in g for t in (":timeout_degraded", ":circuit_open", ":deferred")) for g in bgm_sub_gaps)
-        _, opened = await upsert_work_gap(
-            session,
-            work_id=work.id,
-            source="bangumi",
-            resource_kind="subresources",
-            season_number=-1,
-            reason="deferred_protection" if all_bgm_deferred else "bangumi_subresources_incomplete",
-            status=GAP_STATUS_OPEN,
-            next_allowed_at=ra_bgm,
-            last_error=",".join(bgm_sub_gaps)[:300],
-            evidence_json={
-                "subject_id": ext_map.get("bangumi", ""),
-                "verified_fields": sorted({str(x) for x in (bangumi_verified_sub_fields or []) if str(x)}),
-                "missing_fields": bgm_sub_gaps[:20],
-            },
-            bump_attempt=not all_bgm_deferred,
-            now=ts,
-        )
-        if opened:
-            opened_cnt += 1
+        ex_bgm_sub = existing_gap_by_key.get(("bangumi", "subresources", -1))
+        had_open_bgm_sub = ex_bgm_sub is not None and ex_bgm_sub.status == GAP_STATUS_OPEN
+        valid_old_bgm_sub = {str(x).strip().lower() for x in (bangumi_valid_old_sub_fields or set()) if str(x).strip()}
+        filtered_bgm_sub: list[str] = []
+        for g_item in bgm_sub_gaps:
+            g_fld = str(g_item).split(":", 1)[0].strip().lower()
+            is_bgm_prot = any(t in g_item for t in (":timeout_degraded", ":circuit_open", ":deferred"))
+            if is_bgm_prot and not had_open_bgm_sub and g_fld in valid_old_bgm_sub:
+                preserved_subresource_fields.append(f"bangumi:{g_item}")
+            else:
+                filtered_bgm_sub.append(g_item)
+        if not filtered_bgm_sub:
+            defer_bgm_dt = compute_protection_defer_until(
+                int(work.tmdb_id or 0),
+                "bangumi",
+                base_until=ra_bgm,
+                now=ts,
+                max_spread_minutes=protection_defer_max_minutes,
+            )
+            preserved_defer_candidates.append(defer_bgm_dt)
+        else:
+            all_bgm_deferred = all(any(t in g for t in (":timeout_degraded", ":circuit_open", ":deferred")) for g in filtered_bgm_sub)
+            _, opened = await upsert_work_gap(
+                session,
+                work_id=work.id,
+                source="bangumi",
+                resource_kind="subresources",
+                season_number=-1,
+                reason="deferred_protection" if all_bgm_deferred else "bangumi_subresources_incomplete",
+                status=GAP_STATUS_OPEN,
+                next_allowed_at=ra_bgm,
+                last_error=",".join(filtered_bgm_sub)[:300],
+                evidence_json={
+                    "subject_id": ext_map.get("bangumi", ""),
+                    "verified_fields": sorted({str(x) for x in (bangumi_verified_sub_fields or []) if str(x)}),
+                    "missing_fields": filtered_bgm_sub[:20],
+                },
+                bump_attempt=not all_bgm_deferred,
+                now=ts,
+            )
+            if opened:
+                opened_cnt += 1
 
+    disp_ev_map = dispute_evidence_by_season or {}
     for sn in sorted(dispute_seasons):
+        sn_i = int(sn)
+        d_ev = dict(disp_ev_map.get(sn_i) or {})
+        d_err = ""
+        if d_ev:
+            src_eps = d_ev.get("sources_episodes") or {}
+            prev_eps = d_ev.get("prev_sources_episodes") or {}
+            cs_list = d_ev.get("conflicting_sources") or []
+            d_err = f"sources={src_eps} prev={prev_eps} max_ep={d_ev.get('highest_regular_episode', 0)} conflict={','.join(cs_list)}"[:300]
         _, opened = await upsert_work_gap(
             session,
             work_id=work.id,
             source="tmdb",
             resource_kind="episode_dispute",
-            season_number=int(sn),
+            season_number=sn_i,
             reason="episode_count_dispute",
             status=GAP_STATUS_OPEN,
+            last_error=d_err,
+            evidence_json=d_ev or None,
+            bump_attempt=bool(d_ev.get("input_changed", True)),
             now=ts,
         )
         if opened:

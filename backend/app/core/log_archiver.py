@@ -139,6 +139,18 @@ class AppendOnlyShardArchiver:
                 for st in self._state_by_stream.values()
                 if st.get("active_path") is not None and not st.get("sealed")
             ]
+            active_bounds = [
+                {
+                    "shard_file": str(st.get("active_name") or ""),
+                    "day_cst": st.get("day_cst"),
+                    "seq": int(st.get("seq") or 0),
+                    "first_ts": st.get("first_ts"),
+                    "last_ts": st.get("last_ts"),
+                    "line_count": int(st.get("line_count") or 0),
+                }
+                for st in self._state_by_stream.values()
+                if st.get("active_path") is not None and not st.get("sealed")
+            ]
             return {
                 "write_errors": self.write_errors,
                 "dropped_records": self.dropped_records,
@@ -148,6 +160,7 @@ class AppendOnlyShardArchiver:
                 "last_write_error": self.last_write_error,
                 "last_checkpoint_seq": self.last_checkpoint_seq,
                 "active_shards": active_files,
+                "active_shard_bounds": active_bounds,
             }
 
     def _seal_stream_locked(self, st: dict[str, Any], now_cst: datetime) -> Path | None:
@@ -750,15 +763,24 @@ class WeeklyRoleFileHandler(logging.Handler):
                 formatter = self.formatter or logging.Formatter()
                 exc_text = redact_sensitive_text(formatter.formatException(record.exc_info))
 
+            is_warn = record.levelno >= logging.WARNING
+            ev_id_src = f"{self.role_label}|{self._instance_id}|{ts_str}|{record.levelname}|{record.name}|{clean_msg}"
+            ev_uid = f"log_{hashlib.sha256(ev_id_src.encode('utf-8')).hexdigest()[:20]}"
+            exec_key_val = str(getattr(record, "exec_key", "") or "").strip()
+            if not exec_key_val:
+                m_ek = re.search(r"\bexec_key=([^\s,;]+)", clean_msg)
+                if m_ek:
+                    exec_key_val = m_ek.group(1)
+            # v1.2.18 P1-3：在普通日志与告警 JSONL 保留完全一致的共同 event_id，保障跨文件精确关联去重
+            if is_warn and "event_id=" not in clean_msg:
+                clean_msg = f"{clean_msg} event_id={ev_uid}"
+
             line = f"{ts_str} {record.levelname:<7} [{self.role_label}:{record.name}] {clean_msg}"
             if exc_text:
                 line = f"{line}\n{exc_text}"
 
-            is_warn = record.levelno >= logging.WARNING
             jsonl_entry: dict[str, Any] | None = None
             if is_warn:
-                ev_id_src = f"{self.role_label}|{self._instance_id}|{ts_str}|{record.levelname}|{record.name}|{clean_msg}"
-                ev_uid = f"log_{hashlib.sha256(ev_id_src.encode('utf-8')).hexdigest()[:20]}"
                 jsonl_entry = {
                     "event_id": ev_uid,
                     "ts": ts_str,
@@ -771,6 +793,8 @@ class WeeklyRoleFileHandler(logging.Handler):
                     "logger": record.name,
                     "message": clean_msg,
                 }
+                if exec_key_val:
+                    jsonl_entry["exec_key"] = exec_key_val
                 if exc_text:
                     jsonl_entry["exception"] = exc_text
 
